@@ -9,6 +9,10 @@ WORKDIR /go/src/app
 
 # Copy Go module files and download dependencies.
 # This is a separate layer to leverage caching if only Go code changes.
+
+# NOTE: temporary until we move to it's own git
+COPY plugnmeet-insights/ plugnmeet-insights/
+
 COPY go.mod go.sum ./
 RUN go mod download
 
