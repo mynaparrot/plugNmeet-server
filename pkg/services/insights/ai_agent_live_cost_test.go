@@ -3,10 +3,10 @@ package insightsservice
 import (
 	"context"
 	"math"
+	"os"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
@@ -16,14 +16,27 @@ import (
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 )
 
-// newLiveCostStore returns a telemetry store backed by miniredis.
+// newLiveCostStore returns a telemetry store backed by a real Redis (DB 13).
 func newLiveCostStore(t *testing.T) *redisservice.RedisService {
 	t.Helper()
-	mr := miniredis.RunT(t)
+	host := os.Getenv("TEST_REDIS_HOST")
+	if host == "" {
+		host = "localhost:6379"
+	}
+	ctx := context.Background()
+	rc := redis.NewClient(&redis.Options{Addr: host, DB: 13})
+	if err := rc.Ping(ctx).Err(); err != nil {
+		t.Skipf("no redis fixture at %s: %v", host, err)
+	}
+	_ = rc.FlushDB(ctx).Err()
+	t.Cleanup(func() {
+		_ = rc.FlushDB(ctx).Err()
+		_ = rc.Close()
+	})
 	ttl := time.Hour
 	return redisservice.New(redisservice.Args{
-		Ctx:    context.Background(),
-		Rc:     redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+		Ctx:    ctx,
+		Rc:     rc,
 		App:    &config.AppConfig{RedisInfo: connections.RedisInfo{DefaultTTL: &ttl}},
 		Logger: logrus.New(),
 	})

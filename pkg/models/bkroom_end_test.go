@@ -89,7 +89,7 @@ func TestRefreshRoomEmptyTimeout(t *testing.T) {
 }
 
 // newBkRoomEndTestModel returns a breakout room model whose parent room info is
-// served from an in-memory NATS bucket and whose breakout rooms live in miniredis.
+// served from an in-memory NATS bucket and whose breakout rooms live in Redis.
 func newBkRoomEndTestModel(t *testing.T, createdAt, emptyTimeout uint64) (*BreakoutRoomModel, *memoryJetStream) {
 	t.Helper()
 

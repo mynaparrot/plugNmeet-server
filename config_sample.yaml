@@ -5,6 +5,11 @@ client:
   port: 8080
   debug: true
   path: "./client/dist"
+  # Public-facing URL of your plugNmeet server for client connections (e.g. /api/*).
+  # This URL will be sent as the 'server_url' field in the /getClientFiles API response.
+  # Useful when integrations communicate with the server via an internal URL.
+  # e.g., "https://plugnmeet.example.com"
+  #server_url: ""
   # To serve static assets (JS, CSS) from a CDN, uncomment and set this to your CDN's base URL.
   # This URL will be sent as the 'static_assets_path' field in the /getClientFiles API response.
   # The client is responsible for using this path to construct the final asset URLs.

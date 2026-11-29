@@ -9,13 +9,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	"github.com/alicebob/miniredis/v2"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
@@ -27,14 +27,27 @@ import (
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 )
 
-// newTestRedis returns the room store under test, backed by miniredis.
+// newTestRedis returns the room store under test, backed by a real Redis (DB 14).
 func newTestRedis(t *testing.T) *redisservice.RedisService {
 	t.Helper()
-	mr := miniredis.RunT(t)
+	host := os.Getenv("TEST_REDIS_HOST")
+	if host == "" {
+		host = "localhost:6379"
+	}
+	ctx := context.Background()
+	rc := redis.NewClient(&redis.Options{Addr: host, DB: 14})
+	if err := rc.Ping(ctx).Err(); err != nil {
+		t.Skipf("no redis fixture at %s: %v", host, err)
+	}
+	_ = rc.FlushDB(ctx).Err()
+	t.Cleanup(func() {
+		_ = rc.FlushDB(ctx).Err()
+		_ = rc.Close()
+	})
 	ttl := 2 * time.Hour
 	return redisservice.New(redisservice.Args{
-		Ctx:    context.Background(),
-		Rc:     redis.NewClient(&redis.Options{Addr: mr.Addr()}),
+		Ctx:    ctx,
+		Rc:     rc,
 		App:    &config.AppConfig{RedisInfo: connections.RedisInfo{DefaultTTL: &ttl}},
 		Logger: logrus.New(),
 	})

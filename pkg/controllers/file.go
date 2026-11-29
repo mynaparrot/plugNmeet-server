@@ -362,5 +362,6 @@ func (fc *FileController) HandleGetClientFiles(c fiber.Ctx) error {
 		JsFiles:          jsFiles,
 		CssFiles:         cssFiles,
 		StaticAssetsPath: fc.AppConfig.Client.AssetHost,
+		ServerUrl:        fc.AppConfig.Client.ServerUrl,
 	})
 }

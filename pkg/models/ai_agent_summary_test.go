@@ -87,7 +87,7 @@ func newSummaryQuizPoll(t *testing.T, rs *redisservice.RedisService, rc redis.Un
 		t.Fatalf("could not create the poll %s: %v", pollID, err)
 	}
 	t.Cleanup(func() {
-		_ = rc.FlushAll(context.Background()).Err()
+		_ = rc.FlushDB(context.Background()).Err()
 	})
 }
 

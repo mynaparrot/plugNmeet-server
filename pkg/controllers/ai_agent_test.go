@@ -4,10 +4,10 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/redis/go-redis/v9"
@@ -34,13 +34,25 @@ func (offlineNatsJetStream) Publish(context.Context, string, []byte, ...jetstrea
 }
 
 // newAIAgentControllerTestModel returns a controller whose session-control
-// lookup runs against an in-memory Redis and a JetStream stand-in, so the tests
-// need no NATS server.
+// lookup runs against a real Redis (DB 10) and a JetStream stand-in, so the
+// tests need no NATS server.
 func newAIAgentControllerTestModel(t *testing.T) (*AIAgentController, redis.UniversalClient) {
 	t.Helper()
 
-	mr := miniredis.RunT(t)
-	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	host := os.Getenv("TEST_REDIS_HOST")
+	if host == "" {
+		host = "localhost:6379"
+	}
+	ctx := context.Background()
+	rc := redis.NewClient(&redis.Options{Addr: host, DB: 10})
+	if err := rc.Ping(ctx).Err(); err != nil {
+		t.Skipf("no redis fixture at %s: %v", host, err)
+	}
+	_ = rc.FlushDB(ctx).Err()
+	t.Cleanup(func() {
+		_ = rc.FlushDB(ctx).Err()
+		_ = rc.Close()
+	})
 	logger := logrus.New()
 	ttl := 2 * time.Hour
 	app := &config.AppConfig{NatsInfo: config.NatsInfo{DefaultTTL: &ttl}}

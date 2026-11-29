@@ -11,15 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/livekit/media-sdk"
 	lkauth "github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
-	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
-	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
@@ -822,14 +819,7 @@ func TestAIAgentTelemetryTranscriptKeepsTheTailAndClipsTurns(t *testing.T) {
 }
 
 func TestAIAgentTelemetryPersistsToRedis(t *testing.T) {
-	mr := miniredis.RunT(t)
-	ttl := time.Hour
-	store := redisservice.New(redisservice.Args{
-		Ctx:    context.Background(),
-		Rc:     redis.NewClient(&redis.Options{Addr: mr.Addr()}),
-		App:    &config.AppConfig{RedisInfo: connections.RedisInfo{DefaultTTL: &ttl}},
-		Logger: logrus.New(),
-	})
+	store := newLiveCostStore(t)
 
 	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) { args.RedisService = store })
 	ctx := context.Background()
@@ -867,14 +857,7 @@ func TestAIAgentTelemetryPersistsToRedis(t *testing.T) {
 // flushes the telemetry at once, so Redis knows the learner long before the
 // session stops.
 func TestAIAgentSetLearnerPersistsImmediately(t *testing.T) {
-	mr := miniredis.RunT(t)
-	ttl := time.Hour
-	store := redisservice.New(redisservice.Args{
-		Ctx:    context.Background(),
-		Rc:     redis.NewClient(&redis.Options{Addr: mr.Addr()}),
-		App:    &config.AppConfig{RedisInfo: connections.RedisInfo{DefaultTTL: &ttl}},
-		Logger: logrus.New(),
-	})
+	store := newLiveCostStore(t)
 
 	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) { args.RedisService = store })
 	ctx := context.Background()
@@ -1165,14 +1148,7 @@ func TestAIAgentReportsAvatarProvider(t *testing.T) {
 // The avatar budget is spent across restarts of the same room, and the duration
 // it burned reaches the telemetry with the provider that served it.
 func TestAIAgentAvatarBudgetStopsSession(t *testing.T) {
-	mr := miniredis.RunT(t)
-	ttl := time.Hour
-	store := redisservice.New(redisservice.Args{
-		Ctx:    context.Background(),
-		Rc:     redis.NewClient(&redis.Options{Addr: mr.Addr()}),
-		App:    &config.AppConfig{RedisInfo: connections.RedisInfo{DefaultTTL: &ttl}},
-		Logger: logrus.New(),
-	})
+	store := newLiveCostStore(t)
 
 	// The earlier session already spent almost the whole minute, so this one has
 	// a couple of hundred milliseconds left.

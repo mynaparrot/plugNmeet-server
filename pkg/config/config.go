@@ -44,6 +44,7 @@ type ClientInfo struct {
 	Port               int                 `yaml:"port"`
 	Debug              bool                `yaml:"debug"`
 	Path               string              `yaml:"path"`
+	ServerUrl          *string             `yaml:"server_url"`
 	AssetHost          *string             `yaml:"asset_host"`
 	ApiKey             string              `yaml:"api_key"`
 	Secret             string              `yaml:"secret"`

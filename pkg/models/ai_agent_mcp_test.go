@@ -3,11 +3,11 @@ package models
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/nats-io/nats.go/jetstream"
@@ -22,8 +22,21 @@ import (
 
 func newAIAgentTestRedis(t *testing.T) redis.UniversalClient {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	return redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	host := os.Getenv("TEST_REDIS_HOST")
+	if host == "" {
+		host = "localhost:6379"
+	}
+	ctx := context.Background()
+	rc := redis.NewClient(&redis.Options{Addr: host, DB: 11})
+	if err := rc.Ping(ctx).Err(); err != nil {
+		t.Skipf("no redis fixture at %s: %v", host, err)
+	}
+	_ = rc.FlushDB(ctx).Err()
+	t.Cleanup(func() {
+		_ = rc.FlushDB(ctx).Err()
+		_ = rc.Close()
+	})
+	return rc
 }
 
 // aiAgentTestKey mirrors the room-scoped Redis keys of the ai_agent and mcp
@@ -32,8 +45,8 @@ func aiAgentTestKey(roomId, suffix string) string {
 	return "pnm:ai_agent:" + roomId + ":" + suffix
 }
 
-// newAIAgentTestModel returns the model the ai agent tests share: an in-memory
-// Redis and a NATS service that finds no room, so nothing needs a NATS server.
+// newAIAgentTestModel returns the model the ai agent tests share: a real Redis
+// and a NATS service that finds no room, so nothing needs a NATS server.
 func newAIAgentTestModel(rc redis.UniversalClient) *AIAgentModel {
 	ttl := 2 * time.Hour
 	logger := logrus.New()

@@ -3,11 +3,11 @@ package redisservice
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/redis/go-redis/v9"
@@ -19,11 +19,23 @@ import (
 
 func newMCPTestService(t *testing.T) (*RedisService, redis.UniversalClient) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	host := os.Getenv("TEST_REDIS_HOST")
+	if host == "" {
+		host = "localhost:6379"
+	}
+	ctx := context.Background()
+	rc := redis.NewClient(&redis.Options{Addr: host, DB: 12})
+	if err := rc.Ping(ctx).Err(); err != nil {
+		t.Skipf("no redis fixture at %s: %v", host, err)
+	}
+	_ = rc.FlushDB(ctx).Err()
+	t.Cleanup(func() {
+		_ = rc.FlushDB(ctx).Err()
+		_ = rc.Close()
+	})
 	ttl := 2 * time.Hour
 	app := &config.AppConfig{RedisInfo: connections.RedisInfo{DefaultTTL: &ttl}}
-	return New(Args{Ctx: context.Background(), Rc: rc, App: app, Logger: logrus.New()}), rc
+	return New(Args{Ctx: ctx, Rc: rc, App: app, Logger: logrus.New()}), rc
 }
 
 func TestExternalMCPConfigAndToolsRoundTrip(t *testing.T) {
