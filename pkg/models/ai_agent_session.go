@@ -14,10 +14,10 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 
+	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
-	"github.com/mynaparrot/plugnmeet-server/pkg/services/insights/mcp"
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"google.golang.org/protobuf/proto"
 )
@@ -106,11 +106,11 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 	}
 	// Resolve the learner before the agent starts: the session telemetry carries
 	// the identity, so the summary artifact still names them after they left.
-	learner := aiAgentLearnerIdentity(m.aiAgentSessionLearner(ctx, roomId, nil))
+	learner := insightsservice.AIAgentLearnerIdentity(m.aiAgentSessionLearner(ctx, roomId, nil))
 	if learner.UserID == "" && delegate != "" {
 		// The delegate is the participant the agent talks to, so it is the
 		// learner even when the earlier lookups came back empty.
-		learner = aiAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, delegate))
+		learner = insightsservice.AIAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, delegate))
 	}
 	displayName := boundary.AgentDisplayName
 
@@ -195,12 +195,12 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 
 	agent, err := insightsservice.NewAIAgent(&insightsservice.AIAgentArgs{
 		Ctx:               m.ctx,
-		AppConf:           m.appConfig,
+		AppConf:           m.insightsAppConf,
 		AgentUserId:       agentUserId,
 		NatsConn:          m.natsConn,
 		Transport:         m.natsService,
-		NatsService:       m.natsService,
-		RedisService:      m.redisService,
+		Broadcaster:       m.natsService,
+		Store:             m.redisService.Store,
 		ServiceConfig:     serviceConfig,
 		ProviderAccount:   account,
 		CustomProvider:    customProvider,

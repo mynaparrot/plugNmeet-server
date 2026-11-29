@@ -310,3 +310,12 @@ func roundAndPointer(val float64, precision int) *float64 {
 	multiplier := math.Pow10(precision)
 	return new(math.Round(val*multiplier) / multiplier)
 }
+
+// optionalString converts an empty string into a nil pointer so that optional
+// proto fields are omitted instead of serialized as an empty value.
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}

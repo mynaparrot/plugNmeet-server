@@ -8,8 +8,8 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/redis/go-redis/v9"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
 )
 
@@ -121,7 +121,7 @@ func (m *AIAgentModel) recordDelegateLearner(roomId, userId string) {
 	if !ok {
 		return
 	}
-	agent.SetLearner(aiAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, userId)))
+	agent.SetLearner(insightsservice.AIAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, userId)))
 }
 
 // IsUserAgentDelegate reports whether userId is the room's current delegate.

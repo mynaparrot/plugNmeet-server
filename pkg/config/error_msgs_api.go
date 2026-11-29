@@ -1,6 +1,10 @@
 package config
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/mynaparrot/plugnmeet-insights"
+)
 
 // This file holds every client-facing API message. Their values are i18n keys
 // that the client resolves via t(), never raw operational error text. Models log
@@ -212,38 +216,28 @@ var (
 
 // AI agent errors are returned to clients by the /api/aiAgent endpoints; their
 // values are i18n keys the client resolves via t(), never operational error text.
+// The insights service raises them, so they are aliased here to keep both
+// errors.Is checks against the very same value.
 var (
-	ErrAIAgentOnlyAdmin       = errors.New("ai-agent.errors.only-admin")
-	ErrAIAgentNotAllowed      = errors.New("ai-agent.errors.not-allowed")
-	ErrAIAgentNotRunning      = errors.New("ai-agent.errors.not-running")
-	ErrAIAgentInvalidRequest  = errors.New("ai-agent.errors.invalid-request")
-	ErrAIAgentE2EEUnsupported = errors.New("ai-agent.errors.e2ee-unsupported")
-	ErrAIAgentProviderMissing = errors.New("ai-agent.errors.provider-missing")
-	ErrAIAgentPromptRequired  = errors.New("ai-agent.errors.prompt-required")
-	ErrAIAgentTopicRequired   = errors.New("ai-agent.errors.topic-required")
-	ErrAIAgentNoDelegate      = errors.New("ai-agent.errors.no-delegate")
-	ErrAIAgentGeneric         = errors.New("ai-agent.errors.generic")
-	// ErrAIAgentInvalidMCPServer is the CreateRoom refusal of an external MCP server
-	// configuration which can never be dialled safely.
-	ErrAIAgentInvalidMCPServer = errors.New("ai-agent.errors.invalid-mcp-server")
-	// 1-on-1 session errors: a misconfigured session limit, or a caller that is
-	// not one of the participants the agent may talk to.
-	ErrAIAgentMaxConcurrentSessions = errors.New("ai-agent.errors.max-concurrent-sessions")
-	ErrAIAgentDirectSessionUsers    = errors.New("ai-agent.errors.direct-session-single-user")
-	ErrAIAgentBreakoutOneUser       = errors.New("ai-agent.errors.breakout-one-user")
-	ErrAIAgentUserNotAllowed        = errors.New("ai-agent.errors.user-not-allowed")
-	// ErrAIAgentSessionsFull is returned at join time when every concurrent AI
-	// session slot of the room is already occupied.
-	ErrAIAgentSessionsFull = errors.New("ai-agent.errors.sessions-full")
-	// ErrAIAgentAllowedUsersRequired is returned when a controlled-users room is
-	// configured without any pre-authorized participant.
-	ErrAIAgentAllowedUsersRequired = errors.New("ai-agent.errors.allowed-users-required")
-	// ErrAIAgentAutoGenUserIdUnsupported rejects a controlled-users room that also
-	// auto-generates participant ids, which would bypass the roster.
-	ErrAIAgentAutoGenUserIdUnsupported = errors.New("ai-agent.errors.auto-gen-user-id-unsupported")
-	// ErrAIAgentWorkspaceControlled rejects a manual whiteboard or shared notepad
-	// change while the agent controls those surfaces for the session.
-	ErrAIAgentWorkspaceControlled = errors.New("ai-agent.errors.workspace-controlled")
+	ErrAIAgentOnlyAdmin                = insights.ErrAIAgentOnlyAdmin
+	ErrAIAgentNotAllowed               = insights.ErrAIAgentNotAllowed
+	ErrAIAgentNotRunning               = insights.ErrAIAgentNotRunning
+	ErrAIAgentInvalidRequest           = insights.ErrAIAgentInvalidRequest
+	ErrAIAgentE2EEUnsupported          = insights.ErrAIAgentE2EEUnsupported
+	ErrAIAgentProviderMissing          = insights.ErrAIAgentProviderMissing
+	ErrAIAgentPromptRequired           = insights.ErrAIAgentPromptRequired
+	ErrAIAgentTopicRequired            = insights.ErrAIAgentTopicRequired
+	ErrAIAgentNoDelegate               = insights.ErrAIAgentNoDelegate
+	ErrAIAgentGeneric                  = insights.ErrAIAgentGeneric
+	ErrAIAgentInvalidMCPServer         = insights.ErrAIAgentInvalidMCPServer
+	ErrAIAgentMaxConcurrentSessions    = insights.ErrAIAgentMaxConcurrentSessions
+	ErrAIAgentDirectSessionUsers       = insights.ErrAIAgentDirectSessionUsers
+	ErrAIAgentBreakoutOneUser          = insights.ErrAIAgentBreakoutOneUser
+	ErrAIAgentUserNotAllowed           = insights.ErrAIAgentUserNotAllowed
+	ErrAIAgentSessionsFull             = insights.ErrAIAgentSessionsFull
+	ErrAIAgentAllowedUsersRequired     = insights.ErrAIAgentAllowedUsersRequired
+	ErrAIAgentAutoGenUserIdUnsupported = insights.ErrAIAgentAutoGenUserIdUnsupported
+	ErrAIAgentWorkspaceControlled      = insights.ErrAIAgentWorkspaceControlled
 )
 
 // Artifact and analytics errors are returned by the /auth artifact and analytics

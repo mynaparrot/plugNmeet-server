@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -13,9 +14,8 @@ import (
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 )
 
 // clampAIAgentChatText trims a participant's AI Chat message and caps it at the same bound as the server-side context injection.
@@ -297,7 +297,7 @@ func (s *InsightsModel) addLiveChatTranslationCost(ctx context.Context, roomId s
 		return
 	}
 	delta := (float64(charCount) / 1000000.0) * pricing.PricePerMillionCharacters
-	if err := s.redisService.IncrInsightsLiveCost(ctx, roomId, redisservice.LiveCostFieldChatTranslation, delta); err != nil {
+	if err := s.redisService.IncrInsightsLiveCost(ctx, roomId, insightsstore.LiveCostFieldChatTranslation, delta); err != nil {
 		s.logger.WithError(err).Error("failed to update chat translation live cost")
 	}
 }

@@ -1,0 +1,140 @@
+package insightsservice
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+)
+
+func ptrTo[T any](v T) *T { return &v }
+
+func TestNormalizeAIAgentCustomProvider(t *testing.T) {
+	longModel := strings.Repeat("m", AIAgentCustomProviderMaxModel+20)
+	in := &plugnmeet.InsightsAIAgentCustomProvider{
+		Provider:       "  OpenAI  ",
+		ApiKey:         "  sk-secret  ",
+		Endpoint:       ptrTo("  https://gw.example.com/v1  "),
+		AuthHeader:     ptrTo("   "),
+		RealtimeModel:  ptrTo("  gpt-live-1  "),
+		SummarizeModel: ptrTo(longModel),
+	}
+
+	out := NormalizeAIAgentCustomProvider(in)
+	if out.GetProvider() != "openai" {
+		t.Errorf("provider = %q, want it lowercased and trimmed", out.GetProvider())
+	}
+	if out.GetApiKey() != "sk-secret" {
+		t.Errorf("api key = %q, want it trimmed", out.GetApiKey())
+	}
+	if out.GetEndpoint() != "https://gw.example.com/v1" {
+		t.Errorf("endpoint = %q", out.GetEndpoint())
+	}
+	// an optional field left blank is dropped, never sent empty
+	if out.Endpoint == nil || out.AuthHeader != nil {
+		t.Errorf("auth header = %v, want nil", out.AuthHeader)
+	}
+	if out.GetRealtimeModel() != "gpt-live-1" {
+		t.Errorf("realtime model = %q", out.GetRealtimeModel())
+	}
+	if got := len([]rune(out.GetSummarizeModel())); got != AIAgentCustomProviderMaxModel {
+		t.Errorf("summarize model length = %d, want the cap of %d", got, AIAgentCustomProviderMaxModel)
+	}
+	if in.GetProvider() != "  OpenAI  " || in.GetApiKey() != "  sk-secret  " {
+		t.Error("the host's request must not be mutated")
+	}
+	if NormalizeAIAgentCustomProvider(nil) != nil {
+		t.Error("a missing provider must stay nil")
+	}
+}
+
+func TestValidateAIAgentCustomProviderRules(t *testing.T) {
+	valid := func() *plugnmeet.InsightsAIAgentCustomProvider {
+		return &plugnmeet.InsightsAIAgentCustomProvider{Provider: "openai", ApiKey: "sk-secret"}
+	}
+
+	cases := []struct {
+		name string
+		mut  func(cp *plugnmeet.InsightsAIAgentCustomProvider)
+		ok   bool
+	}{
+		{name: "minimal", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {}, ok: true},
+		{name: "google", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Provider = "google" }, ok: true},
+		{name: "unknown provider", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Provider = "azure" }},
+		{name: "empty key", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.ApiKey = "   " }},
+		{name: "key with a trailing newline", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.ApiKey = "sk-secret\n" }, ok: true},
+		{name: "key with an injected header", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.ApiKey = "sk-secret\r\nX-Evil: 1" }},
+		{
+			name: "https gateway endpoint",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.Endpoint = ptrTo("https://gw.example.com:8443/v1")
+			},
+			ok: true,
+		},
+		{name: "http endpoint", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Endpoint = ptrTo("http://gw.example.com/v1") }},
+		{name: "endpoint with userinfo", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+			cp.Endpoint = ptrTo("https://u:p@gw.example.com/v1")
+		}},
+		{name: "endpoint with query", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+			cp.Endpoint = ptrTo("https://gw.example.com/v1?key=1")
+		}},
+		{name: "endpoint with fragment", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Endpoint = ptrTo("https://gw.example.com/v1#x") }},
+		{name: "loopback endpoint", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Endpoint = ptrTo("https://127.0.0.1/v1") }},
+		{name: "private endpoint", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Endpoint = ptrTo("https://10.0.0.5/v1") }},
+		{name: "endpoint with a bad port", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+			cp.Endpoint = ptrTo("https://gw.example.com:99999/v1")
+		}},
+		{name: "custom header", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.AuthHeader = ptrTo("x-api-key") }, ok: true},
+		{name: "space in header", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.AuthHeader = ptrTo("x api key") }},
+		{name: "pseudo header", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.AuthHeader = ptrTo(":authority") }},
+		{name: "forbidden header", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.AuthHeader = ptrTo("Cookie") }},
+		{name: "hop-by-hop header", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.AuthHeader = ptrTo("transfer-encoding") }},
+		{
+			// the provider default fills the delegation model a gpt-live session needs
+			name: "gpt-live without a delegation model",
+			mut:  func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.RealtimeModel = ptrTo("gpt-live-1") },
+			ok:   true,
+		},
+		{
+			name: "gpt-live with a delegation model",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.RealtimeModel = ptrTo("GPT-Live-1")
+				cp.DelegationModel = ptrTo("gpt-5.4-mini")
+			},
+			ok: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := valid()
+			tc.mut(cp)
+			err := ValidateAIAgentCustomProvider(cp)
+			if tc.ok && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("the provider must be refused")
+			}
+		})
+	}
+}
+
+func TestAIAgentCustomProviderTTL(t *testing.T) {
+	// an unknown session length is left to the store default, which is what a
+	// zero duration resolves to
+	if got := AIAgentCustomProviderTTL(0); got != 0 {
+		t.Errorf("ttl = %s, want 0 to fall back to the default", got)
+	}
+	if got := AIAgentCustomProviderTTL(1800); got != 90*time.Minute {
+		t.Errorf("ttl = %s, want the session plus the buffer of 1h30m", got)
+	}
+	if got := AIAgentCustomProviderTTL(7200); got != 3*time.Hour {
+		t.Errorf("ttl = %s, want 3h", got)
+	}
+	// a very long session must still be capped to a day
+	if got := AIAgentCustomProviderTTL(uint32((48 * time.Hour).Seconds())); got != aiAgentCustomProviderKeyTTL {
+		t.Errorf("ttl = %s, want the cap of %s", got, aiAgentCustomProviderKeyTTL)
+	}
+}

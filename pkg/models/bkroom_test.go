@@ -9,6 +9,10 @@ import (
 	"testing"
 	"time"
 
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
+
+	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
@@ -358,7 +362,7 @@ func newArtifactTestEnv(t *testing.T) (*ArtifactModel, *gorm.DB, redis.Universal
 	storagePath := t.TempDir()
 	app := &config.AppConfig{
 		RedisInfo:         connections.RedisInfo{DefaultTTL: &ttl},
-		Insights:          &config.InsightsConfig{},
+		Insights:          &insights.InsightsConfig{},
 		ArtifactsSettings: &config.ArtifactsSettings{StoragePath: &storagePath},
 	}
 	rs := redisservice.New(redisservice.Args{Ctx: ctx, Rc: rc, App: app, Logger: logger})
@@ -398,7 +402,7 @@ func createTestRoomRow(t *testing.T, gdb *gorm.DB, roomId string, isBreakout boo
 func seedChatTranslationUsage(t *testing.T, rc redis.UniversalClient, roomId string) string {
 	t.Helper()
 
-	key := fmt.Sprintf("%s:%s:usage", redisservice.ChatTranslationRedisKey, roomId)
+	key := fmt.Sprintf("%s:%s:usage", insightsstore.ChatTranslationRedisKey, roomId)
 	if err := rc.HSet(context.Background(), key, map[string]interface{}{
 		redisservice.TotalUsageField: int64(120),
 		"user-1":                     int64(120),
@@ -432,7 +436,7 @@ func TestAIAgentSessionSummaryArtifactBreakoutOwnedByParent(t *testing.T) {
 	child := createTestRoomRow(t, gdb, "parent-room-bk", true, helpers.FormatBreakoutParentRoomRef(parent.RoomId, parent.ID))
 
 	summary := &plugnmeet.AIAgentSessionSummary{
-		SummarySource: AIAgentSummarySourceLocalFallback,
+		SummarySource: insightsservice.AIAgentSummarySourceLocalFallback,
 		UserInfo: &plugnmeet.RoomArtifactUserInfo{
 			UserId:   "learner-1",
 			Name:     optionalString("Learner One"),

@@ -7,8 +7,9 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
 	"github.com/sirupsen/logrus"
+
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 )
 
 // CreateMeetingSummaryArtifact handles the business logic of creating a meeting summary artifact.
@@ -57,46 +58,7 @@ func (m *ArtifactModel) CreateMeetingSummaryArtifact(roomTableId uint64, summary
 	}
 
 	// --- Create the non-deletable usage artifact, linking it to the file artifact ---
-
-	// 1. Get pricing & calculate cost
-	var promptCost, completionCost, totalCost float64
-	_, service, err := m.app.Insights.GetProviderAccountForService(insights.ServiceTypeMeetingSummarizing)
-	if err != nil {
-		log.WithError(err).Error("could not get service config for meeting_summarizing")
-	} else if service.Options != nil {
-		modelName := "default"
-		if model, ok := service.Options["summarize_model"].(string); ok {
-			modelName = model
-		}
-		pricing, err := m.app.Insights.GetServiceModelPricing(insights.ServiceTypeMeetingSummarizing, modelName)
-		if err == nil {
-			promptCost = (float64(promptTokens) / 1000000) * pricing.InputPricePerMillionTokens
-			completionCost = (float64(completionTokens) / 1000000) * pricing.OutputPricePerMillionTokens
-			totalCost = promptCost + completionCost
-		} else {
-			log.WithError(err).Warnf("could not calculate cost for meeting_summarizing model %s", modelName)
-		}
-	}
-
-	// 2. Prepare usage metadata
-	usageMetadata := &plugnmeet.RoomArtifactMetadata{
-		ProviderJobInfo: &plugnmeet.RoomArtifactProviderJobInfo{
-			JobId:    providerJobId,
-			FileName: providerFileName,
-		},
-		UsageDetails: &plugnmeet.RoomArtifactMetadata_TokenUsage{
-			TokenUsage: &plugnmeet.RoomArtifactTokenUsage{
-				PromptTokens:                  promptTokens,
-				CompletionTokens:              completionTokens,
-				TotalTokens:                   totalTokens,
-				PromptTokensEstimatedCost:     roundAndPointer(promptCost, 6),
-				CompletionTokensEstimatedCost: roundAndPointer(completionCost, 6),
-				TotalTokensEstimatedCost:      roundAndPointer(totalCost, 6),
-			},
-		},
-		// Link this usage artifact back to the file artifact.
-		ReferenceArtifactId: &fileArtifact.ArtifactId,
-	}
+	usageMetadata := insightsservice.BuildMeetingSummaryUsageMetadata(m.app.Insights, promptTokens, completionTokens, totalTokens, providerJobId, providerFileName, &fileArtifact.ArtifactId, log)
 
 	// Extends the usage-artifact ownership contract: if the summarizing activity
 	// occurred in a breakout room, the usage artifact is owned by the parent room.
@@ -123,7 +85,7 @@ func (m *ArtifactModel) CreateMeetingSummaryArtifact(roomTableId uint64, summary
 	}
 	m.setUsageArtifactProvenance(usageMetadata, roomInfo.ID, isBreakout)
 
-	// 3. Create the usage artifact.
+	// Create the usage artifact.
 	_, err = m.createAndSaveArtifact(usageRoomId, usageRoomSid, usageTableId, plugnmeet.RoomArtifactType_MEETING_SUMMARY_USAGE, usageMetadata, true, log)
 	if err != nil {
 		log.WithError(err).Error("failed to create meeting summary usage artifact")

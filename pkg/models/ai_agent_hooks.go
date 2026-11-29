@@ -8,6 +8,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 )
 
@@ -45,7 +46,7 @@ func (m *AIAgentModel) OnUserJoined(ctx context.Context, roomId, userId string) 
 	active := hosted || m.IsAgentActive(ctx, roomId)
 	if active && m.CanControlSession(ctx, roomId, userId) {
 		if hosted {
-			agent.SetLearner(aiAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, userId)))
+			agent.SetLearner(insightsservice.AIAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, userId)))
 		} else {
 			// the session runs on another node, which has to take the identity
 			if err := m.publishClusterTask(&aiAgentClusterTaskPayload{

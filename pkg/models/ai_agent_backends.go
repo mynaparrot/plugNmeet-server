@@ -12,15 +12,29 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"google.golang.org/protobuf/encoding/protojson"
 
+	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
-	"github.com/mynaparrot/plugnmeet-server/pkg/services/insights/mcp"
+	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 )
 
 // aiAgentPollTextRunes bounds a poll question, option or answer line.
 const aiAgentPollTextRunes = 500
+
+var (
+	_ mcp.PollBackend         = (*aiAgentPollBackend)(nil)
+	_ mcp.ChatBackend         = (*aiAgentChatBackend)(nil)
+	_ mcp.RoomInfoBackend     = (*aiAgentRoomBackend)(nil)
+	_ mcp.NotepadBackend      = (*aiAgentNotepadBackend)(nil)
+	_ mcp.WhiteboardBackend   = (*aiAgentWhiteboardBackend)(nil)
+	_ mcp.BreakoutBackend     = (*aiAgentBreakoutBackend)(nil)
+	_ mcp.InsightsBackend     = (*aiAgentInsightsBackend)(nil)
+	_ mcp.RoomOpsBackend      = (*aiAgentRoomOpsBackend)(nil)
+	_ mcp.ParticipantsBackend = (*aiAgentParticipantsBackend)(nil)
+	_ workspaceNats           = (*natsservice.NatsService)(nil)
+)
 
 // aiAgentPollBackend exposes PollModel to the MCP poll tools.
 type aiAgentPollBackend struct {

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/nats-io/nats.go"
@@ -47,6 +48,11 @@ type NatsService struct {
 	cs         *NatsCacheService
 	logger     *logrus.Entry
 }
+
+var (
+	_ insightsservice.RoomBroadcaster  = (*NatsService)(nil)
+	_ insightsservice.AIAgentTransport = (*NatsService)(nil)
+)
 
 type Args struct {
 	fx.In

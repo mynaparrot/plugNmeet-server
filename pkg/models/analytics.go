@@ -31,6 +31,8 @@ type analyticsNatsService interface {
 	UnmarshalRoomMetadata(metadata string) (*plugnmeet.RoomMetadata, error)
 }
 
+var _ analyticsNatsService = (*natsservice.NatsService)(nil)
+
 type AnalyticsModel struct {
 	ctx             context.Context
 	app             *config.AppConfig

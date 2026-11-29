@@ -4,18 +4,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mynaparrot/plugnmeet-insights"
 )
 
 const (
-	RecorderBot           = "RECORDER_BOT"
-	RtmpBot               = "RTMP_BOT"
-	IngressUserIdPrefix   = "ingres_"
-	AgentUserUserIdPrefix = "pnm_agent-"
-	TTSAgentUserIdPrefix  = "pnm_tts_agent-"
-	SipUserIdPrefix       = "sip_"
-	RecorderUserAuthName  = "PLUGNMEET_RECORDER_AUTH"
-	HeaderRoomId          = "Room-Id"
-	UploadFileTempDir     = "tmp"
+	RecorderBot          = "RECORDER_BOT"
+	RtmpBot              = "RTMP_BOT"
+	IngressUserIdPrefix  = "ingres_"
+	SipUserIdPrefix      = "sip_"
+	RecorderUserAuthName = "PLUGNMEET_RECORDER_AUTH"
+	HeaderRoomId         = "Room-Id"
+	UploadFileTempDir    = "tmp"
 	// LocalsCallerKey is the fiber Locals key of the trusted caller
 	// classification, set by the route middleware of the integrator surfaces.
 	LocalsCallerKey = "pnmCaller"
@@ -23,9 +23,11 @@ const (
 	// integration (Auth API, LTI, BBB), which needs curated English instead of the
 	// client i18n keys.
 	CallerIntegrator = "integrator"
-	// NativeTwinIdentitySuffix is appended to a hybrid user's userId to form
-	// the LiveKit identity of their publish-only native twin: "[userID]-native".
-	NativeTwinIdentitySuffix = "-native"
+	// Agent identity prefixes and the native twin suffix are defined by the
+	// insights module, which owns the agent participants.
+	AgentUserUserIdPrefix    = insights.AgentUserUserIdPrefix
+	TTSAgentUserIdPrefix     = insights.TTSAgentUserIdPrefix
+	NativeTwinIdentitySuffix = insights.NativeTwinIdentitySuffix
 
 	// all the time.Sleep() values
 	WaitBeforeTriggerOnAfterRoomEnded = 10 * time.Second
@@ -60,17 +62,14 @@ const (
 // for the given primary userId ("[userID]-native"). Returns the userId unchanged
 // if the "-native" suffix is already present.
 func GetNativeTwinIdentity(userId string) string {
-	if strings.HasSuffix(userId, NativeTwinIdentitySuffix) {
-		return userId
-	}
-	return userId + NativeTwinIdentitySuffix
+	return insights.GetNativeTwinIdentity(userId)
 }
 
 // PrimaryIdentityFromNative strips the native twin suffix if present, returning
 // the primary user id ("[userID]-native" -> "[userID]"). If the suffix is not
 // present the identity is returned unchanged.
 func PrimaryIdentityFromNative(identity string) string {
-	return strings.TrimSuffix(identity, NativeTwinIdentitySuffix)
+	return insights.PrimaryIdentityFromNative(identity)
 }
 
 // JoinPollOptionIds joins selected option ids into a comma-joined string ("1,2,3").

@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
 )
 
 // validateAppConfig validates the external service configuration.
@@ -29,7 +29,7 @@ func validateAppConfig(appCnf *AppConfig) error {
 
 // validateInsightsConfig rejects an ai_agent setup the provider cannot serve, so
 // a misconfigured room fails at startup instead of on its first session.
-func validateInsightsConfig(ic *InsightsConfig) error {
+func validateInsightsConfig(ic *insights.InsightsConfig) error {
 	if ic == nil || !ic.Enabled {
 		return nil
 	}
@@ -41,7 +41,7 @@ func validateInsightsConfig(ic *InsightsConfig) error {
 	if _, _, err := ic.GetProviderAccountForService(insights.ServiceTypeAIAgent); err != nil {
 		return err
 	}
-	if aiAgent.Provider != ProviderOpenAI {
+	if aiAgent.Provider != insights.ProviderOpenAI {
 		return nil
 	}
 

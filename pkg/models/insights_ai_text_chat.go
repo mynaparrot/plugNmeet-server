@@ -3,14 +3,14 @@ package models
 import (
 	"context"
 	"fmt"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
-	"github.com/mynaparrot/plugnmeet-server/pkg/services/insights/mcp"
-	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cast"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -162,7 +162,7 @@ func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, use
 	deps := s.BuildToolDependencies(roomId, userId, logger)
 	// The external servers are discovered when the chat is configured; this only
 	// warms what is still missing, so a request never waits on a remote server.
-	mcp.EnsureRoomExternalMCP(ctx, s.redisService, roomId, nil, 0, logger, deps.ExternalURLHook)
+	mcp.EnsureRoomExternalMCP(ctx, s.redisService.Store, roomId, nil, 0, logger, deps.ExternalURLHook)
 
 	reg := mcp.BuildAdminTextChatToolRegistry(s.aiAgentModel.roomAgentFeatures(roomId), deps)
 	exec := mcp.NewExecutor(mcp.ExecutorOptions{
@@ -386,7 +386,7 @@ func (s *InsightsModel) recordAITextChatUsageAndCost(ctx context.Context, roomId
 	if delta <= 0 {
 		return
 	}
-	if err := s.redisService.IncrInsightsLiveCost(ctx, roomId, redisservice.LiveCostFieldAITextChat, delta); err != nil {
+	if err := s.redisService.IncrInsightsLiveCost(ctx, roomId, insightsstore.LiveCostFieldAITextChat, delta); err != nil {
 		s.logger.WithError(err).Error("failed to update ai text chat live cost")
 	}
 }

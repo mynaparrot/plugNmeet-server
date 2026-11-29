@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/livekit/protocol/livekit"
+	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/logging"
@@ -35,7 +37,7 @@ type AppConfig struct {
 	AnalyticsSettings   *AnalyticsSettings         `yaml:"analytics_settings"`
 	ArtifactsSettings   *ArtifactsSettings         `yaml:"artifacts_settings"`
 	NatsInfo            NatsInfo                   `yaml:"nats_info"`
-	Insights            *InsightsConfig            `yaml:"insights"`
+	Insights            *insights.InsightsConfig   `yaml:"insights"`
 	TurnServer          *TurnConfig                `yaml:"turn_server"`
 	Hooks               *hooks.Config              `yaml:"hooks"`
 }
@@ -394,4 +396,19 @@ func FormatDBTable(table string) string {
 
 func IsUserIdInternal(userId string) bool {
 	return strings.HasPrefix(userId, IngressUserIdPrefix) || strings.HasPrefix(userId, AgentUserUserIdPrefix) || strings.HasPrefix(userId, SipUserIdPrefix) || strings.HasPrefix(userId, TTSAgentUserIdPrefix)
+}
+
+// NewInsightsAppConfig narrows the server config to the view the insights
+// service needs.
+func NewInsightsAppConfig(conf *AppConfig) *insightsservice.AppConfig {
+	return &insightsservice.AppConfig{
+		Insights: conf.Insights,
+		Hooks:    conf.Hooks,
+		LivekitInfo: insightsservice.LivekitConfig{
+			Host:   conf.LivekitInfo.Host,
+			ApiKey: conf.LivekitInfo.ApiKey,
+			Secret: conf.LivekitInfo.Secret,
+		},
+		ArtifactsStoragePath: conf.ArtifactsSettings.StoragePath, // it's always populated in InitAppConfig
+	}
 }

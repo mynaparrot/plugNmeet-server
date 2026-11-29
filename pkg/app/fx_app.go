@@ -107,7 +107,7 @@ func ExecuteBootstrapTasks(lc fx.Lifecycle, ctx context.Context, cancel context.
 }
 
 var BootstrapModule = fx.Module("bootstrap",
-	fx.Provide(provideAppConfig, provideLogger),
+	fx.Provide(provideAppConfig, config.NewInsightsAppConfig, provideLogger),
 	fx.Invoke(ExecuteBootstrapTasks),
 )
 
@@ -130,7 +130,7 @@ var HelperModule = fx.Module("helpers",
 )
 
 // wireCircularModels is a dedicated Invoke function for wiring circular model dependencies.
-func wireCircularModels(rm *models.RoomModel, bm *models.BreakoutRoomModel, um *models.UserModel, natsModel *models.NatsModel, analyticsModel *models.AnalyticsModel, artifactModel *models.ArtifactModel, pollModel *models.PollModel, aiAgentModel *models.AIAgentModel, recordingModel *models.RecordingModel, insightsModel *models.InsightsModel) {
+func wireCircularModels(rm *models.RoomModel, bm *models.BreakoutRoomModel, um *models.UserModel, natsModel *models.NatsModel, analyticsModel *models.AnalyticsModel, artifactModel *models.ArtifactModel, pollModel *models.PollModel, aiAgentModel *models.AIAgentModel, insightsModel *models.InsightsModel) {
 	rm.SetBreakoutRoomModel(bm)
 	um.SetBreakoutRoomModel(bm)
 	natsModel.SetBreakoutRoomModel(bm)
@@ -138,8 +138,6 @@ func wireCircularModels(rm *models.RoomModel, bm *models.BreakoutRoomModel, um *
 	pollModel.SetAIAgentModel(aiAgentModel)
 	aiAgentModel.SetRoomModel(rm)
 	aiAgentModel.SetBreakoutRoomModel(bm)
-	aiAgentModel.SetRecordingModel(recordingModel)
-	aiAgentModel.SetInsightsModel(insightsModel)
 	aiAgentModel.SetArtifactModel(artifactModel)
 	insightsModel.SetAIAgentModel(aiAgentModel)
 }

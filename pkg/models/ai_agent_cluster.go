@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
 	"github.com/nats-io/nats.go"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/proto"
@@ -118,7 +119,7 @@ func (m *AIAgentModel) HandleIncomingClusterTask(msg *nats.Msg) {
 		}
 	case aiAgentClusterTaskSetLearner:
 		if agent, ok := m.hostedAgent(payload.RoomId); ok {
-			agent.SetLearner(aiAgentLearnerIdentity(m.aiAgentParticipantInfo(payload.RoomId, payload.UserId)))
+			agent.SetLearner(insightsservice.AIAgentLearnerIdentity(m.aiAgentParticipantInfo(payload.RoomId, payload.UserId)))
 		}
 	case aiAgentClusterTaskCancelStopTimer:
 		m.cancelStopTimer(payload.RoomId)

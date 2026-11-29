@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
@@ -11,11 +13,14 @@ import (
 )
 
 const (
-	Prefix          = "pnm:"
-	TotalUsageField = "total_usage"
+	Prefix          = insightsstore.Prefix
+	TotalUsageField = insightsstore.TotalUsageField
 )
 
+// RedisService is the room/session state store of b-server. The insights
+// counters and AI agent state live in the embedded insights store.
 type RedisService struct {
+	*insightsstore.Store
 	ctx              context.Context
 	rc               redis.UniversalClient
 	defaultTTL       time.Duration
@@ -23,6 +28,13 @@ type RedisService struct {
 	renewScriptExec  *redis.Script
 	logger           *logrus.Entry
 }
+
+var (
+	_ mcp.CacheStore     = (*RedisService)(nil)
+	_ mcp.QuizStore      = (*RedisService)(nil)
+	_ mcp.QuizDraftStore = (*RedisService)(nil)
+	_ mcp.ProgressStore  = (*RedisService)(nil)
+)
 
 type Args struct {
 	fx.In
@@ -33,18 +45,16 @@ type Args struct {
 }
 
 func New(args Args) *RedisService {
+	logger := args.Logger.WithField("service", "redis")
 	return &RedisService{
+		Store:            insightsstore.New(insightsstore.Args{Ctx: args.Ctx, Rc: args.Rc, DefaultTTL: *args.App.RedisInfo.DefaultTTL, Logger: logger}),
 		ctx:              args.Ctx,
 		rc:               args.Rc,
 		defaultTTL:       *args.App.RedisInfo.DefaultTTL,
 		unlockScriptExec: redis.NewScript(unlockScript),
 		renewScriptExec:  redis.NewScript(renewScript),
-		logger:           args.Logger.WithField("service", "redis"),
+		logger:           logger,
 	}
-}
-
-func (s *RedisService) GetRedisClient() redis.UniversalClient {
-	return s.rc
 }
 
 func (s *RedisService) DeleteKeys(allKeys []string) error {

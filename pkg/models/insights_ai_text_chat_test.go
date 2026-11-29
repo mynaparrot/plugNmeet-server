@@ -1,0 +1,364 @@
+package models
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	"github.com/mynaparrot/plugnmeet-insights/providers/fake"
+	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/redis/go-redis/v9"
+	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+// metadataJetStream serves one room metadata document from the room bucket, so the
+// models run without a NATS server.
+type metadataJetStream struct {
+	jetstream.JetStream
+	raw []byte
+}
+
+func (j metadataJetStream) KeyValue(context.Context, string) (jetstream.KeyValue, error) {
+	return metadataKV{raw: j.raw}, nil
+}
+
+type metadataKV struct {
+	jetstream.KeyValue
+	raw []byte
+}
+
+func (kv metadataKV) Get(context.Context, string) (jetstream.KeyValueEntry, error) {
+	return metadataEntry{raw: kv.raw}, nil
+}
+
+type metadataEntry struct {
+	jetstream.KeyValueEntry
+	raw []byte
+}
+
+func (e metadataEntry) Value() []byte { return e.raw }
+
+func newInsightsTestModelWithMetadata(t *testing.T, meta *plugnmeet.RoomMetadata) *InsightsModel {
+	t.Helper()
+
+	raw, err := protojson.Marshal(meta)
+	if err != nil {
+		t.Fatalf("marshal room metadata: %v", err)
+	}
+	ttl := 2 * time.Hour
+	m := newInsightsTestModel(newAIAgentTestRedis(t))
+	m.natsService = natsservice.New(natsservice.Args{
+		Ctx:    context.Background(),
+		App:    &config.AppConfig{NatsInfo: config.NatsInfo{DefaultTTL: &ttl}},
+		Js:     metadataJetStream{raw: raw},
+		Logger: logrus.New(),
+	})
+
+	return m
+}
+
+func aiChatRequestFrom(src plugnmeet.InsightsAIRequestSource) *plugnmeet.InsightsAIRequestSource {
+	return &src
+}
+
+// aiChatRoomMetadata builds the metadata of a room that carries the AI agent
+// features, either as a 1-on-1 session room or as a normal room, plus an enabled
+// AI text chat feature whose allow-list excludes the test user.
+func aiChatRoomMetadata(isBreakoutRoom, isAgentAllowed bool) *plugnmeet.RoomMetadata {
+	return &plugnmeet.RoomMetadata{
+		IsBreakoutRoom: isBreakoutRoom,
+		RoomFeatures: &plugnmeet.RoomCreateFeatures{
+			InsightsFeatures: &plugnmeet.InsightsFeatures{
+				IsAllow: true,
+				AiAgentFeatures: &plugnmeet.InsightsAIAgentFeatures{
+					IsAllow:          isAgentAllowed,
+					AllowChatMessage: true,
+				},
+				AiFeatures: &plugnmeet.InsightsAIFeatures{
+					IsAllow: true,
+					AiTextChatFeatures: &plugnmeet.InsightsAITextChatFeatures{
+						IsAllow:           true,
+						IsEnabled:         true,
+						IsAllowedEveryone: false,
+					},
+				},
+			},
+		},
+	}
+}
+
+// TestExecuteAITextChatRouting locks in that only a 1-on-1 AI agent session room
+// forwards an AI Chat message to the agent. A group room or the parent lobby of
+// per-user sessions inherits ai_agent_features.is_allow but runs no agent, so its
+// text chat must keep using the configured provider instead of failing with
+// ai-agent.errors.session-not-started.
+func TestExecuteAITextChatRouting(t *testing.T) {
+	tests := []struct {
+		name string
+		meta *plugnmeet.RoomMetadata
+		req  *plugnmeet.InsightsAITextChatContent
+		want string
+	}{
+		{
+			name: "1-on-1 agent session room routes to the agent",
+			meta: aiChatRoomMetadata(true, true),
+			req: &plugnmeet.InsightsAITextChatContent{
+				Text:        "hello",
+				RequestFrom: aiChatRequestFrom(plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT),
+			},
+			want: "ai-agent.errors.session-not-started",
+		},
+		{
+			name: "normal room with agent features falls through to the provider",
+			meta: aiChatRoomMetadata(false, true),
+			req: &plugnmeet.InsightsAITextChatContent{
+				Text:        "hello",
+				RequestFrom: aiChatRequestFrom(plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT),
+			},
+			want: "insights.ai-text-chat.not-allowed",
+		},
+		{
+			name: "breakout room without the agent falls through to the provider",
+			meta: aiChatRoomMetadata(true, false),
+			req: &plugnmeet.InsightsAITextChatContent{
+				Text:        "hello",
+				RequestFrom: aiChatRequestFrom(plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT),
+			},
+			want: "insights.ai-text-chat.not-allowed",
+		},
+		{
+			name: "notepad request in a 1-on-1 room stays on its own surface",
+			meta: aiChatRoomMetadata(true, true),
+			req: &plugnmeet.InsightsAITextChatContent{
+				Text:        "hello",
+				RequestFrom: aiChatRequestFrom(plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_NOTEPAD),
+			},
+			want: "insights.ai-text-chat.not-allowed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newInsightsTestModelWithMetadata(t, tt.meta)
+
+			err := m.ExecuteAITextChat(tt.req, "room-1", "user-1")
+			if err == nil {
+				t.Fatalf("ExecuteAITextChat() returned no error, want %q", tt.want)
+			}
+			if err.Error() != tt.want {
+				t.Fatalf("ExecuteAITextChat() error = %q, want %q", err.Error(), tt.want)
+			}
+		})
+	}
+}
+
+func newInsightsTestModel(rc redis.UniversalClient) *InsightsModel {
+	aiAgent := newAIAgentTestModel(rc)
+
+	return &InsightsModel{
+		ctx:          context.Background(),
+		redisService: aiAgent.redisService,
+		logger:       aiAgent.logger,
+	}
+}
+
+// chatOnlyProvider hides the tool support of a provider, so the fallback path of
+// textChatStream can be exercised.
+type chatOnlyProvider struct {
+	insights.Provider
+}
+
+func newPromptHistory() []*plugnmeet.InsightsAITextChatContent {
+	return []*plugnmeet.InsightsAITextChatContent{
+		{
+			Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+			Text: "prepare a quiz about the lesson",
+		},
+	}
+}
+
+func drainChatStream(t *testing.T, stream <-chan *plugnmeet.InsightsAITextChatStreamResult) string {
+	t.Helper()
+
+	var text strings.Builder
+	last := false
+	for res := range stream {
+		text.WriteString(res.GetText())
+		last = last || res.GetIsLastChunk()
+	}
+	if !last {
+		t.Error("the stream must end with a last chunk")
+	}
+
+	return text.String()
+}
+
+func TestAITextChatAttachesToolsOnlyForAdmin(t *testing.T) {
+	model := &InsightsModel{aiAgentModel: &AIAgentModel{}}
+	runner := &insights.AITextChatToolRunner{
+		Tools: []*insights.MCPToolSpec{{Name: "draft_quiz"}},
+		Execute: func(ctx context.Context, callID, name, argsJSON string) (string, bool) {
+			return `{"ok":true}`, false
+		},
+	}
+
+	cases := []struct {
+		name        string
+		requestFrom plugnmeet.InsightsAIRequestSource
+		ephemeral   bool
+		userInfo    *plugnmeet.NatsKvUserInfo
+		wantTools   bool
+	}{
+		{
+			name:        "admin chat",
+			requestFrom: plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT,
+			userInfo:    &plugnmeet.NatsKvUserInfo{UserId: "admin-1", IsAdmin: true},
+			wantTools:   true,
+		},
+		{
+			name:        "non admin chat",
+			requestFrom: plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT,
+			userInfo:    &plugnmeet.NatsKvUserInfo{UserId: "user-1", IsAdmin: false},
+		},
+		{
+			name:        "unknown user",
+			requestFrom: plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT,
+		},
+		{
+			name:        "admin notepad is ephemeral",
+			requestFrom: plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_NOTEPAD,
+			ephemeral:   true,
+			userInfo:    &plugnmeet.NatsKvUserInfo{UserId: "admin-1", IsAdmin: true},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var tools *insights.AITextChatToolRunner
+			if model.shouldAttachAdminTools(tc.requestFrom, tc.ephemeral, tc.userInfo) {
+				tools = runner
+			}
+
+			history := newPromptHistory()
+			provider := fake.NewProvider()
+			provider.ChatChunks = []string{"here you go"}
+
+			stream, err := textChatStream(context.Background(), provider, "chat-model", history, tools)
+			if err != nil {
+				t.Fatalf("stream failed: %v", err)
+			}
+			if got := drainChatStream(t, stream); got != "here you go" {
+				t.Errorf("streamed text = %q", got)
+			}
+
+			requests := provider.ChatRequests()
+			if len(requests) != 1 {
+				t.Fatalf("chat requests = %d, want 1", len(requests))
+			}
+			request := requests[0]
+			if got := len(request.Tools) > 0; got != tc.wantTools {
+				t.Fatalf("tools attached = %v, want %v (tools %+v)", got, tc.wantTools, request.Tools)
+			}
+			if !tc.wantTools {
+				if got := request.History[0].GetText(); got != history[0].GetText() {
+					t.Errorf("a request without tools must keep the stored history, first item = %q", got)
+				}
+				return
+			}
+
+			// The tool instructions travel to the provider only.
+			if got := request.History[0].GetRole(); got != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM {
+				t.Errorf("first provider message role = %s, want system", got)
+			}
+			prompt := request.History[0].GetText()
+			for _, want := range []string{"draft_quiz", "publish_quiz", "approval", "Speech-to-Text", "\"T\" icon", "spoken language", "first-priority authoritative source of truth", "keeping strictly within any specified chapter or page range", "ground the questions in the room's active context", "check connected ext_* question-bank or lesson/documentation tools first", "active whiteboard (whiteboard_capture_snapshot), existing polls (get_poll_results)", "meeting title and welcome message (get_room_info)", "connect the questions to both (e.g. PHP + HTML) so they stay anchored to the session"} {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("the admin tool instructions must mention %q", want)
+				}
+			}
+			if got := request.History[len(request.History)-1].GetText(); got != history[0].GetText() {
+				t.Errorf("the user prompt must stay last, got %q", got)
+			}
+			if got := history[0].GetRole(); got != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER {
+				t.Error("the stored history must not be mutated")
+			}
+			if got := history[0].GetText(); got != "prepare a quiz about the lesson" {
+				t.Errorf("the stored prompt changed to %q", got)
+			}
+		})
+	}
+}
+
+func TestAITextChatFallsBackWhenTheProviderHasNoTools(t *testing.T) {
+	history := newPromptHistory()
+	provider := fake.NewProvider()
+	provider.ChatChunks = []string{"plain answer"}
+
+	// The wrapper hides AITextChatStreamWithTools.
+	stream, err := textChatStream(context.Background(), chatOnlyProvider{Provider: provider}, "chat-model", history, &insights.AITextChatToolRunner{
+		Tools:   []*insights.MCPToolSpec{{Name: "draft_quiz"}},
+		Execute: func(context.Context, string, string, string) (string, bool) { return "{}", false },
+	})
+	if err != nil {
+		t.Fatalf("stream failed: %v", err)
+	}
+	if got := drainChatStream(t, stream); got != "plain answer" {
+		t.Errorf("streamed text = %q", got)
+	}
+
+	requests := provider.ChatRequests()
+	if len(requests) != 1 || len(requests[0].Tools) != 0 {
+		t.Fatalf("the plain stream must be used, requests = %+v", requests)
+	}
+	if got := requests[0].History[0].GetRole(); got != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER {
+		t.Error("the fallback must not add the tool instructions")
+	}
+}
+
+func TestAITextChatToolRunnerExecutesTools(t *testing.T) {
+	rc := newAIAgentTestRedis(t)
+	aiAgent := newAIAgentTestModel(rc)
+	model := newInsightsTestModel(rc)
+	model.aiAgentModel = aiAgent
+
+	runner := &insights.AITextChatToolRunner{
+		Tools: []*insights.MCPToolSpec{{Name: mcp.ToolNotepadRead}},
+		Execute: func(ctx context.Context, callID, name, argsJSON string) (string, bool) {
+			return `{"ok":true}`, false
+		},
+	}
+
+	provider := fake.NewProvider()
+	provider.ChatToolCalls = []fake.ScriptedToolCall{{Name: mcp.ToolNotepadRead, ArgsJSON: "{}"}}
+	provider.ChatChunks = []string{"done"}
+
+	stream, err := textChatStream(context.Background(), provider, "chat-model", newPromptHistory(), runner)
+	if err != nil {
+		t.Fatalf("stream failed: %v", err)
+	}
+	_ = drainChatStream(t, stream)
+
+	executions := provider.ToolExecutions()
+	if len(executions) != 1 || executions[0].Name != mcp.ToolNotepadRead || executions[0].IsError {
+		t.Fatalf("tool executions = %+v", executions)
+	}
+}
+
+func TestShouldAttachAdminToolsNeedsTheAgentModel(t *testing.T) {
+	userInfo := &plugnmeet.NatsKvUserInfo{UserId: "admin-1", IsAdmin: true}
+	requestFrom := plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT
+
+	if (&InsightsModel{}).shouldAttachAdminTools(requestFrom, false, userInfo) {
+		t.Error("an unwired model must not attach tools")
+	}
+	if !(&InsightsModel{aiAgentModel: &AIAgentModel{}}).shouldAttachAdminTools(requestFrom, false, userInfo) {
+		t.Error("an admin chat request must attach tools")
+	}
+}
