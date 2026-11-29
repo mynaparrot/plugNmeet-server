@@ -645,6 +645,57 @@ func TestToolResponseScheduling(t *testing.T) {
 	}
 }
 
+func TestLiveSessionProgressOnlyTurnResumes(t *testing.T) {
+	// Gemini praises the finished sentence, then only records progress: nothing
+	// visible explains that result, so it must resume generation with the next
+	// exercise instead of leaving the participant waiting.
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+	s.trackNarration([]insights.RealtimeEvent{
+		{Type: insights.RealtimeEventTranscriptAgent, Text: "That's perfect! Your sentence is complete."},
+		{Type: insights.RealtimeEventToolCall, CallID: "call-1", ToolName: "record_learning_progress"},
+	})
+
+	if err := s.SendToolResult("call-1", "record_learning_progress", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 1 {
+		t.Fatalf("expected 1 tool response, got %d", len(conn.tools))
+	}
+	if got := conn.tools[0].FunctionResponses[0].Scheduling; got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Errorf("progress-only scheduling = %s, want %s", got, genai.FunctionResponseSchedulingWhenIdle)
+	}
+}
+
+func TestLiveSessionProgressWithActionTurnStaysSilent(t *testing.T) {
+	// The same turn also writes to the board, so the progress result is no
+	// longer the only thing to act on and must stay silent.
+	const writeID = "call-write"
+	for _, order := range [][]string{{writeID, "call-1"}, {"call-1", writeID}} {
+		conn := &fakeConn{}
+		s := newTestLiveSession(conn)
+		s.trackNarration([]insights.RealtimeEvent{
+			{Type: insights.RealtimeEventTranscriptAgent, Text: "Nice work, let me save that and show you the next one."},
+			{Type: insights.RealtimeEventToolCall, CallID: "call-1", ToolName: "record_learning_progress"},
+			{Type: insights.RealtimeEventToolCall, CallID: writeID, ToolName: "whiteboard_write_content"},
+		})
+		for _, id := range order {
+			name := "record_learning_progress"
+			if id == writeID {
+				name = "whiteboard_write_content"
+			}
+			if err := s.SendToolResult(id, name, `{"ok":true}`, false); err != nil {
+				t.Fatalf("SendToolResult(%s): %v", name, err)
+			}
+		}
+		for i, resp := range conn.tools {
+			if got := resp.FunctionResponses[0].Scheduling; got != genai.FunctionResponseSchedulingSilent {
+				t.Errorf("order %v response %d: scheduling = %s, want %s", order, i, got, genai.FunctionResponseSchedulingSilent)
+			}
+		}
+	}
+}
+
 func TestLiveSessionSendToolResultScheduling(t *testing.T) {
 	conn := &fakeConn{}
 	s := newTestLiveSession(conn)

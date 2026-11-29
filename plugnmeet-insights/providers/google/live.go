@@ -463,6 +463,12 @@ type liveSession struct {
 	unnarrated map[string]struct{}
 	// turnNarrated reports whether the turn being translated already spoke.
 	turnNarrated bool
+	// turnAction reports whether the turn being translated called a tool with a
+	// visible effect, which is what the model explains once it has settled.
+	turnAction bool
+	// soloProgress holds the bookkeeping calls that are still their turn's only
+	// call, so their result is all the model has to act on.
+	soloProgress map[string]struct{}
 }
 
 func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
@@ -474,12 +480,17 @@ func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
 		pendingCalls: make(map[string]struct{}),
 		turnCalls:    make(map[string]struct{}),
 		unnarrated:   make(map[string]struct{}),
+		soloProgress: make(map[string]struct{}),
 	}
 }
 
 // trackNarration records whether the turn that issued a tool call spoke before it.
 // Gemini usually calls a write tool in a silent turn and explains the result only after it arrives,
 // so the scheduling of that result depends on this.
+//
+// A bookkeeping call is tracked separately while it stays its turn's only call:
+// it changes nothing the model could talk about, so the next step of the lesson
+// has to come from its result even when the turn already spoke.
 func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
@@ -492,6 +503,20 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 			}
 			s.pendingCalls[ev.CallID] = struct{}{}
 			s.turnCalls[ev.CallID] = struct{}{}
+			if isBookkeepingTool(ev.ToolName) {
+				// The turn may have spoken, but only saved progress: its result
+				// carries the next step of the lesson.
+				if !s.turnAction {
+					s.soloProgress[ev.CallID] = struct{}{}
+				}
+			} else if ev.ToolName != toolReportOffTopic {
+				// A visible action is what this turn explains, so the progress
+				// result of the same turn adds context only.
+				s.turnAction = true
+				for callID := range s.turnCalls {
+					delete(s.soloProgress, callID)
+				}
+			}
 			if !s.turnNarrated {
 				s.unnarrated[ev.CallID] = struct{}{}
 			}
@@ -503,6 +528,7 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 			}
 		case insights.RealtimeEventTurnComplete, insights.RealtimeEventInterrupted:
 			s.turnNarrated = false
+			s.turnAction = false
 			s.turnCalls = make(map[string]struct{})
 		}
 	}
@@ -526,11 +552,16 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 		delete(s.pendingCalls, id)
 		delete(s.turnCalls, id)
 		delete(s.unnarrated, id)
+		delete(s.soloProgress, id)
 	}
 }
 
 // settleToolCall forgets one answered call and reports whether its turn already
-// spoke and whether every sibling call has settled too.
+// explained it and whether every sibling call has settled too.
+//
+// A bookkeeping call that stayed its turn's only call counts as unexplained even
+// when the turn spoke: the model praised the work, then saved progress, and the
+// next exercise lives in that result.
 func (s *liveSession) settleToolCall(callID string) (narrated, settled bool) {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
@@ -541,7 +572,9 @@ func (s *liveSession) settleToolCall(callID string) (narrated, settled bool) {
 
 	_, unnarrated := s.unnarrated[callID]
 	delete(s.unnarrated, callID)
-	return !unnarrated, settled
+	_, soloProgress := s.soloProgress[callID]
+	delete(s.soloProgress, callID)
+	return !unnarrated && !soloProgress, settled
 }
 
 func (s *liveSession) Events() <-chan insights.RealtimeEvent {
@@ -619,6 +652,15 @@ func isReadOnlyTool(toolName string) bool {
 	return ok || strings.HasPrefix(toolName, "ext_")
 }
 
+// toolReportOffTopic files a boundary report without touching the room.
+const toolReportOffTopic = "report_off_topic_attempt"
+
+// isBookkeepingTool reports whether a tool only stores internal state, so its
+// call leaves nothing on the board, the notepad or the quiz to explain.
+func isBookkeepingTool(toolName string) bool {
+	return toolName == "record_learning_progress"
+}
+
 // toolResponseScheduling decides whether a tool result resumes generation.
 //
 // A result that arrives while a sibling call is still running stays silent:
@@ -630,7 +672,8 @@ func isReadOnlyTool(toolName string) bool {
 // acknowledgement to the context; resuming generation there makes Gemini repeat
 // the tool or chain more of them. A write tool called in a silent turn is the
 // opposite case: that is exactly the turn the model wants the result for in
-// order to explain it.
+// order to explain it, and a turn that only recorded progress arrives here as
+// unnarrated for the same reason (see settleToolCall).
 //
 // Scheduling is only honoured for NON_BLOCKING declarations (see
 // buildLiveFunctionDeclarations); the rest keeps Gemini's WHEN_IDLE default.

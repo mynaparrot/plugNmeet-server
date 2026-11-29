@@ -252,6 +252,21 @@ func TestBuildLockedSystemInstructionForbidsToolExfiltration(t *testing.T) {
 	}
 }
 
+func TestBuildLockedSystemInstructionKeepsLessonMovingAfterReview(t *testing.T) {
+	instruction := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
+	for _, want := range []string{
+		"NEVER end your turn with only praise or feedback",
+		"immediately advance the lesson",
+		"so the participant never has to ask \"what is next?\"",
+		"Never call unlock_board or set_workspace_lock action=\"unlock\" just because a drawing or writing tool failed while opening",
+		"retry the same drawing or writing tool directly",
+	} {
+		if !strings.Contains(instruction, want) {
+			t.Errorf("the locked instruction must contain %q", want)
+		}
+	}
+}
+
 func TestBuildTopicAnchorMessage(t *testing.T) {
 	cfg := testBoundaryConfig("teacher")
 

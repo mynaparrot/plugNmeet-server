@@ -14,6 +14,10 @@ const (
 	ProgressStatusPracticing  = "practicing"
 	ProgressStatusMastered    = "mastered"
 	ProgressStatusNeedsReview = "needs_review"
+
+	// progressNextStep keeps the lesson moving: recording progress must never be
+	// the last thing the agent does after reviewing participant work.
+	progressNextStep = "Continue the lesson in this turn: if you have not yet presented or drawn the next exercise, example, correction, or question for the participant, do so now so the conversation keeps moving."
 )
 
 func registerProgressTools(reg *Registry, deps ToolDependencies) {
@@ -26,7 +30,8 @@ func registerProgressTools(reg *Registry, deps ToolDependencies) {
 		Spec: &insights.MCPToolSpec{
 			Name: ToolRecordLearningProgress,
 			Description: "Record what the participant has learned for the next session summary. " +
-				"Call it when a concept is introduced, practised, mastered or needs review.",
+				"Call it when a concept is introduced, practised, mastered or needs review. " +
+				"Recording progress does not end the turn: when reviewing participant work, also present or draw the next exercise, correction, or question in the same turn.",
 			InputSchema: objectSchema(map[string]any{
 				"concept": stringProp("The concept, e.g. \"past tense of irregular verbs\".", 120),
 				"status":  enumProp("How well the participant knows it now.", ProgressStatusIntroduced, ProgressStatusPracticing, ProgressStatusMastered, ProgressStatusNeedsReview),
@@ -41,11 +46,16 @@ func registerProgressTools(reg *Registry, deps ToolDependencies) {
 			if err := deps.Progress.RecordAILearningProgress(ctx, call.RoomID, entry); err != nil {
 				return errorResult(call, "the progress could not be recorded: %s", err.Error()), nil
 			}
-			return resultJSON(call, map[string]any{
+			out := map[string]any{
 				"saved":   true,
 				"concept": entry.Concept,
 				"status":  entry.Status,
-			}), nil
+			}
+			switch entry.Status {
+			case ProgressStatusMastered, ProgressStatusPracticing, ProgressStatusNeedsReview:
+				out["next_step"] = progressNextStep
+			}
+			return resultJSON(call, out), nil
 		},
 	})
 }
