@@ -78,7 +78,8 @@ func registerWorkspaceLockTool(reg *Registry, deps ToolDependencies) {
 				"surface": enumProp("Which surface to control.", "whiteboard", "shared_notepad", "both"),
 				"action": enumProp("'unlock' lets the participant draw/write (ONLY for their turn, NEVER for your own "+
 					"drawing), 'lock' returns it to view-only, 'open' shows it view-only, 'close' hides it.", "unlock", "lock", "open", "close"),
-				"user_id": stringProp("Specific participant user_id, or omit/'all' for everyone.", 120),
+				"user_id":                    stringProp("Specific participant user_id, or omit/'all' for everyone.", 120),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "surface", "action"),
 		},
 		Handler: func(ctx context.Context, call ToolCall) (ToolResult, error) {

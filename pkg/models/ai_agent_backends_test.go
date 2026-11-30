@@ -748,3 +748,19 @@ func TestAIAgentControlsWorkspace(t *testing.T) {
 		})
 	}
 }
+
+// A new poll or quiz from the agent closes the room's open polls first, so
+// multiple polls never run at the same time.
+func TestRunningPollIDs(t *testing.T) {
+	got := runningPollIDs([]*plugnmeet.PollInfo{
+		{Id: "running-1", IsRunning: true},
+		{Id: "closed-1", IsRunning: false},
+		{Id: "", IsRunning: true},
+		nil,
+		{Id: "running-2", IsRunning: true},
+	})
+
+	if want := []string{"running-1", "running-2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("runningPollIDs() = %v, want %v", got, want)
+	}
+}

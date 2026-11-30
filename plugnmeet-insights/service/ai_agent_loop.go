@@ -111,8 +111,12 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		if a.publisher != nil {
 			a.publisher.EndSegment()
 		}
+		// The check-in clock starts once the agent's own turn is over, so a queued playout is still heard as speech.
+		a.markWaitClockTurnCompleted()
 		// A turn that ends while paused must not flip the paused state back.
 		a.finishSpeakingOrListen()
+		// A turn that was already listening (a silent tool turn) does not change state again, so the clock is armed here too.
+		a.armWaitClock()
 		// A tool call closes its own silent turn: counting it would fire the
 		// anchor on action turns that produced no speech.
 		if a.toolTurn.Swap(false) {

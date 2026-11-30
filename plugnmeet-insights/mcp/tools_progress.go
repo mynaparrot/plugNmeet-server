@@ -17,7 +17,7 @@ const (
 
 	// progressNextStep keeps the lesson moving: recording progress must never be
 	// the last thing the agent does after reviewing participant work.
-	progressNextStep = "Continue the lesson in this turn: if you have not yet presented or drawn the next exercise, example, correction, or question for the participant, do so now so the conversation keeps moving."
+	progressNextStep = "Continue the lesson: if the participant's answer needed correction or explanation, stay on the current item until it is clear; if the current item is complete and you have not yet presented the next question or exercise in this turn, introduce it now and read any new whiteboard prompt aloud so your voice matches the board."
 )
 
 func registerProgressTools(reg *Registry, deps ToolDependencies) {

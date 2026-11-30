@@ -67,12 +67,17 @@ const (
 	externalMCPClientVersion = "1.0.0"
 
 	externalMCPResourceToolName = "read_resource"
-	externalMCPDescriptionChars = 160
+	// externalMCPFallbackRemoteTool names the tool registered for a server whose
+	// discovery failed, so the model keeps the tool its instructions name.
+	externalMCPFallbackRemoteTool = "query"
+	externalMCPDescriptionChars   = 160
 
 	externalMCPKeyTTL    = 2 * time.Hour
 	externalMCPAquireTTL = time.Second
 
-	externalMCPClientTimeout = ExternalMCPRequestTimeout
+	// externalMCPClientTimeout lets one round-trip outlast the per-call budget,
+	// so a cold remote server still completes initialize plus the listings.
+	externalMCPClientTimeout = 2 * ExternalMCPRequestTimeout
 
 	// externalMCPRegistrationTimeout bounds the Redis read done while a session
 	// registry is built.
@@ -468,6 +473,10 @@ func registerExternalMCPTools(reg *Registry, deps ToolDependencies) {
 }
 
 // RegisterCached adds the room's pre-warmed external tools to reg.
+//
+// A server whose warm-up discovery failed still gets one fallback query tool, so
+// the model keeps every tool its instructions name and can reach the server once
+// it wakes up, instead of silently losing it.
 func (m *ExternalMCPManager) RegisterCached(ctx context.Context, reg *Registry, roomID string) {
 	if m == nil || m.store == nil || reg == nil || roomID == "" {
 		return
@@ -480,15 +489,30 @@ func (m *ExternalMCPManager) RegisterCached(ctx context.Context, reg *Registry, 
 		return
 	}
 	cached, err := m.store.LoadExternalMCPTools(ctx, roomID)
-	if err != nil || len(cached) == 0 {
-		if err != nil {
-			m.logger.WithField("room_id", roomID).WithError(err).Warn("external mcp tools could not be loaded")
+	if err != nil {
+		m.logger.WithField("room_id", roomID).WithError(err).Warn("external mcp tools could not be loaded")
+	}
+
+	// A server belongs to the feature that configured it: the AI agent must not
+	// call the text chat's servers and vice versa. The slugs follow the warm-up's
+	// order, so a fallback tool never collides with a discovered one.
+	var (
+		scoped    []string
+		slugs     = make(map[string]string, len(servers))
+		usedSlugs = map[string]int{}
+	)
+	for _, key := range sortedServerKeys(servers) {
+		server := servers[key]
+		if server == nil || strings.TrimSpace(server.GetUrl()) == "" || !mcpScopeAllows(server.GetScope(), m.scope) {
+			continue
 		}
-		return
+		scoped = append(scoped, key)
+		slugs[key] = uniqueExternalMCPSlug(externalMCPSlug(key), usedSlugs)
 	}
 
 	uncached := &atomic.Int32{}
 	registered := 0
+	covered := map[string]bool{}
 	for _, entry := range cached {
 		if registered >= MaxTotalExternalMCPTools {
 			break
@@ -500,8 +524,6 @@ func (m *ExternalMCPManager) RegisterCached(ctx context.Context, reg *Registry, 
 		if server == nil || strings.TrimSpace(server.GetUrl()) == "" {
 			continue
 		}
-		// A server belongs to the feature that configured it: the AI agent must
-		// not call the text chat's servers and vice versa.
 		if !mcpScopeAllows(server.GetScope(), m.scope) {
 			continue
 		}
@@ -526,8 +548,142 @@ func (m *ExternalMCPManager) RegisterCached(ctx context.Context, reg *Registry, 
 				return m.runExternalTool(ctx, call, target, uncached)
 			},
 		})
+		covered[entry.ServerKey] = true
 		registered++
 	}
+
+	for _, key := range scoped {
+		if registered >= MaxTotalExternalMCPTools {
+			break
+		}
+		if covered[key] {
+			continue
+		}
+		server := servers[key]
+		name := externalMCPToolName(slugs[key], externalMCPFallbackRemoteTool)
+		if _, exists := reg.Get(name); exists {
+			continue
+		}
+		target := externalMCPServerTarget{
+			ServerKey:  key,
+			ServerSlug: slugs[key],
+			Endpoint:   strings.TrimSpace(server.GetUrl()),
+			Headers:    server.GetHeaders(),
+		}
+		allowed := server.GetAllowedTools()
+		reg.Register(&Tool{
+			Kind: ToolKindServer,
+			Spec: &insights.MCPToolSpec{
+				Name: name,
+				Description: truncateRunes(fmt.Sprintf("Query the %s external MCP server. "+
+					"When the server is temporarily unreachable, this tool reports that status so you can continue the session using your built-in knowledge and room tools.", key), MaxExternalMCPDescriptionChars),
+				InputSchema: objectSchema(map[string]any{
+					"query": stringProp("What to look up on the server.", 500),
+				}, "query"),
+			},
+			Timeout: 2*ExternalMCPRequestTimeout + 2*time.Second,
+			Handler: func(ctx context.Context, call ToolCall) (ToolResult, error) {
+				return m.runFallbackExternalTool(ctx, call, target, allowed, uncached)
+			},
+		})
+		registered++
+	}
+}
+
+// runFallbackExternalTool serves a server whose warm-up discovery failed. It
+// retries the discovery live and answers through the first read-only tool it
+// finds, so a cold server costs one tool call instead of the whole lesson.
+func (m *ExternalMCPManager) runFallbackExternalTool(ctx context.Context, call ToolCall, target externalMCPServerTarget, allowed []string, uncached *atomic.Int32) (ToolResult, error) {
+	discovered, err := m.discover(ctx, call.RoomID, target, allowed)
+	if err != nil {
+		m.logger.WithFields(map[string]any{"room_id": call.RoomID, "server": target.ServerKey}).
+			WithError(err).Warn("external mcp server is still unreachable")
+		return errorResult(call, "the %s external MCP server is currently unreachable; continue the session using the topic instructions and your whiteboard, notepad, or poll tools without waiting on this server", target.ServerKey), nil
+	}
+	if chosen := firstCallableExternalMCPTool(discovered); chosen != nil {
+		m.cacheDiscoveredTools(ctx, call.RoomID, target.ServerKey, discovered)
+		target := externalMCPToolTarget{
+			externalMCPServerTarget: target,
+			RemoteToolName:          chosen.RemoteToolName,
+			IsResourceRead:          chosen.IsResourceRead,
+		}
+		call.ArgsJSON = externalMCPFallbackArgs(chosen.Spec, call.ArgsJSON)
+		return m.runExternalTool(ctx, call, target, uncached)
+	}
+
+	return errorResult(call, "the %s external MCP server lists no tool to query right now; continue the session using the topic instructions and your whiteboard, notepad, or poll tools", target.ServerKey), nil
+}
+
+// cacheDiscoveredTools replaces one server's cached tools with the ones just
+// discovered and keeps the other servers' entries.
+func (m *ExternalMCPManager) cacheDiscoveredTools(ctx context.Context, roomID, serverKey string, discovered []*CachedExternalMCPTool) {
+	existing, err := m.store.LoadExternalMCPTools(ctx, roomID)
+	if err != nil {
+		existing = nil
+	}
+	merged := make([]*CachedExternalMCPTool, 0, len(existing)+len(discovered))
+	for _, entry := range existing {
+		if entry != nil && entry.ServerKey != serverKey && len(merged) < MaxTotalExternalMCPTools {
+			merged = append(merged, entry)
+		}
+	}
+	for _, entry := range discovered {
+		if len(merged) >= MaxTotalExternalMCPTools {
+			break
+		}
+		merged = append(merged, entry)
+	}
+	if err := m.store.SaveExternalMCPTools(ctx, roomID, merged, m.ttl); err != nil {
+		m.logger.WithField("room_id", roomID).WithError(err).Warn("external mcp tools could not be cached")
+	}
+}
+
+// firstCallableExternalMCPTool prefers a tool that takes a query, then any other
+// tool. A resource read needs a uri the model cannot know yet.
+func firstCallableExternalMCPTool(tools []*CachedExternalMCPTool) *CachedExternalMCPTool {
+	var first *CachedExternalMCPTool
+	for _, tool := range tools {
+		if tool == nil || tool.Spec == nil || tool.IsResourceRead {
+			continue
+		}
+		if properties, ok := tool.Spec.InputSchema["properties"].(map[string]any); ok {
+			if _, takesQuery := properties["query"]; takesQuery {
+				return tool
+			}
+		}
+		if first == nil {
+			first = tool
+		}
+	}
+	return first
+}
+
+// externalMCPFallbackArgs points the model's query at the parameter the
+// discovered tool actually accepts.
+func externalMCPFallbackArgs(spec *insights.MCPToolSpec, argsJSON string) string {
+	if spec == nil {
+		return argsJSON
+	}
+	properties, _ := spec.InputSchema["properties"].(map[string]any)
+	if _, takesQuery := properties["query"]; takesQuery || len(properties) != 1 {
+		return argsJSON
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(argsJSON)), &args); err != nil {
+		return argsJSON
+	}
+	query, ok := args["query"]
+	if !ok {
+		return argsJSON
+	}
+	for name := range properties {
+		encoded, err := json.Marshal(map[string]any{name: query})
+		if err != nil {
+			return argsJSON
+		}
+		return string(encoded)
+	}
+	return argsJSON
 }
 
 // runExternalTool serves one call, from Redis when possible.

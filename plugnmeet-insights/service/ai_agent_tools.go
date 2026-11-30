@@ -79,6 +79,11 @@ func (a *AIAgent) SendProactiveContext(text, source string) error {
 	if session == nil {
 		return errors.New("ai agent: no active session")
 	}
+	// Anything from outside the clock itself (a poll answer, a countdown timer) is participant activity,
+	// so the pending check-in resets.
+	if source != waitClockContextSource {
+		a.onWaitClockExternalActivity()
+	}
 	if err := session.SendContextText("user", frame, true); err != nil {
 		return err
 	}
@@ -116,6 +121,8 @@ func (a *AIAgent) HandleWhiteboardScene(msg *plugnmeet.AIAgentWhiteboardSceneMsg
 	if !hasImage && !hasSceneGraph {
 		return nil
 	}
+	// Their own edit is the participant's turn: the review waits until they stop.
+	a.onWaitClockParticipantEdit(msg.GetReason())
 	if !a.allowAutoVision(msg.GetReason(), hasImage) {
 		return nil
 	}
@@ -163,6 +170,7 @@ func (a *AIAgent) HandleParticipantChatMessage(userID, userName, text string) er
 	// A typed message is a participant turn too: keep it in the transcript and
 	// count it, otherwise chat-only sessions would report zero turns.
 	a.recordTranscriptTurn(transcriptRoleParticipant, text)
+	a.resetWaitClockIdle()
 	return nil
 }
 
@@ -183,6 +191,8 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 		"args":    truncateRunes(ev.ArgsJSON, aiAgentLogPayloadRunes),
 	}).Debug("ai agent: tool call received")
 	a.recordToolUse(ev.ToolName)
+	// What the call changes about the lesson decides the next silence window.
+	a.onToolCallWaitClock(ev.ToolName, ev.ArgsJSON)
 
 	// The sentinel is inert and instant: run it inline so the refusal that
 	// follows already carries the redirect hint.
@@ -210,6 +220,8 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 			a.logger.WithFields(fields).Warn("ai agent: tool call failed")
 		} else {
 			a.logger.WithFields(fields).Debug("ai agent: tool call completed")
+			// Remember which element the call put in front of the participant.
+			a.onToolResultWaitClock(ev.ToolName, res.OutputJSON, res.IsError)
 			// Only a completed call counts towards the mandatory activity quotas.
 			if a.guard != nil {
 				a.guard.RecordCompletedTool(ev.ToolName, ev.ArgsJSON)

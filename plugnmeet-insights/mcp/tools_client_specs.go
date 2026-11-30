@@ -27,6 +27,24 @@ const (
 	animatedClientToolTimeout = 15 * time.Second
 )
 
+// The wait clock is a server-side control tool: it is declared here because the
+// same expected_user_wait_seconds property is offered on the workspace tools.
+const (
+	ToolManageUserWaitClock = "manage_user_wait_clock"
+
+	MinExpectedUserWaitSeconds = 3
+	MaxExpectedUserWaitSeconds = 180
+)
+
+// expectedUserWaitProp is the optional per-tool wait time: the agent sets how
+// long it gives the participant before it checks in on its own.
+func expectedUserWaitProp() map[string]any {
+	return intProp("How many seconds to give the participant to read, think, reply, or complete this task in silence "+
+		"before you gently check in (3-6s for a greeting or quick reply, 10-18s for reading a diagram/note, "+
+		"15-25s for a quiz/poll, 25-60s for drawing/writing on the board/notepad).",
+		MinExpectedUserWaitSeconds, MaxExpectedUserWaitSeconds)
+}
+
 // BuildRoomToolRegistry registers every tool the room's features allow.
 func BuildRoomToolRegistry(features *plugnmeet.InsightsAIAgentFeatures, deps ToolDependencies) *Registry {
 	if features == nil {
@@ -119,8 +137,9 @@ func registerNotepadTools(reg *Registry, deps ToolDependencies) {
 				"mode": enumProp("Write mode: 'append', 'insert_section' (under heading), 'replace_block' (update "+
 					"block_id in-place), or 'replace' (overwrite all).",
 					"replace", "append", "insert_section", "replace_block"),
-				"heading":  stringProp("Section heading for insert_section.", 120),
-				"block_id": stringProp("Block id from notepad_read for replace_block.", 120),
+				"heading":                    stringProp("Section heading for insert_section.", 120),
+				"block_id":                   stringProp("Block id from notepad_read for replace_block.", 120),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "markdown"),
 		},
 		Prepare: func(ctx context.Context, call ToolCall) error {
@@ -222,8 +241,9 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 					"emphasis": enumProp("Text emphasis.", "none", "bold", "highlight", "underline"),
 					"columns":  arrayProp("Table row cells (2-5 cells; \"\" for blank).", stringProp("", 200), 0, 5),
 				}), 1, 16),
-				"font_size": intProp("Font size (px).", 12, 48),
-				"color":     enumProp("Colour (black for teaching; contrasting colour like red for corrections).", "black", "blue", "red", "green", "orange", "violet"),
+				"font_size":                  intProp("Font size (px).", 12, 48),
+				"color":                      enumProp("Colour (black for teaching; contrasting colour like red for corrections).", "black", "blue", "red", "green", "orange", "violet"),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "blocks"),
 		},
 		Prepare: prepare,
@@ -257,6 +277,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 					"layout":            enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
 					"anchor_element_id": stringProp(whiteboardAnchorPropDesc, 120),
 				}, "type"), 1, 8),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "shapes"),
 		},
 		Prepare: prepare,
@@ -272,18 +293,19 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"render_as=\"image\"; pass layout=\"inside_element\" (or beside/above/below) with anchor_element_id to " +
 				"place relative to an existing element. Omit x/y for automatic placement." + whiteboardGroupResultDesc,
 			InputSchema: objectSchema(map[string]any{
-				"svg":               stringProp("Complete SVG markup (path, line, polyline, polygon, circle, ellipse, rect, text, g).", 6000),
-				"render_as":         enumProp("'image' (default): the full SVG as one clean vector image; 'strokes': animated hand-drawn strokes.", "image", "strokes"),
-				"x":                 map[string]any{"type": "number"},
-				"y":                 map[string]any{"type": "number"},
-				"width":             map[string]any{"type": "number", "minimum": 40, "maximum": 1200},
-				"height":            map[string]any{"type": "number", "minimum": 40, "maximum": 1200},
-				"layout":            enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-				"anchor_element_id": stringProp(whiteboardAnchorPropDesc, 120),
-				"animate":           boolProp("Only for render_as=strokes: animate the strokes while drawing."),
-				"stroke_color":      enumProp("Stroke colour (black for teaching; red for corrections).", "black", "blue", "red", "green", "orange", "violet"),
-				"stroke_width":      intProp("Stroke width.", 1, 4),
-				"label":             stringProp("Label below the drawing.", 120),
+				"svg":                        stringProp("Complete SVG markup (path, line, polyline, polygon, circle, ellipse, rect, text, g).", 6000),
+				"render_as":                  enumProp("'image' (default): the full SVG as one clean vector image; 'strokes': animated hand-drawn strokes.", "image", "strokes"),
+				"x":                          map[string]any{"type": "number"},
+				"y":                          map[string]any{"type": "number"},
+				"width":                      map[string]any{"type": "number", "minimum": 40, "maximum": 1200},
+				"height":                     map[string]any{"type": "number", "minimum": 40, "maximum": 1200},
+				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"animate":                    boolProp("Only for render_as=strokes: animate the strokes while drawing."),
+				"stroke_color":               enumProp("Stroke colour (black for teaching; red for corrections).", "black", "blue", "red", "green", "orange", "violet"),
+				"stroke_width":               intProp("Stroke width.", 1, 4),
+				"label":                      stringProp("Label below the drawing.", 120),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "svg"),
 		},
 		Prepare: prepare,
@@ -299,12 +321,13 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"inserted as an image. Pass raw Mermaid only (no fences, Unicode math instead of LaTeX) and omit " +
 				"x/y for automatic placement." + whiteboardGroupResultDesc,
 			InputSchema: objectSchema(map[string]any{
-				"mermaid":           stringProp("Raw Mermaid markup (no fences).", 4000),
-				"x":                 map[string]any{"type": "number"},
-				"y":                 map[string]any{"type": "number"},
-				"scale":             map[string]any{"type": "number", "minimum": 0.3, "maximum": 2.0},
-				"layout":            enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-				"anchor_element_id": stringProp(whiteboardAnchorPropDesc, 120),
+				"mermaid":                    stringProp("Raw Mermaid markup (no fences).", 4000),
+				"x":                          map[string]any{"type": "number"},
+				"y":                          map[string]any{"type": "number"},
+				"scale":                      map[string]any{"type": "number", "minimum": 0.3, "maximum": 2.0},
+				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "mermaid"),
 		},
 		Prepare: prepare,
@@ -341,11 +364,12 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"zoom_to_elements, undo_last_agent_action, unlock_board (ONLY when it is the participant's turn to " +
 				"draw), lock_board (view-only), or close_board.",
 			InputSchema: objectSchema(map[string]any{
-				"action":      enumProp("The board action.", "clear_board", "switch_page", "switch_office_file", "zoom_to_elements", "undo_last_agent_action", "unlock_board", "lock_board", "close_board"),
-				"page":        minIntProp("Page to switch to.", 1),
-				"file_id":     stringProp("Office file id to switch to.", 120),
-				"element_ids": arrayProp("Elements to zoom to.", stringProp("", 120), 0, 50),
-				"confirm":     boolProp("Must be true for clear_board."),
+				"action":                     enumProp("The board action.", "clear_board", "switch_page", "switch_office_file", "zoom_to_elements", "undo_last_agent_action", "unlock_board", "lock_board", "close_board"),
+				"page":                       minIntProp("Page to switch to.", 1),
+				"file_id":                    stringProp("Office file id to switch to.", 120),
+				"element_ids":                arrayProp("Elements to zoom to.", stringProp("", 120), 0, 50),
+				"confirm":                    boolProp("Must be true for clear_board."),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "action"),
 		},
 		Prepare: prepareManageBoard(deps),

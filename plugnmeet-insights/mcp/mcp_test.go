@@ -1172,7 +1172,7 @@ func TestRecordLearningProgress(t *testing.T) {
 	if got := progress.entries[0]; got.Concept != "past tense" || got.Status != ProgressStatusPracticing || got.Notes != "mixes went/goed" {
 		t.Errorf("entry = %+v", got)
 	}
-	if !strings.Contains(res.OutputJSON, `"next_step":"Continue the lesson in this turn`) {
+	if !strings.Contains(res.OutputJSON, `"next_step":"Continue the lesson:`) {
 		t.Errorf("a review status must keep the lesson moving: %s", res.OutputJSON)
 	}
 

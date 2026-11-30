@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 
 	"github.com/google/uuid"
 	mediasdk "github.com/livekit/media-sdk"
@@ -297,6 +298,10 @@ type AIAgent struct {
 	sessionOpenedAt    time.Time
 
 	paused atomic.Bool
+
+	// waitClock paces the lesson while the participant is quiet,
+	// and speaks the opening greeting once the session is in the room.
+	waitClock aiAgentWaitClock
 
 	// toolTurn marks a turn that answered with a tool call instead of speech.
 	// Its turn-complete is silent and must not advance the anchor cadence.
@@ -780,6 +785,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 
 	// The sentinel tool is declared to the provider and handled inline by the loop.
 	registry.Register(reportOffTopicTool(guard))
+	registry.Register(manageUserWaitClockTool(agent))
 	agent.executor = mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry:    registry,
 		Client:      args.ClientRPC,
@@ -843,6 +849,8 @@ func (a *AIAgent) SetLearner(identity LearnerIdentity) {
 	}
 	// persistTelemetry reads the learner, so it cannot run under learnerMu.
 	a.persistTelemetry("")
+	// The learner is what the greeting addresses, so an agent that started before the pairing greeted nothing yet.
+	a.maybeScheduleOpeningGreeting()
 }
 
 // Learner returns the learner identity known to the session.
@@ -906,6 +914,8 @@ func (a *AIAgent) Start() {
 			})
 		}
 		a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+		// An agent that joins with its learner already known greets right away.
+		a.maybeScheduleOpeningGreeting()
 	})
 }
 
@@ -921,8 +931,9 @@ func (a *AIAgent) Stop(reason string) {
 		if a.avatarTimer != nil {
 			a.avatarTimer.Stop()
 		}
-		// No summary may join after this point, and the cancelled context ends the
-		// one still running.
+		// Neither the check-in nor the greeting may speak for a stopped session.
+		a.stopWaitClockTimers()
+		// No summary may join after this point, and the cancelled context ends the one still running.
 		a.summarizeMu.Lock()
 		a.summarizeStop = true
 		a.summarizeMu.Unlock()
@@ -1347,6 +1358,9 @@ func (a *AIAgent) syncAvatarEmotion(snapshot aiAgentRuntimeState) {
 }
 
 func (a *AIAgent) broadcast(snapshot aiAgentRuntimeState) {
+	// A check-in may only fire while the agent listens, so every state change
+	// arms or stops the clock.
+	a.syncWaitClockFromState(snapshot)
 	a.syncAvatarState(snapshot)
 
 	if a.transport == nil {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/mynaparrot/plugnmeet-insights"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
@@ -413,6 +414,16 @@ func (f *testMCPServer) addTool(name, description, answer string) {
 			}},
 		}, nil
 	})
+}
+
+// externalMCPSpecByName returns one declared tool, or nil.
+func externalMCPSpecByName(reg *Registry, name string) *insights.MCPToolSpec {
+	for _, spec := range reg.Specs() {
+		if spec.Name == name {
+			return spec
+		}
+	}
+	return nil
 }
 
 func testExternalMCPDeps(store *insightsstore.Store, roomID string) ToolDependencies {
@@ -865,11 +876,70 @@ func TestExternalMCPUnreachableServerIsTolerated(t *testing.T) {
 	if tools, err := store.LoadExternalMCPTools(ctx, roomID); err != nil || len(tools) != 0 {
 		t.Errorf("stale tools must be dropped (err %v, tools %+v)", err, tools)
 	}
+	// The model still gets the tool its instructions name, so it can retry the
+	// server instead of losing it.
 	reg := BuildRoomToolRegistry(&plugnmeet.InsightsAIAgentFeatures{}, testExternalMCPDeps(store, roomID))
-	for _, spec := range reg.Specs() {
-		if strings.HasPrefix(spec.Name, "ext_") {
-			t.Errorf("no external tool must be registered: %s", spec.Name)
-		}
+	spec := externalMCPSpecByName(reg, "ext_dead_query")
+	if spec == nil {
+		t.Fatalf("the unreachable server must keep a fallback tool: %+v", reg.Specs())
+	}
+	if _, ok := spec.InputSchema["properties"].(map[string]any)["query"]; !ok {
+		t.Errorf("the fallback tool must take a query: %+v", spec.InputSchema)
+	}
+
+	exec := NewExecutor(ExecutorOptions{Registry: reg})
+	res := exec.Execute(ctx, ToolCall{
+		CallID:   "call-1",
+		ToolName: spec.Name,
+		RoomID:   roomID,
+		ArgsJSON: `{"query":"what is covered?"}`,
+	})
+	if !res.IsError || !strings.Contains(res.OutputJSON, "currently unreachable") || !strings.Contains(res.OutputJSON, "dead") {
+		t.Errorf("the fallback must report the outage: %+v", res)
+	}
+}
+
+func TestExternalMCPFallbackToolRecoversWarmUpFailure(t *testing.T) {
+	store := newTestRedis(t)
+	ctx := context.Background()
+	roomID := "room-fallback"
+
+	fixture := newTestMCPServer(t, nil)
+	fixture.addTool("search_docs", "Search the handbook.", "the handbook answer")
+	servers := map[string]*plugnmeet.ExternalMCPServerConfig{
+		"docs": {Url: fixture.http.URL},
+	}
+
+	// The server is cold while the room is created, so the warm-up finds nothing.
+	fixture.down.Store(true)
+	manager := NewExternalMCPManager(store, testExternalMCPDeps(store, roomID))
+	if cached := manager.Warm(ctx, roomID, servers, 600); len(cached) != 0 {
+		t.Fatalf("a cold server must yield no cached tools, got %d", len(cached))
+	}
+
+	// The session start registers the fallback tool and, once the server is
+	// awake, the call answers through the tool it discovers live.
+	fixture.down.Store(false)
+	reg := BuildRoomToolRegistry(&plugnmeet.InsightsAIAgentFeatures{}, testExternalMCPDeps(store, roomID))
+	spec := externalMCPSpecByName(reg, "ext_docs_query")
+	if spec == nil {
+		t.Fatalf("the cold server must keep a fallback tool: %+v", reg.Specs())
+	}
+
+	res := NewExecutor(ExecutorOptions{Registry: reg}).Execute(ctx, ToolCall{
+		CallID:   "call-1",
+		ToolName: spec.Name,
+		RoomID:   roomID,
+		ArgsJSON: `{"query":"scholarship"}`,
+	})
+	if res.IsError || !strings.Contains(res.OutputJSON, "the handbook answer") || !strings.Contains(res.OutputJSON, "scholarship") {
+		t.Fatalf("the live retry must answer the query: %+v", res)
+	}
+
+	// The discovered tools replace the fallback for the next session.
+	tools, err := store.LoadExternalMCPTools(ctx, roomID)
+	if err != nil || len(tools) != 1 || tools[0].Spec == nil || tools[0].Spec.Name != "ext_docs_search_docs" {
+		t.Fatalf("the live discovery must be cached (err %v, tools %+v)", err, tools)
 	}
 }
 

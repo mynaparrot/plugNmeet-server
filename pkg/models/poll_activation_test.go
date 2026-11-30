@@ -91,13 +91,27 @@ func TestEnsurePollsFeatureActive(t *testing.T) {
 	})
 }
 
-// TestEnsurePollsActiveWithoutServices keeps unit tests without a NATS room
-// working: there is no feature switch to flip, so the poll creation proceeds.
-func TestEnsurePollsActiveWithoutServices(t *testing.T) {
-	if err := (aiAgentPollBackend{}).ensurePollsActive("room-1"); err != nil {
-		t.Fatalf("ensurePollsActive without a model = %v, want nil", err)
+// TestEnsurePollsActiveActivatesRoomPolls covers the backend path: the room
+// metadata is read through NATS and the polls feature is turned on through the
+// poll model before the poll is created.
+func TestEnsurePollsActiveActivatesRoomPolls(t *testing.T) {
+	m, js := newWorkspaceUnlockTestModel(t, pollsRoomMetadata(true, false))
+	m.pollModel.natsService = m.natsService
+
+	if err := (aiAgentPollBackend{m: m}).ensurePollsActive("room-1"); err != nil {
+		t.Fatalf("ensurePollsActive = %v, want nil", err)
 	}
-	if err := (aiAgentPollBackend{m: &AIAgentModel{}}).ensurePollsActive("room-1"); err != nil {
-		t.Fatalf("ensurePollsActive without services = %v, want nil", err)
+	if !storedRoomMetadata(t, js).GetRoomFeatures().GetPollsFeatures().GetIsActive() {
+		t.Fatal("ensurePollsActive must turn the room's polls feature on")
+	}
+}
+
+// TestEnsurePollsActiveWithoutRoomMetadata: a room without metadata has no
+// feature switch to flip, so the poll creation proceeds.
+func TestEnsurePollsActiveWithoutRoomMetadata(t *testing.T) {
+	m := newAIAgentTestModel(newAIAgentTestRedis(t))
+
+	if err := (aiAgentPollBackend{m: m}).ensurePollsActive("room-1"); err != nil {
+		t.Fatalf("ensurePollsActive without room metadata = %v, want nil", err)
 	}
 }

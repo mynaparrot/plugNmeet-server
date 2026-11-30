@@ -1795,3 +1795,363 @@ func TestAIAgentSkipsEmotionForOtherAvatarProviders(t *testing.T) {
 		t.Fatalf("emotion messages = %v, want none for another provider", emotions)
 	}
 }
+
+// pushToolCall hands one tool call to the event loop and waits for its result.
+func pushToolCall(t *testing.T, env *agentTestEnv, callID, toolName, argsJSON string) {
+	t.Helper()
+	before := len(env.session.ToolResults())
+	env.session.Push(insights.RealtimeEvent{
+		Type:     insights.RealtimeEventToolCall,
+		CallID:   callID,
+		ToolName: toolName,
+		ArgsJSON: argsJSON,
+	})
+	waitFor(t, func() bool {
+		return len(env.session.ToolResults()) > before
+	}, "result of "+toolName)
+}
+
+// finishTurn ends the agent's turn, which is what lets the clock arm.
+func finishTurn(t *testing.T, env *agentTestEnv) {
+	t.Helper()
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
+	waitFor(t, func() bool {
+		env.agent.waitClock.mu.Lock()
+		defer env.agent.waitClock.mu.Unlock()
+		return env.agent.waitClock.hasTurnCompleted
+	}, "recorded turn completion")
+}
+
+// waitForClockArmed waits until the clock holds a pending check-in.
+func waitForClockArmed(t *testing.T, agent *AIAgent) {
+	t.Helper()
+	waitFor(t, func() bool {
+		agent.waitClock.mu.Lock()
+		defer agent.waitClock.mu.Unlock()
+		return agent.waitClock.timer != nil
+	}, "armed wait clock")
+}
+
+func armedWait(agent *AIAgent) time.Duration {
+	agent.waitClock.mu.Lock()
+	defer agent.waitClock.mu.Unlock()
+	return agent.waitClock.armedDuration
+}
+
+func hasWaitClockContext(env *agentTestEnv, needle string) bool {
+	for _, text := range env.session.Contexts() {
+		if strings.Contains(text.Text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAIAgentWaitClockChecksInTwiceThenStaysQuiet(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	if got := armedWait(env.agent); got != 4*time.Second {
+		t.Fatalf("expected the model wait to pace the silence, got %s", got)
+	}
+
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") || !hasWaitClockContext(env, "manage_user_wait_clock") {
+		t.Fatalf("check-in #1 did not ask for a nudge: %v", env.session.Contexts())
+	}
+	env.agent.waitClock.mu.Lock()
+	if env.agent.waitClock.consecutiveIdle != 1 {
+		t.Fatalf("expected the idle count to move to 1, got %d", env.agent.waitClock.consecutiveIdle)
+	}
+	env.agent.waitClock.mu.Unlock()
+
+	// The check-in turn is over, so the agent listens again.
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	env.agent.armWaitClock()
+	if got := armedWait(env.agent); got < secondIdleCheckInDuration {
+		t.Fatalf("expected the second check-in to wait at least %s, got %s", secondIdleCheckInDuration, got)
+	}
+
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "still quiet") {
+		t.Fatalf("check-in #2 did not hand the turn back: %v", env.session.Contexts())
+	}
+	env.agent.waitClock.mu.Lock()
+	idle, modelWait := env.agent.waitClock.consecutiveIdle, env.agent.waitClock.modelWait
+	env.agent.waitClock.mu.Unlock()
+	if idle != maxConsecutiveIdleCheckIns || modelWait != 0 {
+		t.Fatalf("expected the clock to settle after two check-ins, got idle=%d modelWait=%s", idle, modelWait)
+	}
+
+	// Two unanswered check-ins are the cap: the agent waits for the participant.
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	env.agent.armWaitClock()
+	env.agent.waitClock.mu.Lock()
+	armed := env.agent.waitClock.timer != nil
+	env.agent.waitClock.mu.Unlock()
+	if armed {
+		t.Fatal("expected no third check-in after the cap")
+	}
+}
+
+// waitClockIdle reads the silence counter under the clock's lock.
+func waitClockIdle(agent *AIAgent) int {
+	agent.waitClock.mu.Lock()
+	defer agent.waitClock.mu.Unlock()
+	return agent.waitClock.consecutiveIdle
+}
+
+// The check-in prompts ask the model to re-arm the wait for the next window, so
+// re-arming must keep the silence counter: otherwise a silent participant gets
+// check-in #1 forever and never reaches the two-check-in cap.
+func TestAIAgentWaitClockReArmingKeepsTheIdleCount(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("check-in #1 did not run: %v", env.session.Contexts())
+	}
+
+	// Check-in #1 asks the model for the next wait window of the same silence.
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	pushToolCall(t, env, "call-2", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":6,"reason":"waiting_for_answer"}`)
+	if idle := waitClockIdle(env.agent); idle != 1 {
+		t.Fatalf("expected the model's wait to keep the idle count at 1, got %d", idle)
+	}
+
+	waitFor(t, func() bool {
+		env.agent.waitClock.mu.Lock()
+		defer env.agent.waitClock.mu.Unlock()
+		return env.agent.waitClock.timer != nil
+	}, "re-armed wait clock")
+	if got := armedWait(env.agent); got < secondIdleCheckInDuration {
+		t.Fatalf("expected check-in #2 to still wait at least %s, got %s", secondIdleCheckInDuration, got)
+	}
+
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "still quiet") {
+		t.Fatalf("check-in #2 did not run: %v", env.session.Contexts())
+	}
+	if idle := waitClockIdle(env.agent); idle != maxConsecutiveIdleCheckIns {
+		t.Fatalf("expected the silent participant to hit the cap, got idle=%d", idle)
+	}
+
+	// The cap holds: re-arming the clock again must not open a third check-in.
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	env.agent.setModelWait(6, "waiting_for_answer")
+	env.agent.waitClock.mu.Lock()
+	armed := env.agent.waitClock.timer != nil
+	env.agent.waitClock.mu.Unlock()
+	if armed {
+		t.Fatal("expected no third check-in after the cap")
+	}
+}
+
+// A tool that carries its own expected_user_wait_seconds paces the next turn
+// without counting as participant activity either.
+func TestAIAgentInlineExpectedWaitKeepsTheIdleCount(t *testing.T) {
+	registry := mcp.NewRegistry()
+	registry.Register(echoTool(mcp.ToolWhiteboardWriteContent))
+	env := newAgentTestEnv(t, registry, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.onWaitClockFired()
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	pushToolCall(t, env, "call-2", mcp.ToolWhiteboardWriteContent, `{"blocks":[],"expected_user_wait_seconds":6}`)
+
+	if idle := waitClockIdle(env.agent); idle != 1 {
+		t.Fatalf("expected the tool's wait to keep the idle count at 1, got %d", idle)
+	}
+	if got := armedWait(env.agent); got < secondIdleCheckInDuration {
+		t.Fatalf("expected the second check-in to still wait at least %s, got %s", secondIdleCheckInDuration, got)
+	}
+}
+
+// A visible countdown paces the turn; its timer is only the backup for a tab
+// that was throttled and never reported 00:00.
+func TestAIAgentWaitClockArmsCountdownFallback(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	env.agent.onToolCallWaitClock(mcp.ToolManageCountdownTimer, `{"action":"start","duration_seconds":30}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	got, want := armedWait(env.agent), 30*time.Second+countdownFallbackGrace
+	if got < want-time.Second || got > want+time.Second {
+		t.Fatalf("expected the backup timer just after the countdown (%s), got %s", want, got)
+	}
+
+	// The browser reported 00:00, so no countdown is pacing the turn any more.
+	env.agent.onWaitClockExternalActivity()
+	env.agent.waitClock.mu.Lock()
+	countdownUntil := env.agent.waitClock.countdownUntil
+	env.agent.waitClock.mu.Unlock()
+	if !countdownUntil.IsZero() {
+		t.Fatalf("expected the countdown expiry to clear the countdown, got %s", countdownUntil)
+	}
+}
+
+// Once the countdown is over the clock falls back to the normal lesson pace.
+func TestAIAgentWaitClockIgnoresAnElapsedCountdown(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	env.agent.waitClock.mu.Lock()
+	env.agent.waitClock.countdownUntil = time.Now().Add(-time.Second)
+	env.agent.waitClock.mu.Unlock()
+
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	if got := armedWait(env.agent); got != defaultVoiceWaitDuration {
+		t.Fatalf("expected the default voice wait after the countdown, got %s", got)
+	}
+	env.agent.waitClock.mu.Lock()
+	countdownUntil := env.agent.waitClock.countdownUntil
+	env.agent.waitClock.mu.Unlock()
+	if !countdownUntil.IsZero() {
+		t.Fatalf("expected the elapsed countdown to be cleared, got %s", countdownUntil)
+	}
+}
+
+func TestAIAgentInlineExpectedWaitSetsTheClock(t *testing.T) {
+	registry := mcp.NewRegistry()
+	registry.Register(echoTool(mcp.ToolWhiteboardWriteContent))
+	env := newAgentTestEnv(t, registry, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolWhiteboardWriteContent, `{"blocks":[],"expected_user_wait_seconds":12}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.waitClock.mu.Lock()
+	defer env.agent.waitClock.mu.Unlock()
+	if env.agent.waitClock.modelWait != 12*time.Second || env.agent.waitClock.armedDuration != 12*time.Second {
+		t.Fatalf("expected the tool's own wait to be used, got modelWait=%s armed=%s",
+			env.agent.waitClock.modelWait, env.agent.waitClock.armedDuration)
+	}
+	if env.agent.waitClock.reason != mcp.ToolWhiteboardWriteContent {
+		t.Fatalf("expected the tool name as the reason, got %q", env.agent.waitClock.reason)
+	}
+}
+
+// A tool whose result carries the group it just drew, like the whiteboard tools.
+func anchoredTool(name, outputJSON string) *mcp.Tool {
+	return &mcp.Tool{
+		Kind: mcp.ToolKindServer,
+		Spec: &insights.MCPToolSpec{
+			Name:        name,
+			Description: "echo",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		Handler: func(_ context.Context, _ mcp.ToolCall) (mcp.ToolResult, error) {
+			return mcp.ToolResult{OutputJSON: outputJSON}, nil
+		},
+	}
+}
+
+// The check-in must stay on the item already on the board instead of writing a
+// new question while the participant has not answered it.
+func TestAIAgentWaitClockStaysOnTheActiveItem(t *testing.T) {
+	registry := mcp.NewRegistry()
+	registry.Register(anchoredTool(mcp.ToolWhiteboardWriteContent, `{"groupId":"group-7","anchorElementId":"el-42"}`))
+	env := newAgentTestEnv(t, registry, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolWhiteboardWriteContent,
+		`{"blocks":[{"text":"What is 1/2 + 1/4?"}],"expected_user_wait_seconds":12}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.waitClock.mu.Lock()
+	activeText, anchorID := env.agent.waitClock.activeTaskText, env.agent.waitClock.activeAnchorID
+	env.agent.waitClock.mu.Unlock()
+	if activeText != "What is 1/2 + 1/4?" || anchorID != "el-42" {
+		t.Fatalf("expected the written question to be tracked, got text=%q anchor=%q", activeText, anchorID)
+	}
+
+	env.agent.onWaitClockFired()
+	for _, needle := range []string{"What is 1/2 + 1/4?", `target_element_id:"el-42"`, "STRICT RULE"} {
+		if !hasWaitClockContext(env, needle) {
+			t.Fatalf("check-in #1 did not stay on the active item (%q): %v", needle, env.session.Contexts())
+		}
+	}
+
+	env.agent.onToolCallWaitClock(mcp.ToolWhiteboardManageBoard, `{"action":"clear_board","confirm":true}`)
+	env.agent.waitClock.mu.Lock()
+	activeText, anchorID = env.agent.waitClock.activeTaskText, env.agent.waitClock.activeAnchorID
+	env.agent.waitClock.mu.Unlock()
+	if activeText != "" || anchorID != "" {
+		t.Fatalf("expected a cleared board to drop the active item, got text=%q anchor=%q", activeText, anchorID)
+	}
+}
+
+func TestAIAgentParticipantEditSettlesBeforeTheReview(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         waitClockWhiteboardEditReason,
+		SceneGraphJson: `{"elements":[]}`,
+	})
+	if err != nil {
+		t.Fatalf("handle whiteboard scene: %v", err)
+	}
+	if got := armedWait(env.agent); got != postEditSettleDuration {
+		t.Fatalf("expected the post-edit settle window, got %s", got)
+	}
+
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "Check their latest workspace content now") {
+		t.Fatalf("expected a review of the participant's work, got %v", env.session.Contexts())
+	}
+	env.agent.waitClock.mu.Lock()
+	defer env.agent.waitClock.mu.Unlock()
+	if env.agent.waitClock.participantEdited || env.agent.waitClock.consecutiveIdle != 1 {
+		t.Fatalf("expected the edit to be reviewed once, got edited=%t idle=%d",
+			env.agent.waitClock.participantEdited, env.agent.waitClock.consecutiveIdle)
+	}
+}
+
+func TestAIAgentSpeechWhileWaitingInjectsClockContext(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":10,"reason":"reading_diagram"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.session.Push(insights.RealtimeEvent{
+		Type:  insights.RealtimeEventTranscriptUser,
+		Text:  "is this a fraction?",
+		Final: true,
+	})
+
+	waitFor(t, func() bool {
+		return hasWaitClockContext(env, "Active wait clock:")
+	}, "wait clock context beside the participant's speech")
+
+	for _, text := range env.session.Contexts() {
+		if !strings.Contains(text.Text, "Active wait clock:") {
+			continue
+		}
+		if !strings.Contains(text.Text, "[SYSTEM CONTEXT") || !strings.Contains(text.Text, `reason="reading_diagram"`) {
+			t.Fatalf("unexpected wait clock context frame: %s", text.Text)
+		}
+		return
+	}
+	t.Fatal("no wait clock context was injected")
+}

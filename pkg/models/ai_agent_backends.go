@@ -45,12 +45,36 @@ func (b aiAgentPollBackend) CreatePoll(ctx context.Context, roomID, question str
 	if err := b.ensurePollsActive(roomID); err != nil {
 		return "", err
 	}
+	b.closeRunningPolls(ctx, roomID)
 
 	return b.m.pollModel.CreatePoll(newPollCreateReq(roomID, question, options, isTextAnswer))
 }
 
-// newPollCreateReq maps the tool input to the server request: a free-text poll
-// carries no options, a choice poll gets one option per text.
+// closeRunningPolls closes whatever poll or quiz is still open in the room,
+// so a new one from the agent never piles up behind a running poll.
+func (b aiAgentPollBackend) closeRunningPolls(ctx context.Context, roomID string) {
+	polls, err := b.m.pollModel.rs.GetRoomPolls(roomID)
+	if err != nil {
+		return
+	}
+	for _, pollID := range runningPollIDs(polls) {
+		_ = b.ClosePoll(ctx, roomID, pollID)
+	}
+}
+
+// runningPollIDs filters the ids of the polls that are still running.
+func runningPollIDs(polls []*plugnmeet.PollInfo) []string {
+	ids := make([]string, 0, len(polls))
+	for _, p := range polls {
+		if p != nil && p.GetIsRunning() && p.GetId() != "" {
+			ids = append(ids, p.GetId())
+		}
+	}
+	return ids
+}
+
+// newPollCreateReq maps the tool input to the server request: a free-text poll carries no options,
+// a choice poll gets one option per text.
 func newPollCreateReq(roomID, question string, options []string, isTextAnswer bool) *plugnmeet.CreatePollReq {
 	req := &plugnmeet.CreatePollReq{
 		RoomId:       roomID,
@@ -78,12 +102,13 @@ func (b aiAgentPollBackend) ClosePoll(ctx context.Context, roomID, pollID string
 	})
 }
 
-// CreateQuiz opens a native quiz poll: the correct option is flagged before the
-// poll is broadcast, so the board can mark the answer key when it closes.
+// CreateQuiz opens a native quiz poll: the correct option is flagged before the poll is broadcast,
+// so the board can mark the answer key when it closes.
 func (b aiAgentPollBackend) CreateQuiz(ctx context.Context, roomID, question string, options []string, correctOptionIndex int) (string, error) {
 	if err := b.ensurePollsActive(roomID); err != nil {
 		return "", err
 	}
+	b.closeRunningPolls(ctx, roomID)
 
 	opts := make([]*plugnmeet.CreatePollOptions, 0, len(options))
 	for i, text := range options {
@@ -103,14 +128,9 @@ func (b aiAgentPollBackend) CreateQuiz(ctx context.Context, roomID, question str
 	})
 }
 
-// ensurePollsActive turns the room's polls feature on when the host left it
-// off, so a poll or quiz created by the agent is actually visible to the
-// participants (the Polls icon and panel are gated by is_active).
+// ensurePollsActive turns the room's polls feature on when the host left it off, so a poll or quiz created by
+// the agent is actually visible to the participants (the Polls icon and panel are gated by is_active).
 func (b aiAgentPollBackend) ensurePollsActive(roomID string) error {
-	if b.m == nil || b.m.natsService == nil || b.m.pollModel == nil {
-		return nil
-	}
-
 	meta, err := b.m.natsService.GetRoomMetadataStruct(roomID)
 	if meta == nil {
 		// A missing room (e.g. a unit test without NATS metadata) must not
@@ -124,9 +144,8 @@ func (b aiAgentPollBackend) ensurePollsActive(roomID string) error {
 	return ensurePollsFeatureActive(roomID, meta, b.m.pollModel.ManageActivation)
 }
 
-// ensurePollsFeatureActive applies the polls activation rule to one room
-// metadata snapshot. It is split from ensurePollsActive so the rule can be
-// tested without a NATS room.
+// ensurePollsFeatureActive applies the polls activation rule to one room metadata snapshot.
+// It is split from ensurePollsActive so the rule can be tested without a NATS room.
 func ensurePollsFeatureActive(roomID string, meta *plugnmeet.RoomMetadata, activate func(*plugnmeet.ActivatePollsReq) error) error {
 	pf := meta.GetRoomFeatures().GetPollsFeatures()
 	if pf == nil || !pf.GetIsAllow() {
@@ -139,13 +158,9 @@ func ensurePollsFeatureActive(roomID string, meta *plugnmeet.RoomMetadata, activ
 	return activate(&plugnmeet.ActivatePollsReq{RoomId: roomID, IsActive: true})
 }
 
-// GetPollResults lists the room's polls when pollID is empty and returns one
-// poll's detailed results otherwise. Aggregate counts only: the individual
-// respondents never reach the model.
+// GetPollResults lists the room's polls when pollID is empty and returns one poll's detailed results otherwise.
+// Aggregate counts only: the individual respondents never reach the model.
 func (b aiAgentPollBackend) GetPollResults(_ context.Context, roomID, pollID string) (any, error) {
-	if b.m.pollModel == nil || b.m.pollModel.rs == nil {
-		return nil, errors.New("the poll store is not available")
-	}
 	rs := b.m.pollModel.rs
 
 	if pollID == "" {
@@ -290,9 +305,8 @@ func workspaceLockServices(surface string) ([]string, error) {
 	return nil, fmt.Errorf("surface must be whiteboard, shared_notepad or both")
 }
 
-// setWorkspaceLockForRoom locks or unlocks a surface for the room default and
-// every online participant. Only real changes are broadcast, so repeated tool
-// calls stay silent once the room is already unlocked.
+// setWorkspaceLockForRoom locks or unlocks a surface for the room default and every online participant.
+// Only real changes are broadcast, so repeated tool calls stay silent once the room is already unlocked.
 func (m *AIAgentModel) setWorkspaceLockForRoom(roomID, service string, locked bool) error {
 	meta, err := m.natsService.GetRoomMetadataStruct(roomID)
 	if err != nil {
@@ -386,8 +400,8 @@ func (b aiAgentNotepadBackend) EnsureNotepadActive(_ context.Context, roomID str
 		np.IsActive = true
 		changed = true
 	}
-	// A 1-on-1 session room opens the pad locally, so only normal rooms, where
-	// participants follow the presenter's visibility, need the broadcast.
+	// A 1-on-1 session room opens the pad locally, so only normal rooms,
+	// where participants follow the presenter's visibility, need the broadcast.
 	if !isOneOnOneAIAgentRoom(meta) && !np.GetVisible() {
 		np.Visible = true
 		changed = true
@@ -503,15 +517,11 @@ func (b aiAgentBreakoutBackend) CreateBreakoutRooms(ctx context.Context, roomID,
 		})
 	}
 
-	var users []*plugnmeet.NatsKvUserInfo
-	if b.m.natsService != nil {
-		var err error
-		users, err = b.m.natsService.GetOnlineUsersList(roomID)
-		if err != nil {
-			// Creating the rooms is still useful without the distribution.
-			b.m.logger.WithError(err).Warnln("failed to list the online users for the breakout rooms")
-			users = nil
-		}
+	users, err := b.m.natsService.GetOnlineUsersList(roomID)
+	if err != nil {
+		// Creating the rooms is still useful without the distribution.
+		b.m.logger.WithError(err).Warnln("failed to list the online users for the breakout rooms")
+		users = nil
 	}
 	next := 0
 	for _, user := range users {
@@ -546,10 +556,6 @@ func (b aiAgentBreakoutBackend) CreateBreakoutRooms(ctx context.Context, roomID,
 // ManageBreakoutRooms runs one of the breakout room actions. Only list returns a
 // value: the room's breakout rooms with their participants.
 func (b aiAgentBreakoutBackend) ManageBreakoutRooms(ctx context.Context, roomID, action, breakoutRoomID, message string, durationMinutes uint64) (any, error) {
-	if b.m.bkRoomModel == nil {
-		return nil, errors.New("the breakout rooms are not available right now")
-	}
-
 	switch action {
 	case "list":
 		return b.m.bkRoomModel.GetBreakoutRooms(roomID, b.actorUserID, true)
@@ -588,13 +594,9 @@ func (b aiAgentInsightsBackend) ConfigureSpeechToText(ctx context.Context, roomI
 	case "start_or_update":
 		// The model may name the participants by name, by user id or ask for
 		// everyone, so resolve the selection against the online participants.
-		var users []*plugnmeet.NatsKvUserInfo
-		if b.m.natsService != nil {
-			online, err := b.m.natsService.GetOnlineUsersList(roomID)
-			if err != nil && b.m.logger != nil {
-				b.m.logger.WithError(err).Warnln("failed to list the online users for speech-to-text")
-			}
-			users = online
+		users, err := b.m.natsService.GetOnlineUsersList(roomID)
+		if err != nil {
+			b.m.logger.WithError(err).Warnln("failed to list the online users for speech-to-text")
 		}
 		resolvedUsers := resolveSpeechUsers(allowedUserIDs, users)
 		if len(resolvedUsers) == 0 {
@@ -744,10 +746,6 @@ func (b aiAgentRoomOpsBackend) actor(userID string) string {
 }
 
 func (b aiAgentRoomOpsBackend) ManageCountdownTimer(_ context.Context, roomID, userID, action string, durationSeconds uint64) error {
-	if b.m.roomModel == nil {
-		return errors.New("the countdown timer is not available right now")
-	}
-
 	var task plugnmeet.CountdownTimerTask
 	switch action {
 	case "start":
@@ -804,10 +802,9 @@ func (b aiAgentRoomOpsBackend) activateCountdownTimer(roomID string) error {
 		return nil
 	}
 
-	isActive := true
 	code, err := b.m.roomModel.HandleCountdownTimerTask(&plugnmeet.CountdownTimerReq{
 		Task:     plugnmeet.CountdownTimerTask_CHANGE_STATUS,
-		IsActive: &isActive,
+		IsActive: new(true),
 		RoomId:   roomID,
 		UserId:   b.actorUserID,
 	})
@@ -815,10 +812,6 @@ func (b aiAgentRoomOpsBackend) activateCountdownTimer(roomID string) error {
 }
 
 func (b aiAgentRoomOpsBackend) ManageExternalMedia(_ context.Context, roomID, userID, action, mediaType, rawURL string) error {
-	if b.m.roomModel == nil {
-		return errors.New("the external media player is not available right now")
-	}
-
 	actor := b.actor(userID)
 	rawURL = strings.TrimSpace(rawURL)
 	if action != "start" && action != "stop" {
@@ -867,24 +860,20 @@ func (b aiAgentRoomOpsBackend) ManageRecording(ctx context.Context, roomID, acti
 		return fmt.Errorf("action must be start or stop")
 	}
 
-	var sid string
-	if b.m.natsService != nil {
-		roomInfo, err := b.m.natsService.GetRoomInfo(roomID)
-		if err != nil {
-			return err
-		}
-		if roomInfo == nil {
-			return errors.New("the room is not active")
-		}
-		sid = roomInfo.GetRoomSid()
+	roomInfo, err := b.m.natsService.GetRoomInfo(roomID)
+	if err != nil {
+		return err
 	}
+	if roomInfo == nil {
+		return errors.New("the room is not active")
+	}
+	sid := roomInfo.GetRoomSid()
 
-	variant := plugnmeet.CloudRecordingVariants_FULL_SCREEN_CLOUD_RECORDING
 	return b.m.submitClientAPI(ctx, roomID, b.actorUserID, clientAPIRouteRecording, &plugnmeet.RecordingReq{
 		Task:             task,
 		RoomId:           roomID,
 		Sid:              sid,
-		RecordingVariant: &variant,
+		RecordingVariant: new(plugnmeet.CloudRecordingVariants_FULL_SCREEN_CLOUD_RECORDING),
 	})
 }
 
@@ -895,9 +884,6 @@ type aiAgentParticipantsBackend struct {
 }
 
 func (b aiAgentParticipantsBackend) ManageParticipants(ctx context.Context, roomID, requestedUserID, action, targetUserID, lockService string, locked bool) error {
-	if b.m.userModel == nil {
-		return errors.New("the participants are not available right now")
-	}
 	if requestedUserID == "" {
 		requestedUserID = b.actorUserID
 	}
@@ -931,9 +917,6 @@ func (b aiAgentParticipantsBackend) ManageParticipants(ctx context.Context, room
 	case "approve_waiting_users":
 		if target == "" || target == "all" {
 			return errors.New("target_user_id of the waiting participant is required")
-		}
-		if b.m.roomModel == nil {
-			return errors.New("the waiting room is not available right now")
 		}
 		code, err := b.m.roomModel.ApproveWaitingUsers(&plugnmeet.ApproveWaitingUsersReq{
 			RoomId: roomID,

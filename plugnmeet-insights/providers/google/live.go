@@ -469,6 +469,10 @@ type liveSession struct {
 	// soloProgress holds the bookkeeping calls that are still their turn's only
 	// call, so their result is all the model has to act on.
 	soloProgress map[string]struct{}
+	// retryPending reports whether a failed call still waits for the retry the
+	// model announced, so that retry resumes the explanation instead of
+	// stopping at "let's try that again".
+	retryPending bool
 }
 
 func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
@@ -509,7 +513,7 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 				if !s.turnAction {
 					s.soloProgress[ev.CallID] = struct{}{}
 				}
-			} else if ev.ToolName != toolReportOffTopic {
+			} else if !isInvisibleTool(ev.ToolName) {
 				// A visible action is what this turn explains, so the progress
 				// result of the same turn adds context only.
 				s.turnAction = true
@@ -526,7 +530,21 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 			if strings.TrimSpace(ev.Text) != "" {
 				s.markNarrated()
 			}
-		case insights.RealtimeEventTurnComplete, insights.RealtimeEventInterrupted:
+		case insights.RealtimeEventTranscriptUser:
+			// The participant took the turn, so the retry apology is no longer
+			// what the model was about to explain.
+			if ev.Final {
+				s.retryPending = false
+			}
+		case insights.RealtimeEventInterrupted:
+			s.retryPending = false
+			s.turnNarrated = false
+			s.turnAction = false
+			s.turnCalls = make(map[string]struct{})
+		case insights.RealtimeEventTurnComplete:
+			// The retry pending flag survives the turn end: the failed call's
+			// turn completed before its result was sent, and the retry's turn
+			// may complete before the retried call settles.
 			s.turnNarrated = false
 			s.turnAction = false
 			s.turnCalls = make(map[string]struct{})
@@ -562,7 +580,12 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 // A bookkeeping call that stayed its turn's only call counts as unexplained even
 // when the turn spoke: the model praised the work, then saved progress, and the
 // next exercise lives in that result.
-func (s *liveSession) settleToolCall(callID string) (narrated, settled bool) {
+//
+// A failed call leaves the session retry-pending: the model apologises in a short
+// turn and retries the same tool, so the retry's result has to resume generation.
+// Otherwise the model stops at "let's try that again" and never delivers the
+// explanation or the question it postponed.
+func (s *liveSession) settleToolCall(callID string, isError bool) (narrated, settled bool) {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
 
@@ -574,6 +597,16 @@ func (s *liveSession) settleToolCall(callID string) (narrated, settled bool) {
 	delete(s.unnarrated, callID)
 	_, soloProgress := s.soloProgress[callID]
 	delete(s.soloProgress, callID)
+
+	if isError {
+		s.retryPending = true
+		return !unnarrated && !soloProgress, settled
+	}
+	if settled && s.retryPending {
+		// The retry worked: resume so the model finishes what it postponed.
+		s.retryPending = false
+		return false, settled
+	}
 	return !unnarrated && !soloProgress, settled
 }
 
@@ -655,6 +688,15 @@ func isReadOnlyTool(toolName string) bool {
 // toolReportOffTopic files a boundary report without touching the room.
 const toolReportOffTopic = "report_off_topic_attempt"
 
+// toolManageUserWaitClock arms the agent's own silence check-in in b-server.
+const toolManageUserWaitClock = "manage_user_wait_clock"
+
+// isInvisibleTool reports whether a tool leaves nothing in the room for the
+// model to explain, so it must not claim the narration of its turn.
+func isInvisibleTool(toolName string) bool {
+	return toolName == toolReportOffTopic || toolName == toolManageUserWaitClock
+}
+
 // isBookkeepingTool reports whether a tool only stores internal state, so its
 // call leaves nothing on the board, the notepad or the quiz to explain.
 func isBookkeepingTool(toolName string) bool {
@@ -673,7 +715,8 @@ func isBookkeepingTool(toolName string) bool {
 // the tool or chain more of them. A write tool called in a silent turn is the
 // opposite case: that is exactly the turn the model wants the result for in
 // order to explain it, and a turn that only recorded progress arrives here as
-// unnarrated for the same reason (see settleToolCall).
+// unnarrated for the same reason. The successful retry of a failed call arrives
+// unnarrated too (see settleToolCall).
 //
 // Scheduling is only honoured for NON_BLOCKING declarations (see
 // buildLiveFunctionDeclarations); the rest keeps Gemini's WHEN_IDLE default.
@@ -693,7 +736,7 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		return errors.New("google: tool result requires a tool name")
 	}
 
-	narrated, settled := s.settleToolCall(callID)
+	narrated, settled := s.settleToolCall(callID, isError)
 	scheduling := toolResponseScheduling(toolName, isError, narrated, settled)
 	s.logger.WithFields(logrus.Fields{
 		"callId":     callID,

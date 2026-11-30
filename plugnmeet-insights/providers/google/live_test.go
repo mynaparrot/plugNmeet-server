@@ -861,6 +861,82 @@ func TestLiveSessionOnlyTheLastToolResultResumesGeneration(t *testing.T) {
 	}
 }
 
+func TestLiveSessionRetryAfterErrorResumes(t *testing.T) {
+	// The board is cold, so the first draw times out. Gemini apologises in a
+	// short turn and retries the same tool: the successful retry must resume
+	// generation, because the lesson's explanation and question were postponed.
+	const tool = "whiteboard_draw_diagram"
+	const apology = "Let's try that again so you can see the main areas of our tour today."
+	turnComplete := &genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}}
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	// Turn 1: the model announces the tour, calls the tool and the draw fails.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(tool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+tool, tool, `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the failure must resume generation, got %s", got)
+	}
+
+	// Turn 2: only a retry line, then the same call again. The turn completes
+	// before the result arrives, which must not drop the retry.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{
+		OutputTranscription: &genai.Transcription{Text: apology},
+	}})
+	s.translateMessage(toolCallEvent(tool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+tool, tool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the successful retry must continue the lesson, got %s", got)
+	}
+
+	// Turn 3: a narrated write turn is back to normal, so its result is silent.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(tool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+tool, tool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+		t.Fatalf("a narrated turn after the retry must stay silent, got %s", got)
+	}
+}
+
+func TestLiveSessionUserSpeechClearsRetryPending(t *testing.T) {
+	const tool = "whiteboard_draw_diagram"
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(tool))
+	if err := s.SendToolResult("call-"+tool, tool, `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	// The participant speaks instead of waiting: the next narrated turn is a
+	// normal one again.
+	s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{
+		InputTranscription: &genai.Transcription{Text: "Should I go ahead?"},
+	}})
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(tool))
+	if err := s.SendToolResult("call-"+tool, tool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+		t.Fatalf("a new user turn ends the retry, got %s", got)
+	}
+}
+
 func TestLiveSessionCancelledToolCallDoesNotBlockScheduling(t *testing.T) {
 	conn := &fakeConn{}
 	s := newTestLiveSession(conn)

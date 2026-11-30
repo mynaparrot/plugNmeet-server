@@ -56,9 +56,10 @@ func registerPollTools(reg *Registry, deps ToolDependencies) {
 				"choice polls (provide 2-10 options) and free-text answer polls (set is_text_answer=true and omit " +
 				"options so participants type their own text answer).",
 			InputSchema: objectSchema(map[string]any{
-				"question":       stringProp("The question.", 500),
-				"options":        arrayProp("The answer options for a choice poll (2-10 options). Omit when is_text_answer is true.", stringProp("", 200), 0, 10),
-				"is_text_answer": boolProp("True for a free-text poll where participants type a text answer instead of picking an option."),
+				"question":                   stringProp("The question.", 500),
+				"options":                    arrayProp("The answer options for a choice poll (2-10 options). Omit when is_text_answer is true.", stringProp("", 200), 0, 10),
+				"is_text_answer":             boolProp("True for a free-text poll where participants type a text answer instead of picking an option."),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "question"),
 		},
 		Handler: func(ctx context.Context, call ToolCall) (ToolResult, error) {
@@ -104,10 +105,11 @@ func registerPollTools(reg *Registry, deps ToolDependencies) {
 					"message (get_room_info), bridging any adjacent requested topic back to the session topic. The correct option " +
 					"is stored server-side for your feedback; never reveal it in the question.",
 				InputSchema: objectSchema(map[string]any{
-					"question":             stringProp("The question.", 500),
-					"options":              arrayProp("The answer options.", stringProp("", 200), 2, 10),
-					"correct_option_index": intProp("0-based index of the correct option.", 0, 9),
-					"explanation":          stringProp("Short explanation to give after the answer.", 500),
+					"question":                   stringProp("The question.", 500),
+					"options":                    arrayProp("The answer options.", stringProp("", 200), 2, 10),
+					"correct_option_index":       intProp("0-based index of the correct option.", 0, 9),
+					"explanation":                stringProp("Short explanation to give after the answer.", 500),
+					"expected_user_wait_seconds": expectedUserWaitProp(),
 				}, "question", "options", "correct_option_index"),
 			},
 			Handler: func(ctx context.Context, call ToolCall) (ToolResult, error) {

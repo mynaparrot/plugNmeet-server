@@ -273,7 +273,7 @@ func newAIAgentTestModel(rc redis.UniversalClient) *AIAgentModel {
 		RedisInfo: connections.RedisInfo{DefaultTTL: &ttl},
 		NatsInfo:  config.NatsInfo{DefaultTTL: &ttl},
 	}
-	return &AIAgentModel{
+	m := &AIAgentModel{
 		ctx:          context.Background(),
 		appConfig:    app,
 		rds:          rc,
@@ -285,6 +285,9 @@ func newAIAgentTestModel(rc redis.UniversalClient) *AIAgentModel {
 		},
 		logger: logrus.NewEntry(logger),
 	}
+	m.pollModel = &PollModel{natsService: m.natsService, logger: logger.WithField("model", "poll")}
+
+	return m
 }
 
 // newOfflineNatsService builds a NATS service for the tests that run without a

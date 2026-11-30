@@ -2,10 +2,11 @@ package insightsservice
 
 import (
 	"context"
-	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"math"
 	"strings"
 	"time"
+
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
@@ -19,6 +20,8 @@ func (a *AIAgent) recordUserTranscript(ev insights.RealtimeEvent) {
 	}
 	a.logger.WithField("text", ev.Text).Debug("ai agent: participant transcript")
 	a.recordTranscriptTurn(transcriptRoleParticipant, ev.Text)
+	// The participant took the turn, so the clock is deferred and the model is told what it was waiting for.
+	a.onWaitClockUserSpeech()
 }
 
 // recordTranscriptTurn keeps the tail of the conversation and counts the
