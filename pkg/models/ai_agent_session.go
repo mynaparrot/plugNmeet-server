@@ -305,14 +305,19 @@ func (m *AIAgentModel) Status(ctx context.Context, roomId string) (*plugnmeet.AI
 
 // SendContext injects a host-side event into the live session.
 func (m *AIAgentModel) SendContext(ctx context.Context, roomId string, req *plugnmeet.AIAgentSendContextReq) error {
+	source := req.GetSource()
+	isReady := strings.EqualFold(strings.TrimSpace(source), string(aiAgentContextSourceParticipantReady))
 	text := truncate(strings.TrimSpace(req.GetText()), aiAgentSendContextMaxRunes)
-	if text == "" {
+	if text == "" && !isReady {
 		return config.ErrAIAgentInvalidRequest
 	}
-	source := req.GetSource()
 	proactive := strings.EqualFold(strings.TrimSpace(source), string(aiAgentContextSourceCountdownTimer))
 
 	if agent, ok := m.hostedAgent(roomId); ok {
+		if isReady {
+			agent.NotifyParticipantReady()
+			return nil
+		}
 		if proactive {
 			return agent.SendProactiveContext(text, source)
 		}
@@ -320,6 +325,13 @@ func (m *AIAgentModel) SendContext(ctx context.Context, roomId string, req *plug
 	}
 	if !m.IsAgentActive(ctx, roomId) {
 		return config.ErrAIAgentNotRunning
+	}
+	if isReady {
+		return m.requestClusterTask(&aiAgentClusterTaskPayload{
+			Task:   aiAgentClusterTaskSendContext,
+			RoomId: roomId,
+			Source: aiAgentContextSourceParticipantReady,
+		}, aiAgentClusterRequestTimeout)
 	}
 	return m.requestClusterTask(&aiAgentClusterTaskPayload{
 		Task:      aiAgentClusterTaskSendContext,

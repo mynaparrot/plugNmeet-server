@@ -37,8 +37,9 @@ const (
 type aiAgentContextSource string
 
 const (
-	aiAgentContextSourceCountdownTimer aiAgentContextSource = "countdown_timer"
-	aiAgentContextSourcePoll           aiAgentContextSource = "poll"
+	aiAgentContextSourceCountdownTimer   aiAgentContextSource = "countdown_timer"
+	aiAgentContextSourcePoll             aiAgentContextSource = "poll"
+	aiAgentContextSourceParticipantReady aiAgentContextSource = "participant_ready"
 )
 
 // aiAgentClusterRequestTimeout bounds one cross-node request. It covers the end
@@ -107,6 +108,11 @@ func (m *AIAgentModel) HandleIncomingClusterTask(msg *nats.Msg) {
 		}
 	case aiAgentClusterTaskSendContext:
 		if agent, ok := m.hostedAgent(payload.RoomId); ok {
+			if payload.Source == aiAgentContextSourceParticipantReady {
+				agent.NotifyParticipantReady()
+				reply(nil)
+				return
+			}
 			if payload.Proactive {
 				reply(agent.SendProactiveContext(payload.Text, string(payload.Source)))
 			} else {

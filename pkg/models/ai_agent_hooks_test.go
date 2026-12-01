@@ -30,6 +30,7 @@ type recordingAgentSender struct {
 	chats    []sentChat
 	scenes   []*plugnmeet.AIAgentWhiteboardSceneMsg
 	learners []insightsservice.LearnerIdentity
+	ready    int
 	pauses   int
 	resumes  int
 	// err is returned by every operation that can fail.
@@ -44,6 +45,10 @@ func (r *recordingAgentSender) SendProactiveContext(text, source string) error {
 func (r *recordingAgentSender) SendContext(text, source string) error {
 	r.contexts = append(r.contexts, sentNote{text: text, source: source})
 	return r.err
+}
+
+func (r *recordingAgentSender) NotifyParticipantReady() {
+	r.ready++
 }
 
 func (r *recordingAgentSender) HandleParticipantChatMessage(userId, userName, text string) error {

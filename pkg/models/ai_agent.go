@@ -137,6 +137,7 @@ type AIAgentModel struct {
 type aiAgentHandle interface {
 	SendProactiveContext(text, source string) error
 	SendContext(text, source string) error
+	NotifyParticipantReady()
 	HandleParticipantChatMessage(userID, userName, text string) error
 	HandleWhiteboardScene(msg *plugnmeet.AIAgentWhiteboardSceneMsg) error
 	SetLearner(identity insightsservice.LearnerIdentity)

@@ -12,9 +12,12 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights"
 )
 
-// pushAudio queues participant audio, dropping the oldest chunk on overflow so
-// the RTP reader is never blocked.
+// pushAudio queues participant audio, dropping the oldest chunk on overflow so the RTP reader is never blocked.
+// Audio that arrives before the opening greeting prompt is dropped, so the provider hears nothing until the lesson opens.
 func (a *AIAgent) pushAudio(sample mediasdk.PCM16Sample) {
+	if !a.canAcceptParticipantAudio() {
+		return
+	}
 	select {
 	case a.inAudio <- sample:
 		return
@@ -39,7 +42,7 @@ func (a *AIAgent) writeAudioLoop() {
 			if !ok {
 				return
 			}
-			if a.paused.Load() {
+			if a.paused.Load() || !a.canAcceptParticipantAudio() {
 				continue
 			}
 			session := a.currentSession()

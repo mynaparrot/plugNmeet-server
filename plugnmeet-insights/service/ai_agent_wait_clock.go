@@ -21,7 +21,7 @@ const (
 	defaultExerciseWaitDuration = 25 * time.Second
 	secondIdleCheckInDuration   = 25 * time.Second
 	postEditSettleDuration      = 8 * time.Second
-	openingGreetingDelay        = 800 * time.Millisecond
+	openingGreetingDelay        = 500 * time.Millisecond
 	maxConsecutiveIdleCheckIns  = 2
 
 	// countdownFallbackGrace is how long the server keeps waiting past a visible countdown's 00:00 before checking in itself,
@@ -45,10 +45,14 @@ const (
 // from the model (manage_user_wait_clock or expected_user_wait_seconds on a tool
 // call) and falls back to what the room is showing.
 type aiAgentWaitClock struct {
-	mu            sync.Mutex
-	timer         *time.Timer
-	greetingTimer *time.Timer
-	greeted       bool
+	mu               sync.Mutex
+	timer            *time.Timer
+	greetingTimer    *time.Timer
+	greeted          bool
+	participantReady bool
+	// openingPromptSent opens participant audio, so the model cannot answer the
+	// buffered microphone frames and the injected greeting in the same turn.
+	openingPromptSent bool
 	// modelWait is the explicit wait duration set by the model via
 	// manage_user_wait_clock or expected_user_wait_seconds on a tool call.
 	modelWait         time.Duration
@@ -562,9 +566,29 @@ func (a *AIAgent) onWaitClockExternalActivity() {
 	a.waitClock.countdownUntil = time.Time{}
 }
 
-// maybeScheduleOpeningGreeting makes the agent speak first once the session is
-// really in the room with a known participant. An agent built without a room
-// (as the low-level tests do) never greets on its own.
+// canAcceptParticipantAudio reports whether participant audio may reach the provider yet. Microphone frames that
+// arrive before the opening greeting prompt is sent would make the model answer them and the greeting in one turn,
+// and an agent without a room (as the low-level tests build) never greets, so it always accepts audio.
+func (a *AIAgent) canAcceptParticipantAudio() bool {
+	if a.roomAgent == nil {
+		return true
+	}
+	a.waitClock.mu.Lock()
+	defer a.waitClock.mu.Unlock()
+	return a.waitClock.openingPromptSent
+}
+
+// NotifyParticipantReady lets the agent open the conversation once the client reports that the participant is in the room.
+func (a *AIAgent) NotifyParticipantReady() {
+	a.waitClock.mu.Lock()
+	a.waitClock.participantReady = true
+	a.waitClock.mu.Unlock()
+
+	a.maybeScheduleOpeningGreeting()
+}
+
+// maybeScheduleOpeningGreeting makes the agent speak first once the session is really in the room with a known,
+// ready participant. An agent built without a room (as the low-level tests do) never greets on its own.
 func (a *AIAgent) maybeScheduleOpeningGreeting() {
 	if a.roomAgent == nil || a.Learner().UserID == "" {
 		return
@@ -573,7 +597,7 @@ func (a *AIAgent) maybeScheduleOpeningGreeting() {
 	wc := &a.waitClock
 	wc.mu.Lock()
 	defer wc.mu.Unlock()
-	if wc.greeted {
+	if !wc.participantReady || wc.greeted {
 		return
 	}
 	wc.greeted = true
@@ -599,6 +623,14 @@ func (a *AIAgent) stopWaitClockTimers() {
 // fireOpeningGreeting speaks the first turn, unless the participant already took
 // the conversation.
 func (a *AIAgent) fireOpeningGreeting() {
+	// The greeting is the agent's first turn, so participant audio may only reach the provider from here on,
+	// including when the prompt is skipped because the participant already took the conversation.
+	defer func() {
+		a.waitClock.mu.Lock()
+		a.waitClock.openingPromptSent = true
+		a.waitClock.mu.Unlock()
+	}()
+
 	if a.ctx.Err() != nil || a.paused.Load() {
 		return
 	}

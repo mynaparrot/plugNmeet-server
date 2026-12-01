@@ -31,7 +31,7 @@ func registerRoomOpsTools(reg *Registry, deps ToolDependencies) {
 		Timeout: roomOpsToolTimeout,
 		Spec: &insights.MCPToolSpec{
 			Name: ToolManageCountdownTimer,
-			Description: "Run the countdown timer every participant sees, e.g. to time an exercise or a break. " +
+			Description: "Run the visible room countdown timer for a timed exercise or a break (never use this to wait for a spoken reply or pace silence between turns — use manage_user_wait_clock instead). " +
 				"Say the time out loud so the participants know what it is for.",
 			InputSchema: objectSchema(map[string]any{
 				"action":           enumProp("Timer action.", "start", "pause", "resume", "extend", "stop"),

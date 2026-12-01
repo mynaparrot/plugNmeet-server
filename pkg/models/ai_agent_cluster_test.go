@@ -391,6 +391,34 @@ func TestClusterSendContextKeepsTheProactiveSource(t *testing.T) {
 	}
 }
 
+// participant_ready opens the greeting, so it carries no text of its own.
+func TestSendContextParticipantReadyNotifiesTheHostedAgent(t *testing.T) {
+	host, agent := hostingNode(t)
+
+	if err := host.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Source: proto.String(string(aiAgentContextSourceParticipantReady))}); err != nil {
+		t.Fatalf("SendContext() = %v, want nil", err)
+	}
+	if agent.ready != 1 {
+		t.Fatalf("participant ready calls = %d, want 1", agent.ready)
+	}
+	if len(agent.contexts) != 0 || len(agent.notes) != 0 {
+		t.Fatalf("contexts = %v, notes = %v, want no injected note", agent.contexts, agent.notes)
+	}
+}
+
+func TestClusterParticipantReadyReachesTheHostingNode(t *testing.T) {
+	host, agent := hostingNode(t)
+	caller := relayingNode(t)
+	newClusterTestBus(t, caller, host)
+
+	if err := caller.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Source: proto.String(string(aiAgentContextSourceParticipantReady))}); err != nil {
+		t.Fatalf("SendContext() = %v, want nil", err)
+	}
+	if agent.ready != 1 {
+		t.Fatalf("participant ready calls = %d, want 1", agent.ready)
+	}
+}
+
 func TestClusterParticipantChatReachesTheHostingNode(t *testing.T) {
 	host, agent := hostingNode(t)
 	caller := relayingNode(t)
