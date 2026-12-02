@@ -14,6 +14,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/sirupsen/logrus"
 )
 
 // newAvatarTestConfig returns a server configuration whose ai_agent service and
@@ -69,20 +70,20 @@ func TestValidateAIAgentFeaturesRefusesAvatarWithE2EE(t *testing.T) {
 		AvatarId:  ptrTo("avatar-1"),
 		ApiKey:    ptrTo("avatar-secret"),
 	})
-	if err := m.ValidateAIAgentFeatures(features, e2ee, true); !errors.Is(err, config.ErrAIAgentE2EEUnsupported) {
+	if err := m.ValidateAIAgentFeatures(features, e2ee, true, m.logger); !errors.Is(err, config.ErrAIAgentE2EEUnsupported) {
 		t.Fatalf("err = %v, want %v", err, config.ErrAIAgentE2EEUnsupported)
 	}
 
 	// without the avatar the room-managed key stays acceptable
 	features.Avatar = nil
-	if err := m.ValidateAIAgentFeatures(features, e2ee, true); err != nil {
+	if err := m.ValidateAIAgentFeatures(features, e2ee, true, m.logger); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
 	// a self-inserted per-device key is refused on its own: the server can never
 	// read the media, with or without an avatar
 	selfInsert := &plugnmeet.EndToEndEncryptionFeatures{IsEnabled: true, EnabledSelfInsertEncryptionKey: true}
-	if err := m.ValidateAIAgentFeatures(features, selfInsert, true); !errors.Is(err, config.ErrAIAgentE2EEUnsupported) {
+	if err := m.ValidateAIAgentFeatures(features, selfInsert, true, m.logger); !errors.Is(err, config.ErrAIAgentE2EEUnsupported) {
 		t.Fatalf("err = %v, want %v", err, config.ErrAIAgentE2EEUnsupported)
 	}
 }
@@ -265,7 +266,7 @@ func TestResolveAIAgentAvatarConfig(t *testing.T) {
 		Provider:  ptrTo("anam"),
 		AvatarId:  ptrTo("avatar-1"),
 	})
-	if err := m.ValidateRoomAIAgentFeatures(ctx, roomId, stripped, nil, true); err != nil {
+	if err := m.ValidateRoomAIAgentFeatures(ctx, roomId, stripped, nil, true, m.logger); err != nil {
 		t.Fatalf("a stored avatar key must validate at start time: %v", err)
 	}
 	if _, _, apiKey, endpoint, authHeader, isCustom, err = m.resolveAIAgentAvatarConfig(ctx, roomId, stripped); err != nil ||
@@ -532,7 +533,7 @@ func TestValidateAIAgentFeaturesAvatarRules(t *testing.T) {
 		m := newModel(nil)
 		features := avatarFeatures(valid())
 		features.CustomProvider = &plugnmeet.InsightsAIAgentCustomProvider{Provider: "google", ApiKey: "google-key"}
-		if err := m.ValidateAIAgentFeatures(features, nil, true); err != nil {
+		if err := m.ValidateAIAgentFeatures(features, nil, true, m.logger); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -540,7 +541,7 @@ func TestValidateAIAgentFeaturesAvatarRules(t *testing.T) {
 	t.Run("valid server configured avatar", func(t *testing.T) {
 		m := newModel(newAvatarTestConfig().Insights)
 		// nothing but the switch: provider, avatar id and key all come from config
-		if err := m.ValidateAIAgentFeatures(avatarFeatures(&plugnmeet.InsightsAIAgentAvatarConfig{IsEnabled: true}), nil, true); err != nil {
+		if err := m.ValidateAIAgentFeatures(avatarFeatures(&plugnmeet.InsightsAIAgentAvatarConfig{IsEnabled: true}), nil, true, m.logger); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
@@ -549,7 +550,7 @@ func TestValidateAIAgentFeaturesAvatarRules(t *testing.T) {
 		m := newModel(newAvatarTestConfig().Insights)
 		avatar := valid()
 		avatar.Provider = ptrTo("not_a_provider")
-		if err := m.ValidateAIAgentFeatures(avatarFeatures(avatar), nil, true); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
+		if err := m.ValidateAIAgentFeatures(avatarFeatures(avatar), nil, true, m.logger); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
 			t.Fatalf("err = %v, want %v", err, config.ErrAIAgentInvalidRequest)
 		}
 	})
@@ -563,7 +564,7 @@ func TestValidateAIAgentFeaturesAvatarRules(t *testing.T) {
 		m.appConfig.Insights.Providers[insights.ProviderBeyondPresence] = []insights.ProviderAccount{
 			{ID: "avatar", Credentials: insights.CredentialsConfig{APIKey: "avatar-key"}},
 		}
-		if err := m.ValidateAIAgentFeatures(avatarFeatures(avatar), nil, true); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
+		if err := m.ValidateAIAgentFeatures(avatarFeatures(avatar), nil, true, m.logger); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
 			t.Fatalf("err = %v, want %v", err, config.ErrAIAgentInvalidRequest)
 		}
 	})
@@ -575,7 +576,7 @@ func TestValidateAIAgentFeaturesAvatarRules(t *testing.T) {
 		}
 		avatar := valid()
 		avatar.ApiKey = nil
-		if err := m.ValidateAIAgentFeatures(avatarFeatures(avatar), nil, true); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
+		if err := m.ValidateAIAgentFeatures(avatarFeatures(avatar), nil, true, m.logger); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
 			t.Fatalf("err = %v, want %v", err, config.ErrAIAgentInvalidRequest)
 		}
 	})
@@ -587,7 +588,7 @@ func TestValidateAIAgentFeaturesAvatarRules(t *testing.T) {
 			IsEnabled: true,
 			Provider:  ptrTo("beyond_presence"),
 			AvatarId:  ptrTo("avatar-1"),
-		}), nil, true); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
+		}), nil, true, m.logger); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
 			t.Fatalf("err = %v, want %v", err, config.ErrAIAgentInvalidRequest)
 		}
 	})
@@ -1071,7 +1072,7 @@ func TestValidateAIAgentSessionMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := insightsservice.ValidateAIAgentSessionMode(tt.features)
+			err := insightsservice.ValidateAIAgentSessionMode(tt.features, logrus.NewEntry(logrus.New()))
 			if err != tt.wantErr {
 				t.Fatalf("insightsservice.ValidateAIAgentSessionMode() = %v, want %v", err, tt.wantErr)
 			}

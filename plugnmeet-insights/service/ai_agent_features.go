@@ -401,23 +401,27 @@ func optionalTrimmedString(value string, max int) *string {
 // known provider, a clean API key, a safe gateway endpoint, a header name the
 // key may travel in, and a delegation model for a gpt-live realtime model, which
 // cannot answer a turn on its own.
-func ValidateAIAgentCustomProvider(cp *plugnmeet.InsightsAIAgentCustomProvider) error {
+func ValidateAIAgentCustomProvider(cp *plugnmeet.InsightsAIAgentCustomProvider, log *logrus.Entry) error {
 	provider := strings.ToLower(strings.TrimSpace(cp.GetProvider()))
 	switch provider {
 	case AIAgentCustomProviderGoogle, aiAgentCustomProviderOpenAI:
 	default:
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("custom ai provider refused: unsupported provider (%s)", provider)
 		return insights.ErrAIAgentInvalidRequest
 	}
 
 	apiKey := strings.TrimSpace(cp.GetApiKey())
 	if apiKey == "" || strings.ContainsAny(apiKey, "\r\n") {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warn("custom ai provider refused: the api key is empty or contains a line break")
 		return insights.ErrAIAgentInvalidRequest
 	}
 
 	if endpoint := strings.TrimSpace(cp.GetEndpoint()); endpoint != "" && !IsAllowedAgentCustomProviderEndpoint(endpoint) {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warn("custom ai provider refused: the endpoint is not an allowed https endpoint")
 		return insights.ErrAIAgentInvalidRequest
 	}
 	if header := strings.TrimSpace(cp.GetAuthHeader()); header != "" && !IsAllowedAgentCustomProviderAuthHeader(header) {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("custom ai provider refused: unsupported auth header (%s)", header)
 		return insights.ErrAIAgentInvalidRequest
 	}
 
@@ -428,6 +432,7 @@ func ValidateAIAgentCustomProvider(cp *plugnmeet.InsightsAIAgentCustomProvider) 
 		strings.HasPrefix(strings.ToLower(strings.TrimSpace(cp.GetRealtimeModel())), "gpt-live") &&
 		strings.TrimSpace(cp.GetDelegationModel()) == "" &&
 		strings.TrimSpace(aiAgentCustomProviderModelDefaults(insights.ProviderOpenAI)["delegation_model"]) == "" {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warn("custom ai provider refused: a gpt-live realtime model needs a delegation model")
 		return insights.ErrAIAgentInvalidRequest
 	}
 
@@ -465,7 +470,7 @@ func IsAllowedAgentCustomProviderAuthHeader(header string) bool {
 // ValidateAIAgentActivityRules checks the host-supplied mandatory activity
 // quotas: every quota stays inside its documented ceiling, and no quota may ask
 // for a capability the host disabled.
-func ValidateAIAgentActivityRules(f *plugnmeet.InsightsAIAgentFeatures) error {
+func ValidateAIAgentActivityRules(f *plugnmeet.InsightsAIAgentFeatures, log *logrus.Entry) error {
 	rules := f.GetActivityRules()
 	if rules == nil {
 		return nil
@@ -476,6 +481,8 @@ func ValidateAIAgentActivityRules(f *plugnmeet.InsightsAIAgentFeatures) error {
 		rules.GetMinNotepadEntries() > AIAgentMaxActivityQuota ||
 		rules.GetMinParticipantExercises() > AIAgentMaxActivityQuota ||
 		len(rules.GetRequiredMilestones()) > MaxAIAgentMilestoneItems {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("ai agent activity rules refused: a quota is above the maximum of %d or the required milestones exceed their limit (whiteboard_drawings=%d quizzes=%d notepad_entries=%d participant_exercises=%d required_milestones=%d/%d)",
+			AIAgentMaxActivityQuota, rules.GetMinWhiteboardDrawings(), rules.GetMinQuizzes(), rules.GetMinNotepadEntries(), rules.GetMinParticipantExercises(), len(rules.GetRequiredMilestones()), MaxAIAgentMilestoneItems)
 		return insights.ErrAIAgentInvalidRequest
 	}
 
@@ -483,12 +490,16 @@ func ValidateAIAgentActivityRules(f *plugnmeet.InsightsAIAgentFeatures) error {
 	// instruction.
 	switch {
 	case rules.GetMinWhiteboardDrawings() > 0 && !f.GetAllowWhiteboardWrite():
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("ai agent activity rules refused: min_whiteboard_drawings (%d) needs allow_whiteboard_write", rules.GetMinWhiteboardDrawings())
 		return insights.ErrAIAgentInvalidRequest
 	case rules.GetMinQuizzes() > 0 && !f.GetAllowPolls():
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("ai agent activity rules refused: min_quizzes (%d) needs allow_polls", rules.GetMinQuizzes())
 		return insights.ErrAIAgentInvalidRequest
 	case rules.GetMinNotepadEntries() > 0 && !f.GetAllowNotepadWrite():
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("ai agent activity rules refused: min_notepad_entries (%d) needs allow_notepad_write", rules.GetMinNotepadEntries())
 		return insights.ErrAIAgentInvalidRequest
 	case rules.GetMinParticipantExercises() > 0 && !f.GetAllowWhiteboardWrite() && !f.GetAllowNotepadWrite():
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("ai agent activity rules refused: min_participant_exercises (%d) needs allow_whiteboard_write or allow_notepad_write", rules.GetMinParticipantExercises())
 		return insights.ErrAIAgentInvalidRequest
 	}
 
@@ -497,23 +508,26 @@ func ValidateAIAgentActivityRules(f *plugnmeet.InsightsAIAgentFeatures) error {
 
 // ValidateAIAgentSessionMode enforces the session routing rules: the mode must be
 // known, and the auto session config it needs must be usable.
-func ValidateAIAgentSessionMode(f *plugnmeet.InsightsAIAgentFeatures) error {
+func ValidateAIAgentSessionMode(f *plugnmeet.InsightsAIAgentFeatures, log *logrus.Entry) error {
 	switch f.GetSessionMode() {
 	case plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_NORMAL_ROOM:
 		return nil
 	case plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS:
 		if len(cleanAllowedParticipantIds(f.GetAutoSessionConfig().GetAllowedParticipantIds())) == 0 {
+			log.WithError(insights.ErrAIAgentAllowedUsersRequired).Warnf("ai agent session mode refused: controlled_users (%s) needs at least one allowed participant id", f.GetSessionMode())
 			return insights.ErrAIAgentAllowedUsersRequired
 		}
 		return nil
 	case plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER:
 		// a value above the cap is clamped, only a missing one is refused
 		if AIAgentMaxConcurrentSessions(f) == 0 {
+			log.WithError(insights.ErrAIAgentMaxConcurrentSessions).Warnf("ai agent session mode refused: open_per_user (%s) needs max_concurrent_sessions", f.GetSessionMode())
 			return insights.ErrAIAgentMaxConcurrentSessions
 		}
 		return nil
 	default:
 		// a mode this server does not know can never be routed
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("ai agent session mode refused: unknown session mode (%d)", int32(f.GetSessionMode()))
 		return insights.ErrAIAgentInvalidRequest
 	}
 }
@@ -523,12 +537,14 @@ func ValidateAIAgentSessionMode(f *plugnmeet.InsightsAIAgentFeatures) error {
 // obviously resolving into the internal network. It is shared by the AI agent and
 // the AI text chat features; the dial-time address check happens again in the MCP
 // client, so a rebind after this point cannot reach a private address.
-func ValidateExternalMCPServers(servers map[string]*plugnmeet.ExternalMCPServerConfig) error {
+func ValidateExternalMCPServers(servers map[string]*plugnmeet.ExternalMCPServerConfig, log *logrus.Entry) error {
 	if len(servers) > mcp.MaxExternalMCPServersPerRoom {
+		log.WithError(insights.ErrAIAgentInvalidMCPServer).Warnf("external mcp servers refused: %d servers configured, at most %d are allowed", len(servers), mcp.MaxExternalMCPServersPerRoom)
 		return insights.ErrAIAgentInvalidMCPServer
 	}
 	for key, cfg := range servers {
 		if strings.TrimSpace(key) == "" || cfg == nil || !mcp.IsAllowedExternalMCPEndpoint(cfg.GetUrl()) {
+			log.WithError(insights.ErrAIAgentInvalidMCPServer).Warnf("external mcp servers refused: invalid server (key=%q)", key)
 			return insights.ErrAIAgentInvalidMCPServer
 		}
 	}

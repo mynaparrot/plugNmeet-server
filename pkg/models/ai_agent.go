@@ -449,8 +449,12 @@ func (m *AIAgentModel) PrepareRoomExternalMCP(ctx context.Context, roomId string
 
 // ValidateAIAgentFeatures enforces the activation rules that must hold both when
 // a room is created and when the agent is started manually.
-func (m *AIAgentModel) ValidateAIAgentFeatures(f *plugnmeet.InsightsAIAgentFeatures, e2ee *plugnmeet.EndToEndEncryptionFeatures, insightsAllowed bool) error {
-	return insightsservice.ValidateAIAgentFeatures(context.Background(), m.insightsConfig(), m.store(), "", "", m.logger, f, e2ee, insightsAllowed, false)
+func (m *AIAgentModel) ValidateAIAgentFeatures(f *plugnmeet.InsightsAIAgentFeatures, e2ee *plugnmeet.EndToEndEncryptionFeatures, insightsAllowed bool, log *logrus.Entry) error {
+	if log == nil {
+		log = m.logger
+	}
+
+	return insightsservice.ValidateAIAgentFeatures(context.Background(), m.insightsConfig(), m.store(), "", "", log, f, e2ee, insightsAllowed, false)
 }
 
 // ValidateRoomAIAgentFeatures validates the agent features of a room that
@@ -458,10 +462,13 @@ func (m *AIAgentModel) ValidateAIAgentFeatures(f *plugnmeet.InsightsAIAgentFeatu
 // provider credentials are stripped from the metadata at creation time and kept
 // in Redis only, so a stored provider stands in for the server-configured
 // ai_agent service; without one the service is still required.
-func (m *AIAgentModel) ValidateRoomAIAgentFeatures(ctx context.Context, roomId string, f *plugnmeet.InsightsAIAgentFeatures, e2ee *plugnmeet.EndToEndEncryptionFeatures, insightsAllowed bool) error {
+func (m *AIAgentModel) ValidateRoomAIAgentFeatures(ctx context.Context, roomId string, f *plugnmeet.InsightsAIAgentFeatures, e2ee *plugnmeet.EndToEndEncryptionFeatures, insightsAllowed bool, log *logrus.Entry) error {
+	if log == nil {
+		log = m.logger
+	}
 	hasRoomProvider := m.loadRoomCustomProvider(ctx, roomId) != nil
 
-	return insightsservice.ValidateAIAgentFeatures(ctx, m.insightsConfig(), m.store(), roomId, m.parentRoomID(roomId), m.logger, f, e2ee, insightsAllowed, hasRoomProvider)
+	return insightsservice.ValidateAIAgentFeatures(ctx, m.insightsConfig(), m.store(), roomId, m.parentRoomID(roomId), log, f, e2ee, insightsAllowed, hasRoomProvider)
 }
 
 // resolveAIAgentProvider resolves the provider of a room: the host's own

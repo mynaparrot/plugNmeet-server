@@ -206,7 +206,7 @@ func TestValidateAIAgentActivityRules(t *testing.T) {
 			features.AllowPolls = tt.polls
 			features.AllowNotepadWrite = tt.notepadWrite
 
-			err := m.ValidateAIAgentFeatures(features, nil, true)
+			err := m.ValidateAIAgentFeatures(features, nil, true, m.logger)
 			if !tt.wantErr {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -384,7 +384,8 @@ func TestValidateAIAgentMCPServers(t *testing.T) {
 		"docs": {Url: "https://mcp.example.com/mcp"},
 		"kb":   {Url: "https://8.8.8.8:443/mcp"},
 	}
-	if err := insightsservice.ValidateExternalMCPServers(valid); err != nil {
+	log := logrus.NewEntry(logrus.New())
+	if err := insightsservice.ValidateExternalMCPServers(valid, log); err != nil {
 		t.Errorf("valid servers were refused: %v", err)
 	}
 
@@ -408,7 +409,7 @@ func TestValidateAIAgentMCPServers(t *testing.T) {
 		"ipv6 loopback":    {"docs": {Url: "https://[::1]/mcp"}},
 	}
 	for name, servers := range blocked {
-		if err := insightsservice.ValidateExternalMCPServers(servers); !errors.Is(err, config.ErrAIAgentInvalidMCPServer) {
+		if err := insightsservice.ValidateExternalMCPServers(servers, log); !errors.Is(err, config.ErrAIAgentInvalidMCPServer) {
 			t.Errorf("%s must be refused with ErrAIAgentInvalidMCPServer, got %v", name, err)
 		}
 	}
@@ -422,7 +423,7 @@ func TestValidateAIAgentFeaturesRefusesInvalidMCPServers(t *testing.T) {
 		Providers: map[insights.ProviderType][]insights.ProviderAccount{
 			insights.ProviderOpenAI: {{ID: "main"}},
 		},
-	}}}
+	}}, logger: logrus.NewEntry(logrus.New())}
 
 	features := &plugnmeet.InsightsAIAgentFeatures{
 		IsAllow:      true,
@@ -430,12 +431,12 @@ func TestValidateAIAgentFeaturesRefusesInvalidMCPServers(t *testing.T) {
 		Topic:        "Fractions",
 		McpServers:   map[string]*plugnmeet.ExternalMCPServerConfig{"docs": {Url: "https://mcp.example.com/mcp"}},
 	}
-	if err := model.ValidateAIAgentFeatures(features, nil, true); err != nil {
+	if err := model.ValidateAIAgentFeatures(features, nil, true, model.logger); err != nil {
 		t.Fatalf("valid features were refused: %v", err)
 	}
 
 	features.McpServers["docs"] = &plugnmeet.ExternalMCPServerConfig{Url: "https://127.0.0.1/mcp"}
-	if err := model.ValidateAIAgentFeatures(features, nil, true); !errors.Is(err, config.ErrAIAgentInvalidMCPServer) {
+	if err := model.ValidateAIAgentFeatures(features, nil, true, model.logger); !errors.Is(err, config.ErrAIAgentInvalidMCPServer) {
 		t.Errorf("a blocked mcp endpoint must be refused, got %v", err)
 	}
 }
@@ -751,13 +752,13 @@ func TestValidateAIAgentFeaturesAcceptsACustomProviderAlone(t *testing.T) {
 			ApiKey:   "google-key",
 		},
 	}
-	if err := m.ValidateAIAgentFeatures(features, nil, true); err != nil {
+	if err := m.ValidateAIAgentFeatures(features, nil, true, m.logger); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
 	// without a custom provider the missing server configuration is still fatal
 	features.CustomProvider = nil
-	if err := m.ValidateAIAgentFeatures(features, nil, true); !errors.Is(err, config.ErrAIAgentProviderMissing) {
+	if err := m.ValidateAIAgentFeatures(features, nil, true, m.logger); !errors.Is(err, config.ErrAIAgentProviderMissing) {
 		t.Fatalf("err = %v, want %v", err, config.ErrAIAgentProviderMissing)
 	}
 }
@@ -787,16 +788,16 @@ func TestValidateRoomAIAgentFeaturesAcceptsStoredCustomProvider(t *testing.T) {
 		t.Fatal("the custom provider must be stripped from the features")
 	}
 
-	if err := m.ValidateRoomAIAgentFeatures(ctx, roomId, features, nil, true); err != nil {
+	if err := m.ValidateRoomAIAgentFeatures(ctx, roomId, features, nil, true, m.logger); err != nil {
 		t.Fatalf("an existing byok room must validate without a configured ai_agent service: %v", err)
 	}
 
 	// a room without a stored provider still needs the server configuration
-	if err := m.ValidateRoomAIAgentFeatures(ctx, "room-without-provider", features, nil, true); !errors.Is(err, config.ErrAIAgentProviderMissing) {
+	if err := m.ValidateRoomAIAgentFeatures(ctx, "room-without-provider", features, nil, true, m.logger); !errors.Is(err, config.ErrAIAgentProviderMissing) {
 		t.Fatalf("err = %v, want %v", err, config.ErrAIAgentProviderMissing)
 	}
 	// and the room-less validation of the creation path keeps refusing it too
-	if err := m.ValidateAIAgentFeatures(features, nil, true); !errors.Is(err, config.ErrAIAgentProviderMissing) {
+	if err := m.ValidateAIAgentFeatures(features, nil, true, m.logger); !errors.Is(err, config.ErrAIAgentProviderMissing) {
 		t.Fatalf("err = %v, want %v", err, config.ErrAIAgentProviderMissing)
 	}
 }

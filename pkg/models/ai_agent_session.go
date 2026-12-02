@@ -57,7 +57,7 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 	// A BYOK room stores its provider server-side, so the credentials are no
 	// longer part of the features: the room-aware validation must accept the
 	// stored provider in place of the server configuration.
-	if err := m.ValidateRoomAIAgentFeatures(ctx, roomId, features, metadata.GetRoomFeatures().GetEndToEndEncryptionFeatures(), insightsFeatures.GetIsAllow()); err != nil {
+	if err := m.ValidateRoomAIAgentFeatures(ctx, roomId, features, metadata.GetRoomFeatures().GetEndToEndEncryptionFeatures(), insightsFeatures.GetIsAllow(), log); err != nil {
 		log.WithError(err).Warn("ai agent activation refused")
 		return err
 	}

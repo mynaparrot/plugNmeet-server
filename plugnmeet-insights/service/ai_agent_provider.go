@@ -184,6 +184,7 @@ func loadRoomCustomAvatarConfigFor(ctx context.Context, store *insightsstore.Sto
 func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, parentRoomId string, log *logrus.Entry, f *plugnmeet.InsightsAIAgentFeatures) (provider insights.ProviderType, avatarID, apiKey, endpoint, authHeader string, isCustom bool, err error) {
 	avatar := f.GetAvatar()
 	if avatar == nil || !avatar.GetIsEnabled() {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warn("ai agent avatar refused: no enabled avatar in the request")
 		return "", "", "", "", "", false, insights.ErrAIAgentInvalidRequest
 	}
 
@@ -210,6 +211,11 @@ func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.Insig
 		provider = insights.ProviderType(strings.ToLower(strings.TrimSpace(serviceCfg.GetOptionsString("avatar_provider", ""))))
 	}
 	if !isAllowedAIAgentAvatarProvider(provider) {
+		if provider == "" {
+			log.WithError(insights.ErrAIAgentInvalidRequest).Warn("ai agent avatar refused: no avatar provider in the request, the room's stored configuration or the server ai_agent options")
+		} else {
+			log.WithError(insights.ErrAIAgentInvalidRequest).WithField("avatar_provider", string(provider)).Warn("ai agent avatar refused: unsupported avatar provider")
+		}
 		return "", "", "", "", "", false, insights.ErrAIAgentInvalidRequest
 	}
 
@@ -231,6 +237,7 @@ func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.Insig
 		avatarID = strings.TrimSpace(account.GetOptionsString("avatar_id", ""))
 	}
 	if avatarID == "" {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warn("ai agent avatar refused: avatar_id is missing in the request, the room's stored configuration and the server account")
 		return "", "", "", "", "", false, insights.ErrAIAgentInvalidRequest
 	}
 
@@ -245,6 +252,7 @@ func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.Insig
 		apiKey = strings.TrimSpace(account.Credentials.APIKey)
 	}
 	if apiKey == "" || strings.ContainsAny(apiKey, "\r\n") {
+		log.WithError(insights.ErrAIAgentInvalidRequest).WithField("has_api_key", apiKey != "").Warn("ai agent avatar refused: the api key is empty or contains a line break")
 		return "", "", "", "", "", false, insights.ErrAIAgentInvalidRequest
 	}
 
@@ -260,6 +268,7 @@ func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.Insig
 		endpoint = strings.TrimSpace(account.GetOptionsString("endpoint", ""))
 	}
 	if endpoint == "" && isGenericAIAgentAvatarProvider(provider) {
+		log.WithError(insights.ErrAIAgentInvalidRequest).WithField("avatar_provider", string(provider)).Warn("ai agent avatar refused: the endpoint is missing for a generic avatar provider")
 		return "", "", "", "", "", false, insights.ErrAIAgentInvalidRequest
 	}
 	// A websocket provider may point at the wss endpoint of the avatar server
@@ -270,6 +279,7 @@ func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.Insig
 			checked = "https://" + endpoint[len("wss://"):]
 		}
 		if !IsAllowedAgentCustomProviderEndpoint(checked) {
+			log.WithError(insights.ErrAIAgentInvalidRequest).WithField("avatar_provider", string(provider)).Warn("ai agent avatar refused: the endpoint was refused by the allowed endpoints policy")
 			return "", "", "", "", "", false, insights.ErrAIAgentInvalidRequest
 		}
 	}
@@ -282,6 +292,7 @@ func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.Insig
 		authHeader = strings.TrimSpace(account.GetOptionsString("auth_header", ""))
 	}
 	if authHeader != "" && !IsAllowedAgentCustomProviderAuthHeader(authHeader) {
+		log.WithError(insights.ErrAIAgentInvalidRequest).Warn("ai agent avatar refused: the auth header value was refused by the allowed headers policy")
 		return "", "", "", "", "", false, insights.ErrAIAgentInvalidRequest
 	}
 
@@ -297,37 +308,45 @@ func ResolveAIAgentAvatarConfig(ctx context.Context, insightsCfg *insights.Insig
 // breakout session.
 func ValidateAIAgentFeatures(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, parentRoomId string, log *logrus.Entry, f *plugnmeet.InsightsAIAgentFeatures, e2ee *plugnmeet.EndToEndEncryptionFeatures, insightsAllowed, hasRoomProvider bool) error {
 	if f == nil || !f.GetIsAllow() {
+		log.WithError(insights.ErrAIAgentNotAllowed).Warn("ai agent features refused: is_allow is not enabled")
 		return insights.ErrAIAgentNotAllowed
 	}
 	if !insightsAllowed {
+		log.WithError(insights.ErrAIAgentNotAllowed).Warn("ai agent features refused: the insights features are not allowed")
 		return insights.ErrAIAgentNotAllowed
 	}
 	// A room-managed key is fine (the agent receives the key), a self-inserted
 	// per-device key can never be read by the server. The avatar is a server-side
 	// media endpoint too, so it is just as unable to read an encrypted stream.
 	if e2ee.GetIsEnabled() && f.GetAvatar().GetIsEnabled() {
+		log.WithError(insights.ErrAIAgentE2EEUnsupported).Warn("ai agent features refused: the avatar cannot consume an e2ee stream")
 		return insights.ErrAIAgentE2EEUnsupported
 	}
 	if e2ee.GetIsEnabled() && e2ee.GetEnabledSelfInsertEncryptionKey() {
+		log.WithError(insights.ErrAIAgentE2EEUnsupported).Warn("ai agent features refused: a self-inserted encryption key cannot be read by the server")
 		return insights.ErrAIAgentE2EEUnsupported
 	}
 	if strings.TrimSpace(f.GetSystemPrompt()) == "" {
+		log.WithError(insights.ErrAIAgentPromptRequired).Warn("ai agent features refused: system_prompt is empty")
 		return insights.ErrAIAgentPromptRequired
 	}
 	if strings.TrimSpace(f.GetTopic()) == "" {
+		log.WithError(insights.ErrAIAgentTopicRequired).Warn("ai agent features refused: topic is empty")
 		return insights.ErrAIAgentTopicRequired
 	}
 	// a room that brings its own provider does not need the server-configured
 	// ai_agent service at all
 	if cp := f.GetCustomProvider(); cp != nil {
-		if err := ValidateAIAgentCustomProvider(cp); err != nil {
+		if err := ValidateAIAgentCustomProvider(cp, log); err != nil {
 			return err
 		}
 	} else if !hasRoomProvider {
 		if insightsCfg == nil {
+			log.WithError(insights.ErrAIAgentProviderMissing).Warn("ai agent features refused: no ai_agent provider is configured")
 			return insights.ErrAIAgentProviderMissing
 		}
 		if _, _, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent); err != nil {
+			log.WithError(err).Warn("ai agent features refused: the configured ai_agent provider is not usable")
 			return insights.ErrAIAgentProviderMissing
 		}
 	}
@@ -337,14 +356,14 @@ func ValidateAIAgentFeatures(ctx context.Context, insightsCfg *insights.Insights
 			return err
 		}
 	}
-	if err := ValidateExternalMCPServers(f.GetMcpServers()); err != nil {
+	if err := ValidateExternalMCPServers(f.GetMcpServers(), log); err != nil {
 		return err
 	}
-	if err := ValidateAIAgentActivityRules(f); err != nil {
+	if err := ValidateAIAgentActivityRules(f, log); err != nil {
 		return err
 	}
 
-	return ValidateAIAgentSessionMode(f)
+	return ValidateAIAgentSessionMode(f, log)
 }
 
 // ResolveAIAgentProvider resolves the provider of a room: the host's own

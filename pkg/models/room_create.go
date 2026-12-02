@@ -398,9 +398,9 @@ func (m *RoomModel) validateAIAgentFeatures(userCtx context.Context, r *plugnmee
 	// it must be validated against the room-scoped configuration that was copied
 	// for it. Any other room is validated from the request itself.
 	if r.GetMetadata().GetIsBreakoutRoom() {
-		err = m.aiAgentModel.ValidateRoomAIAgentFeatures(userCtx, r.RoomId, features, e2ee, insightsAllowed)
+		err = m.aiAgentModel.ValidateRoomAIAgentFeatures(userCtx, r.RoomId, features, e2ee, insightsAllowed, log)
 	} else {
-		err = m.aiAgentModel.ValidateAIAgentFeatures(features, e2ee, insightsAllowed)
+		err = m.aiAgentModel.ValidateAIAgentFeatures(features, e2ee, insightsAllowed, log)
 	}
 	if err != nil {
 		log.WithError(err).Warn("ai_agent_features was refused")
@@ -426,7 +426,7 @@ func (m *RoomModel) validateAITextChatMCPServers(r *plugnmeet.CreateRoomReq, log
 		return config.ErrAIAgentInvalidMCPServer
 	}
 
-	if err := insightsservice.ValidateExternalMCPServers(servers); err != nil {
+	if err := insightsservice.ValidateExternalMCPServers(servers, log); err != nil {
 		log.WithError(err).Warn("ai text chat mcp servers were refused")
 		return err
 	}

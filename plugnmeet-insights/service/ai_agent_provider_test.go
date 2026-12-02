@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+	"github.com/sirupsen/logrus"
 )
 
 func ptrTo[T any](v T) *T { return &v }
@@ -110,7 +111,7 @@ func TestValidateAIAgentCustomProviderRules(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cp := valid()
 			tc.mut(cp)
-			err := ValidateAIAgentCustomProvider(cp)
+			err := ValidateAIAgentCustomProvider(cp, logrus.NewEntry(logrus.New()))
 			if tc.ok && err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
