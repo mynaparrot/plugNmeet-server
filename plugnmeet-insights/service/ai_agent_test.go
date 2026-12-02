@@ -249,6 +249,26 @@ func TestNewAIAgentKeepsProvidedAgentUserId(t *testing.T) {
 	}
 }
 
+// The provider reads its tool list when the session is dialed later, so the
+// late registrations must be in the options it receives.
+func TestAIAgentSessionOptionsCarryLateRegisteredTools(t *testing.T) {
+	var opts *insights.RealtimeSessionOptions
+	newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		opts = &insights.RealtimeSessionOptions{}
+		args.SessionOptions = opts
+	})
+
+	names := make(map[string]bool, len(opts.Tools))
+	for _, spec := range opts.Tools {
+		names[spec.Name] = true
+	}
+	for _, want := range []string{mcp.ToolManageUserWaitClock, toolNameReportOffTopic} {
+		if !names[want] {
+			t.Errorf("provider-facing tool list is missing %q: %v", want, names)
+		}
+	}
+}
+
 func TestAIAgentAudioDeltaWritesToPublisherAndMarksSpeaking(t *testing.T) {
 	env := newAgentTestEnv(t, nil, nil)
 

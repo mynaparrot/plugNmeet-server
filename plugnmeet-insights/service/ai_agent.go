@@ -440,6 +440,9 @@ type aiAgentCoreArgs struct {
 	Avatar *AIAgentAvatarConfig
 	// EstimateCost prices a telemetry snapshot for the live cost tracking.
 	EstimateCost func(t *insightsstore.AIAgentSessionTelemetry) (tokenCost, avatarCost float64)
+	// SessionOptions is the provider session options whose tool list is filled
+	// once every tool is registered; nil when no provider session is opened.
+	SessionOptions *insights.RealtimeSessionOptions
 }
 
 // NewAIAgent connects a realtime provider session plus a visible LiveKit
@@ -481,7 +484,6 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		TargetLang:         boundary.TargetLang,
 		InstructionLang:    boundary.InstructionLang,
 		SpeakingRate:       boundary.SpeakingRate,
-		Tools:              registry.Specs(),
 		MaxSessionDuration: time.Duration(args.Features.GetMaxSessionSeconds()) * time.Second,
 	}
 
@@ -536,6 +538,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		PreviousTelemetry: args.PreviousTelemetry,
 		Avatar:            args.Avatar,
 		EstimateCost:      args.EstimateCost,
+		SessionOptions:    opts,
 	})
 	if err != nil {
 		return nil, err
@@ -791,6 +794,11 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 	// The sentinel tool is declared to the provider and handled inline by the loop.
 	registry.Register(reportOffTopicTool(guard))
 	registry.Register(manageUserWaitClockTool(agent))
+	// The provider reads the tool list when its session is opened later, so the
+	// snapshot must happen only after every registration above.
+	if args.SessionOptions != nil {
+		args.SessionOptions.Tools = registry.Specs()
+	}
 	agent.executor = mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry:    registry,
 		Client:      args.ClientRPC,
