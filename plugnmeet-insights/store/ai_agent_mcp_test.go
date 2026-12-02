@@ -149,11 +149,13 @@ func TestCleanupRoomExternalMCP(t *testing.T) {
 	ttl := time.Hour
 
 	knowledgeKey := fmt.Sprintf("%s:room-clean:kb:doc", AiAgentRedisKey)
+	guideKey := fmt.Sprintf("%s:room-clean:kbmeta:guide", AiAgentRedisKey)
 	roomKeys := []string{
 		aiAgentMCPConfigKey("room-clean"),
 		aiAgentMCPToolsKey("room-clean"),
 		aiAgentMCPCacheKey("room-clean"),
 		knowledgeKey,
+		guideKey,
 	}
 	for _, key := range roomKeys[:2] {
 		if err := rc.Set(ctx, key, "{}", ttl).Err(); err != nil {
@@ -164,6 +166,9 @@ func TestCleanupRoomExternalMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := rc.Set(ctx, knowledgeKey, "doc", ttl).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Set(ctx, guideKey, "guide", ttl).Err(); err != nil {
 		t.Fatal(err)
 	}
 	otherRoomKey := aiAgentMCPConfigKey("room-keep")

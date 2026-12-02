@@ -79,7 +79,7 @@ func (s *InsightsModel) AITextChatRequest(roomId, userId, prompt, streamId strin
 	if !isEphemeral && requestFrom == plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT {
 		userInfo, _ := s.natsService.GetUserInfo(roomId, userId)
 		if s.shouldAttachAdminTools(requestFrom, isEphemeral, userInfo) {
-			toolRunner = s.adminTextChatToolRunner(ctx, roomId, userId, logger)
+			toolRunner = s.adminTextChatToolRunner(ctx, roomId, userId, provider, logger)
 		}
 	}
 
@@ -155,23 +155,35 @@ func (s *InsightsModel) shouldAttachAdminTools(requestFrom plugnmeet.InsightsAIR
 // adminTextChatToolRunner builds the tool set of an administrator's AI text chat
 // session: the room, whiteboard, notepad, poll, breakout, insights and external
 // MCP tools, with the browser side reaching the administrator's own client.
-func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, userId string, logger *logrus.Entry) *insights.AITextChatToolRunner {
+func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, userId string, provider insights.Provider, logger *logrus.Entry) *insights.AITextChatToolRunner {
 	if s.aiAgentModel == nil {
 		return nil
 	}
 	deps := s.BuildToolDependencies(roomId, userId, logger)
+	// The knowledge tools read scanned pages and images with the chat provider's
+	// vision model, and build the source guides with its text model; nil leaves
+	// them without transcription or guides.
+	deps.ImageTranscriber = insightsservice.KnowledgeImageTranscriber(provider)
+	deps.TextDigester = insightsservice.KnowledgeTextDigester(provider)
 	// The external servers are discovered when the chat is configured; this only
 	// warms what is still missing, so a request never waits on a remote server.
 	mcp.EnsureRoomExternalMCP(ctx, s.redisService.Store, roomId, nil, 0, logger, deps.ExternalURLHook)
 
-	reg := mcp.BuildAdminTextChatToolRegistry(s.aiAgentModel.roomAgentFeatures(roomId), deps)
+	features := s.aiAgentModel.roomAgentFeatures(roomId)
+	reg := mcp.BuildAdminTextChatToolRegistry(features, deps)
 	exec := mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry: reg,
 		Client:   deps.Client,
 	})
 
+	// Ground on the approved sources and the ext_* tools that were actually
+	// registered, not on MCP servers that were only configured. The cached
+	// source guides are advisory metadata and nothing is fetched for them.
+	instruction := adminTextChatInstruction(features, reg.HasExternalTools(), reg.KnowledgeSourceGuide(ctx, roomId))
+
 	return &insights.AITextChatToolRunner{
-		Tools: reg.Specs(),
+		Tools:       reg.Specs(),
+		Instruction: instruction,
 		Execute: func(ctx context.Context, callID, name, argsJSON string) (string, bool) {
 			result := exec.Execute(ctx, mcp.ToolCall{
 				CallID:   callID,
@@ -184,18 +196,32 @@ func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, use
 	}
 }
 
+// adminTextChatInstruction renders the room-specific prompt additions: the
+// conditional grounding rule, the approved knowledge sources when the
+// knowledge tool is available, and their cached navigation guides.
+func adminTextChatInstruction(features *plugnmeet.InsightsAIAgentFeatures, hasExternalTools bool, guide string) string {
+	sources := ""
+	if features.GetAllowWebFetch() {
+		sources = insightsservice.BuildKnowledgeSourcesInstruction(features.GetAllowedKnowledgeUrls())
+	}
+
+	instruction := insightsservice.BuildGroundingInstruction(sources != "" || hasExternalTools)
+	if sources != "" {
+		instruction += "\n\n" + sources
+	}
+	if guide = strings.TrimSpace(guide); guide != "" {
+		instruction += "\n\n" + guide
+	}
+	return instruction
+}
+
 // adminTextChatToolsPrompt is added to the provider call of an administrator's
 // AI text chat. The quiz rule keeps a test from reaching the participants before
 // the administrator has seen and approved it.
 const adminTextChatToolsPrompt = "You are the assistant of the room administrator and you can act on the live room " +
 	"through your tools: room settings and lock state, whiteboard, notepad, polls, breakout rooms, insights " +
 	"and any attached external MCP server. Use them instead of telling the administrator to do the work " +
-	"manually, and only for what was asked. When external MCP tools (tools starting with ext_, such as a " +
-	"question bank, lesson PDF/book pages, or documentation server) or fetch_external_knowledge are " +
-	"available, treat them as your first-priority authoritative source of truth: always query the relevant " +
-	"ext_* tool first before answering questions about product features, technical details, documentation, " +
-	"or lesson material, and before drafting quizzes, keeping strictly within any specified chapter or page " +
-	"range instead of relying on pre-training memory. Whenever a quiz is requested: ground the questions in " +
+	"manually, and only for what was asked. Whenever a quiz is requested: ground the questions in " +
 	"the room's active context — check connected ext_* question-bank or lesson/documentation tools first when " +
 	"available, and when the request relates to the room's ongoing activity or gives no explicit topic, also " +
 	"consider the active whiteboard (whiteboard_capture_snapshot), existing polls (get_poll_results), the " +
@@ -227,19 +253,25 @@ const adminTextChatToolsPrompt = "You are the assistant of the room administrato
 func textChatStream(ctx context.Context, provider insights.Provider, chatModel string, history []*plugnmeet.InsightsAITextChatContent, runner *insights.AITextChatToolRunner) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error) {
 	if runner != nil {
 		if toolProvider, ok := provider.(insights.ToolTextChatProvider); ok {
-			return toolProvider.AITextChatStreamWithTools(ctx, chatModel, withAdminTextChatToolsPrompt(history), runner)
+			return toolProvider.AITextChatStreamWithTools(ctx, chatModel, withAdminTextChatToolsPrompt(history, runner.Instruction), runner)
 		}
 	}
 	return provider.AITextChatStream(ctx, chatModel, history)
 }
 
 // withAdminTextChatToolsPrompt returns a copy of history with the tool
-// instructions prepended. The stored chat history is never mutated.
-func withAdminTextChatToolsPrompt(history []*plugnmeet.InsightsAITextChatContent) []*plugnmeet.InsightsAITextChatContent {
+// instructions prepended. instruction carries the room-specific additions, such
+// as the approved knowledge sources. The stored chat history is never mutated.
+func withAdminTextChatToolsPrompt(history []*plugnmeet.InsightsAITextChatContent, instruction string) []*plugnmeet.InsightsAITextChatContent {
+	prompt := adminTextChatToolsPrompt
+	if instruction = strings.TrimSpace(instruction); instruction != "" {
+		prompt += "\n\n" + instruction
+	}
+
 	out := make([]*plugnmeet.InsightsAITextChatContent, 0, len(history)+1)
 	out = append(out, &plugnmeet.InsightsAITextChatContent{
 		Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM,
-		Text: adminTextChatToolsPrompt,
+		Text: prompt,
 	})
 
 	return append(out, history...)

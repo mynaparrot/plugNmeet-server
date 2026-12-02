@@ -41,6 +41,39 @@ func TestAIKnowledgeDocumentRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAIKnowledgeMetadataRoundTrip(t *testing.T) {
+	s, rc := newMCPTestService(t)
+	ctx := context.Background()
+	url, other := "https://docs.example.com/plans", "https://docs.example.com/pricing"
+
+	if _, found, err := s.GetAIKnowledgeMetadata(ctx, "room-kb", url); err != nil || found {
+		t.Fatalf("a cold cache must miss (found %v, err %v)", found, err)
+	}
+
+	key := AiAgentKnowledgeMetadataCacheKey("room-kb", url)
+	if want := AiAgentRedisKey + ":room-kb:kbmeta:"; !strings.HasPrefix(key, want) {
+		t.Errorf("metadata key %q must start with %q", key, want)
+	}
+	if key == AiAgentKnowledgeCacheKey("room-kb", url) || key != AiAgentKnowledgeMetadataCacheKey("room-kb", url) {
+		t.Error("the metadata key must be stable per url and distinct from the document key")
+	}
+
+	ttl := 5 * time.Minute
+	if err := s.SetAIKnowledgeMetadata(ctx, "room-kb", url, `{"summary":"Plans"}`, ttl); err != nil {
+		t.Fatal(err)
+	}
+	value, found, err := s.GetAIKnowledgeMetadata(ctx, "room-kb", url)
+	if err != nil || !found || value != `{"summary":"Plans"}` {
+		t.Fatalf("value = %q, found %v, err %v", value, found, err)
+	}
+	if left, err := rc.TTL(ctx, key).Result(); err != nil || left > ttl || left <= 0 {
+		t.Errorf("ttl = %s (err %v), want at most %s", left, err, ttl)
+	}
+	if _, found, _ := s.GetAIKnowledgeMetadata(ctx, "room-kb", other); found {
+		t.Error("another url must not hit the metadata cache")
+	}
+}
+
 func TestAIQuizMetadataRoundTrip(t *testing.T) {
 	s, rc := newMCPTestService(t)
 	ctx := context.Background()

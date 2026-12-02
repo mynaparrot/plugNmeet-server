@@ -366,7 +366,17 @@ func (a *AIAgent) buildReconnectHandoff() string {
 	unsummarized := a.state.totalTranscriptTurns - a.state.summarizedTurns
 	a.stateMu.Unlock()
 
-	return BuildSessionReconnectHandoff(rollingSummary, transcript, unsummarized)
+	handoff := BuildSessionReconnectHandoff(rollingSummary, transcript, unsummarized)
+	guide := a.knowledgeSourceGuide(a.ctx)
+	switch {
+	case guide == "":
+		return handoff
+	case handoff == "":
+		return reconnectHandoffHeader + "\nThe voice connection reconnected during an active session. " +
+			"Continue naturally from where the conversation left off.\n\n" + guide
+	default:
+		return handoff + "\n\n" + guide
+	}
 }
 
 // persistTelemetry writes the snapshot with a context of its own: Stop cancels

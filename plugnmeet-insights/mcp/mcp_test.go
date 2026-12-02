@@ -181,6 +181,23 @@ func (f *fakeCache) GetAIKnowledgeDocument(_ context.Context, roomID, rawURL str
 	return value, ok, nil
 }
 
+func (f *fakeCache) SetAIKnowledgeMetadata(_ context.Context, roomID, rawURL, value string, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.values == nil {
+		f.values = map[string]string{}
+	}
+	f.values[insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL)] = value
+	return nil
+}
+
+func (f *fakeCache) GetAIKnowledgeMetadata(_ context.Context, roomID, rawURL string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	value, ok := f.values[insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL)]
+	return value, ok, nil
+}
+
 type fakeClientRPC struct {
 	mu        sync.Mutex
 	calls     int
@@ -346,6 +363,28 @@ func TestBuildRoomToolRegistryFeatureGating(t *testing.T) {
 			t.Error("fetch_external_knowledge needs at least one allowed url")
 		}
 	})
+}
+
+func TestRegistryHasExternalTools(t *testing.T) {
+	reg := NewRegistry()
+	if reg.HasExternalTools() {
+		t.Fatal("an empty registry has no external tools")
+	}
+
+	reg.Register(&Tool{Spec: &insights.MCPToolSpec{Name: "notepad_read"}})
+	if reg.HasExternalTools() {
+		t.Fatal("a non ext_ tool must not be reported as external")
+	}
+
+	reg.Register(&Tool{Spec: &insights.MCPToolSpec{Name: "ext_docs_search"}})
+	if !reg.HasExternalTools() {
+		t.Fatal("a registered ext_ tool must be reported as external")
+	}
+
+	var nilReg *Registry
+	if nilReg.HasExternalTools() {
+		t.Fatal("a nil registry has no external tools")
+	}
 }
 
 func TestExecutorSerializesPerSession(t *testing.T) {

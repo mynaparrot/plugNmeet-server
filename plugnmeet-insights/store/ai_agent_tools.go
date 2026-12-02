@@ -15,8 +15,18 @@ import (
 // AiAgentKnowledgeCacheKey is the key of one fetched knowledge document. The
 // hash keeps the URL out of the key while staying stable per page.
 func AiAgentKnowledgeCacheKey(roomId, rawURL string) string {
+	return knowledgeCacheKey(roomId, "kb", rawURL)
+}
+
+// AiAgentKnowledgeMetadataCacheKey is the key of the small navigation guide of
+// one knowledge document, so reading it never unmarshals the full text.
+func AiAgentKnowledgeMetadataCacheKey(roomId, rawURL string) string {
+	return knowledgeCacheKey(roomId, "kbmeta", rawURL)
+}
+
+func knowledgeCacheKey(roomId, kind, rawURL string) string {
 	sum := sha256.Sum256([]byte(rawURL))
-	return fmt.Sprintf("%s:%s:kb:%s", AiAgentRedisKey, roomId, hex.EncodeToString(sum[:]))
+	return fmt.Sprintf("%s:%s:%s:%s", AiAgentRedisKey, roomId, kind, hex.EncodeToString(sum[:]))
 }
 
 func aiAgentQuizKey(roomId, pollId string) string {
@@ -154,6 +164,23 @@ func (s *Store) GetAIKnowledgeDocument(ctx context.Context, roomId, rawURL strin
 // SetAIKnowledgeDocument caches one knowledge document.
 func (s *Store) SetAIKnowledgeDocument(ctx context.Context, roomId, rawURL, value string, ttl time.Duration) error {
 	return s.rc.Set(ctx, AiAgentKnowledgeCacheKey(roomId, rawURL), value, s.resolveTTL(ttl)).Err()
+}
+
+// GetAIKnowledgeMetadata returns the cached navigation guide of rawURL, if any.
+func (s *Store) GetAIKnowledgeMetadata(ctx context.Context, roomId, rawURL string) (string, bool, error) {
+	value, err := s.rc.Get(ctx, AiAgentKnowledgeMetadataCacheKey(roomId, rawURL)).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return value, true, nil
+}
+
+// SetAIKnowledgeMetadata caches the navigation guide of one knowledge document with the same TTL as its text.
+func (s *Store) SetAIKnowledgeMetadata(ctx context.Context, roomId, rawURL, value string, ttl time.Duration) error {
+	return s.rc.Set(ctx, AiAgentKnowledgeMetadataCacheKey(roomId, rawURL), value, s.resolveTTL(ttl)).Err()
 }
 
 // SaveAIQuizMetadata stores the answer key of a quiz next to its poll. It

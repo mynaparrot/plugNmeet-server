@@ -270,6 +270,183 @@ func TestBuildLockedSystemInstructionKeepsLessonMovingAfterReview(t *testing.T) 
 	}
 }
 
+func TestBuildKnowledgeSourcesInstructionCleansAndLabels(t *testing.T) {
+	text := BuildKnowledgeSourcesInstruction([]string{
+		"  https://docs.example.com/guide/fractions.pdf  ",
+		"https://docs.example.com/guide/fractions.pdf",
+		"https://example.com/kb/",
+		"http://insecure.example.com/doc.pdf",
+		"https://1.2.3.4/doc.pdf",
+	})
+
+	for _, want := range []string{
+		knowledgeSourcesHeader,
+		"fetch_external_knowledge",
+		"https://docs.example.com/guide/fractions.pdf — fractions.pdf (PDF)",
+		"https://example.com/kb/ — kb (approved pages)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the source advertisement is missing %q:\n%s", want, text)
+		}
+	}
+	if got := strings.Count(text, "https://docs.example.com/guide/fractions.pdf"); got != 1 {
+		t.Errorf("the duplicate source is advertised %d times, want 1", got)
+	}
+	for _, unwanted := range []string{"insecure.example.com", "1.2.3.4"} {
+		if strings.Contains(text, unwanted) {
+			t.Errorf("an unusable source is advertised: %s", unwanted)
+		}
+	}
+}
+
+func TestBuildKnowledgeSourcesInstructionWithoutSources(t *testing.T) {
+	for _, urls := range [][]string{nil, {}, {"", "not a url", "http://insecure.example.com/x"}} {
+		if got := BuildKnowledgeSourcesInstruction(urls); got != "" {
+			t.Errorf("BuildKnowledgeSourcesInstruction(%v) = %q, want empty", urls, got)
+		}
+	}
+}
+
+func TestBuildLockedSystemInstructionGroundingModes(t *testing.T) {
+	docs := []string{"https://docs.example.com/kb/fractions.pdf"}
+	groundedPhrases := []string{
+		"authoritative material and source of truth",
+		"retrieve the relevant content with fetch_external_knowledge and/or the relevant ext_* tool",
+		"Reuse excerpts you already retrieved",
+		"must not introduce competing lesson facts or silently replace the sources",
+		"Quizzes, whiteboard and notepad content, examples, and discussion must stay grounded",
+		"retrieve that exact section and remain inside it for the entire session",
+		"do NOT fall back to general knowledge",
+		"No retrieval is required for greetings or ordinary conversational turns",
+	}
+	freePhrases := []string{
+		"No attached documents or external MCP sources are connected in this session",
+		"general teaching knowledge within [SESSION SCOPE] and [HOST INSTRUCTION]",
+	}
+	groundedOnly := []string{
+		"authoritative material and source of truth",
+		"must not introduce competing lesson facts",
+		"do NOT fall back to general knowledge",
+		"retrieve the relevant content with fetch_external_knowledge",
+	}
+
+	cases := []struct {
+		name       string
+		cfg        BoundaryConfig
+		grounded   bool
+		wantSource bool
+	}{
+		{"documents only", BoundaryConfig{KnowledgeSources: docs}, true, true},
+		{"mcp only", BoundaryConfig{MCPToolsAvailable: true}, true, false},
+		{"both", BoundaryConfig{KnowledgeSources: docs, MCPToolsAvailable: true}, true, true},
+		{"neither", BoundaryConfig{}, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BuildLockedSystemInstruction(tc.cfg)
+
+			if tc.grounded {
+				for _, want := range groundedPhrases {
+					if !strings.Contains(got, want) {
+						t.Errorf("grounded instruction is missing %q", want)
+					}
+				}
+				for _, unwanted := range freePhrases {
+					if strings.Contains(got, unwanted) {
+						t.Errorf("grounded instruction must not contain %q", unwanted)
+					}
+				}
+			} else {
+				for _, want := range freePhrases {
+					if !strings.Contains(got, want) {
+						t.Errorf("source-free instruction is missing %q", want)
+					}
+				}
+				for _, unwanted := range groundedOnly {
+					if strings.Contains(got, unwanted) {
+						t.Errorf("source-free instruction must not contain %q", unwanted)
+					}
+				}
+			}
+
+			if gotSources := strings.Contains(got, knowledgeSourcesHeader); gotSources != tc.wantSource {
+				t.Errorf("knowledge sources header present = %v, want %v", gotSources, tc.wantSource)
+			}
+			if strings.Contains(strings.ToLower(got), "when no connected tool covers the topic") {
+				t.Error("the old broad fallback wording must not survive")
+			}
+		})
+	}
+}
+
+func TestBoundaryConfigFromFeaturesGroundingSources(t *testing.T) {
+	features := &plugnmeet.InsightsAIAgentFeatures{
+		AllowWebFetch:        true,
+		AllowedKnowledgeUrls: []string{"https://docs.example.com/kb"},
+		McpServers: map[string]*plugnmeet.ExternalMCPServerConfig{
+			"docs": {Url: "https://mcp.example.com/mcp"},
+		},
+	}
+
+	cfg := BoundaryConfigFromFeatures(features)
+	if !cfg.MCPToolsAvailable || !cfg.HasGroundingSources() {
+		t.Errorf("a configured external MCP server and knowledge urls must ground the session: %+v", cfg)
+	}
+
+	features.McpServers = nil
+	cfg = BoundaryConfigFromFeatures(features)
+	if cfg.MCPToolsAvailable || !cfg.HasGroundingSources() {
+		t.Errorf("approved knowledge urls alone must ground the session: %+v", cfg)
+	}
+
+	features.AllowWebFetch = false
+	cfg = BoundaryConfigFromFeatures(features)
+	if cfg.HasGroundingSources() {
+		t.Errorf("without web fetch and MCP the session has no grounding source: %+v", cfg)
+	}
+}
+
+func TestBuildLockedSystemInstructionAdvertisesKnowledgeSources(t *testing.T) {
+	cfg := testBoundaryConfig("teacher")
+	cfg.KnowledgeSources = []string{"https://docs.example.com/kb/fractions.pdf"}
+
+	text := BuildLockedSystemInstruction(cfg)
+	if !strings.Contains(text, "https://docs.example.com/kb/fractions.pdf — fractions.pdf (PDF)") {
+		t.Errorf("the approved source is missing from the instruction:\n%s", text)
+	}
+	if strings.Index(text, knowledgeSourcesHeader) > strings.Index(text, hostInstructionHeader) {
+		t.Error("the sources must be advertised before the host instruction")
+	}
+
+	if strings.Contains(BuildLockedSystemInstruction(testBoundaryConfig("teacher")), knowledgeSourcesHeader) {
+		t.Error("no source section must be rendered without approved sources")
+	}
+}
+
+func TestBoundaryConfigFromFeaturesCarriesKnowledgeSources(t *testing.T) {
+	features := &plugnmeet.InsightsAIAgentFeatures{
+		Topic:                "Fractions",
+		AllowWebFetch:        true,
+		AllowedKnowledgeUrls: []string{"https://docs.example.com/kb", " https://docs.example.com/kb "},
+	}
+
+	cfg := BoundaryConfigFromFeatures(features)
+	if len(cfg.KnowledgeSources) != 2 {
+		t.Fatalf("KnowledgeSources = %v, want the room's urls", cfg.KnowledgeSources)
+	}
+	if got := strings.Count(BuildKnowledgeSourcesInstruction(cfg.KnowledgeSources), "https://docs.example.com/kb —"); got != 1 {
+		t.Errorf("the source is advertised %d times, want the cleaned list of 1", got)
+	}
+
+	// Without the web-fetch flag the knowledge tool does not exist, so no source
+	// may be advertised.
+	features.AllowWebFetch = false
+	if cfg := BoundaryConfigFromFeatures(features); len(cfg.KnowledgeSources) != 0 {
+		t.Errorf("KnowledgeSources = %v, want none without allow_web_fetch", cfg.KnowledgeSources)
+	}
+}
+
 func TestBuildTopicAnchorMessage(t *testing.T) {
 	cfg := testBoundaryConfig("teacher")
 
@@ -291,6 +468,65 @@ func TestBuildTopicAnchorMessage(t *testing.T) {
 	advisory := BuildTopicAnchorMessage(testBoundaryConfig("product"), 3)
 	if !strings.Contains(advisory, "[SYSTEM ANCHOR — TURN 3]") || !strings.Contains(advisory, "advisory") {
 		t.Errorf("advisory anchor malformed:\n%s", advisory)
+	}
+}
+
+func TestBuildTopicAnchorMessageGroundingModes(t *testing.T) {
+	docs := []string{"https://docs.example.com/kb/fractions.pdf"}
+	const hostBoundary = "Strictly follow the activity plan and any chapter/page boundaries in [HOST INSTRUCTION]"
+
+	cases := []struct {
+		name     string
+		cfg      BoundaryConfig
+		grounded bool
+	}{
+		{"documents only", BoundaryConfig{KnowledgeSources: docs}, true},
+		{"mcp only", BoundaryConfig{MCPToolsAvailable: true}, true},
+		{"neither", BoundaryConfig{}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BuildTopicAnchorMessage(tc.cfg, 4)
+
+			if !strings.Contains(got, hostBoundary) {
+				t.Errorf("anchor must always keep the host instruction boundary:\n%s", got)
+			}
+
+			if tc.grounded {
+				for _, want := range []string{
+					"Use the attached/connected sources as primary material",
+					"do not fall back to training knowledge",
+				} {
+					if !strings.Contains(got, want) {
+						t.Errorf("grounded anchor is missing %q\n---\n%s", want, got)
+					}
+				}
+				for _, unwanted := range []string{
+					"No sources are attached",
+					"general teaching knowledge is allowed",
+				} {
+					if strings.Contains(got, unwanted) {
+						t.Errorf("grounded anchor must not contain %q\n---\n%s", unwanted, got)
+					}
+				}
+				return
+			}
+
+			if want := "No sources are attached, so general teaching knowledge is allowed within scope."; !strings.Contains(got, want) {
+				t.Errorf("source-free anchor is missing %q\n---\n%s", want, got)
+			}
+			for _, unwanted := range []string{
+				"Use the attached/connected sources as primary material",
+				"do not fall back to training knowledge",
+				"connected ext_*",
+				"knowledge tools",
+			} {
+				if strings.Contains(got, unwanted) {
+					t.Errorf("source-free anchor must not contain %q\n---\n%s", unwanted, got)
+				}
+			}
+		})
 	}
 }
 
@@ -570,11 +806,6 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 		"get_poll_results, so you build progressively without repeating questions",
 		"the room/meeting title and welcome message (get_room_info) and [SESSION SCOPE]",
 		"bridge and relate the question directly to the session topic",
-		"Grounding in connected MCP servers, knowledge tools & strict document/page scope (ext_* / fetch_external_knowledge)",
-		"Always query the relevant ext_* tool (or fetch_external_knowledge) FIRST",
-		"ALWAYS your first priority and authoritative source of truth over pre-training memory",
-		"retrieve that exact section first and stay 100% inside those assigned pages/documents for the entire session",
-		"Only when no connected ext_* / knowledge tool covers the topic and no specific document/page range is assigned",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("surface guidance is missing %q\n---\n%s", want, got)

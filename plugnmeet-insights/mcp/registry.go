@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,6 +95,9 @@ type ToolResult struct {
 type Registry struct {
 	mu    sync.RWMutex
 	tools map[string]*Tool
+	// knowledge loads the room's configured knowledge sources; nil when the
+	// room has none, which makes PrefetchKnowledge a no-op.
+	knowledge *knowledgeLoader
 }
 
 // NewRegistry returns an empty registry.
@@ -119,6 +123,43 @@ func (r *Registry) Get(name string) (*Tool, bool) {
 	defer r.mu.RUnlock()
 	t, ok := r.tools[name]
 	return t, ok
+}
+
+// HasExternalTools reports whether any connected external (ext_*) MCP tool is
+// registered, so instructions only advertise MCP when it is actually usable.
+func (r *Registry) HasExternalTools() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for name := range r.tools {
+		if strings.HasPrefix(name, "ext_") {
+			return true
+		}
+	}
+	return false
+}
+
+// PrefetchKnowledge warms the room's configured knowledge sources through the
+// same jobs the knowledge tool uses. It blocks until they are done or ctx is
+// cancelled, so an agent start runs it in a goroutine.
+func (r *Registry) PrefetchKnowledge(ctx context.Context, roomID string) {
+	if r == nil || r.knowledge == nil {
+		return
+	}
+	r.knowledge.prefetch(ctx, roomID)
+}
+
+// KnowledgeSourceGuide renders the cached navigation guides of the room's
+// approved sources. It reads only the small guide cache entries, so a source is
+// never fetched and no document text is decoded. It returns "" when no guide is
+// cached yet.
+func (r *Registry) KnowledgeSourceGuide(ctx context.Context, roomID string) string {
+	if r == nil || r.knowledge == nil || roomID == "" {
+		return ""
+	}
+	return r.knowledge.cachedGuides(ctx, roomID)
 }
 
 // Specs returns the model-facing declarations, ordered by name.

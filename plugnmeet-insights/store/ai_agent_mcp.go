@@ -30,9 +30,10 @@ func aiAgentMCPCacheKey(roomId string) string {
 	return fmt.Sprintf("%s:%s:mcp_cache", AiAgentRedisKey, roomId)
 }
 
-// aiAgentKnowledgePattern matches the room's fetched knowledge documents.
+// aiAgentKnowledgePattern matches the room's fetched knowledge documents and
+// their navigation guides.
 func aiAgentKnowledgePattern(roomId string) string {
-	return fmt.Sprintf("%s:%s:kb:*", AiAgentRedisKey, roomId)
+	return fmt.Sprintf("%s:%s:kb*", AiAgentRedisKey, roomId)
 }
 
 // SaveExternalMCPConfig stores the room's external MCP server configuration.

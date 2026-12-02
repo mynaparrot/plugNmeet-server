@@ -278,7 +278,7 @@ func TestAITextChatAttachesToolsOnlyForAdmin(t *testing.T) {
 				t.Errorf("first provider message role = %s, want system", got)
 			}
 			prompt := request.History[0].GetText()
-			for _, want := range []string{"draft_quiz", "publish_quiz", "approval", "Speech-to-Text", "\"T\" icon", "spoken language", "first-priority authoritative source of truth", "keeping strictly within any specified chapter or page range", "ground the questions in the room's active context", "check connected ext_* question-bank or lesson/documentation tools first", "active whiteboard (whiteboard_capture_snapshot), existing polls (get_poll_results)", "meeting title and welcome message (get_room_info)", "connect the questions to both (e.g. PHP + HTML) so they stay anchored to the session"} {
+			for _, want := range []string{"draft_quiz", "publish_quiz", "approval", "Speech-to-Text", "\"T\" icon", "spoken language", "ground the questions in the room's active context", "check connected ext_* question-bank or lesson/documentation tools first", "active whiteboard (whiteboard_capture_snapshot), existing polls (get_poll_results)", "meeting title and welcome message (get_room_info)", "connect the questions to both (e.g. PHP + HTML) so they stay anchored to the session"} {
 				if !strings.Contains(prompt, want) {
 					t.Errorf("the admin tool instructions must mention %q", want)
 				}
@@ -293,6 +293,128 @@ func TestAITextChatAttachesToolsOnlyForAdmin(t *testing.T) {
 				t.Errorf("the stored prompt changed to %q", got)
 			}
 		})
+	}
+}
+
+func TestAdminTextChatPromptCarriesApprovedSources(t *testing.T) {
+	history := newPromptHistory()
+	instruction := "[APPROVED KNOWLEDGE SOURCES]\n- https://docs.example.com/kb — kb (approved pages)"
+
+	out := withAdminTextChatToolsPrompt(history, instruction)
+	if len(out) != 2 {
+		t.Fatalf("history = %d items, want the prompt plus the user turn", len(out))
+	}
+	prompt := out[0].GetText()
+	for _, want := range []string{"draft_quiz", instruction} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("the admin prompt must contain %q", want)
+		}
+	}
+	if strings.Contains(history[0].GetText(), "[APPROVED KNOWLEDGE SOURCES]") {
+		t.Error("the stored history must not be mutated")
+	}
+	if got := withAdminTextChatToolsPrompt(history, "   ")[0].GetText(); got != adminTextChatToolsPrompt {
+		t.Error("an empty instruction must leave the built-in prompt unchanged")
+	}
+}
+
+func TestAdminTextChatInstructionGroundingModes(t *testing.T) {
+	docs := &plugnmeet.InsightsAIAgentFeatures{
+		AllowWebFetch:        true,
+		AllowedKnowledgeUrls: []string{"https://docs.example.com/kb/fractions.pdf"},
+	}
+	groundedPhrases := []string{
+		"authoritative material and source of truth",
+		"do NOT fall back to general knowledge",
+		"retrieve that exact section and remain inside it",
+	}
+	freePhrases := []string{
+		"No attached documents or external MCP sources are connected in this session",
+		"general teaching knowledge within [SESSION SCOPE] and [HOST INSTRUCTION]",
+	}
+
+	cases := []struct {
+		name        string
+		features    *plugnmeet.InsightsAIAgentFeatures
+		external    bool
+		grounded    bool
+		wantSources bool
+	}{
+		{"documents only", docs, false, true, true},
+		{"mcp only", nil, true, true, false},
+		{"both", docs, true, true, true},
+		{"neither", nil, false, false, false},
+		{"unusable documents only", &plugnmeet.InsightsAIAgentFeatures{
+			AllowWebFetch:        true,
+			AllowedKnowledgeUrls: []string{"http://insecure.example.com/doc.pdf"},
+		}, false, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			instruction := adminTextChatInstruction(tc.features, tc.external, "")
+
+			if tc.grounded {
+				for _, want := range groundedPhrases {
+					if !strings.Contains(instruction, want) {
+						t.Errorf("grounded instruction is missing %q", want)
+					}
+				}
+				for _, unwanted := range freePhrases {
+					if strings.Contains(instruction, unwanted) {
+						t.Errorf("grounded instruction must not contain %q", unwanted)
+					}
+				}
+			} else {
+				for _, want := range freePhrases {
+					if !strings.Contains(instruction, want) {
+						t.Errorf("source-free instruction is missing %q", want)
+					}
+				}
+				if strings.Contains(instruction, "do NOT fall back to general knowledge") {
+					t.Error("source-free instruction must not contain the no-training-fallback rule")
+				}
+			}
+
+			if gotSources := strings.Contains(instruction, "[APPROVED KNOWLEDGE SOURCES]"); gotSources != tc.wantSources {
+				t.Errorf("knowledge sources present = %v, want %v", gotSources, tc.wantSources)
+			}
+			if strings.Contains(strings.ToLower(instruction), "when no connected tool covers the topic") {
+				t.Error("the old broad fallback wording must not survive")
+			}
+
+			prompt := withAdminTextChatToolsPrompt(newPromptHistory(), instruction)[0].GetText()
+			if !strings.Contains(prompt, instruction) {
+				t.Error("the room-specific instruction must be injected into the admin prompt")
+			}
+			if !strings.Contains(prompt, "draft_quiz") {
+				t.Error("the built-in tool instructions must stay in the admin prompt")
+			}
+		})
+	}
+}
+
+func TestAdminTextChatInstructionAppendsCachedGuide(t *testing.T) {
+	features := &plugnmeet.InsightsAIAgentFeatures{
+		AllowWebFetch:        true,
+		AllowedKnowledgeUrls: []string{"https://docs.example.com/kb/fractions.pdf"},
+	}
+	guide := "AI-GENERATED NAVIGATION HINTS — NOT SOURCE TEXT\n" +
+		"- https://docs.example.com/kb/fractions.pdf\n  summary: Fractions guide"
+
+	instruction := adminTextChatInstruction(features, false, guide)
+	if !strings.Contains(instruction, "[APPROVED KNOWLEDGE SOURCES]") {
+		t.Error("the approved sources must stay in the admin instruction")
+	}
+	if !strings.Contains(instruction, guide) {
+		t.Error("the cached guide must be appended to the admin instruction")
+	}
+	if strings.Index(instruction, "AI-GENERATED NAVIGATION HINTS") < strings.Index(instruction, "[APPROVED KNOWLEDGE SOURCES]") {
+		t.Error("the guide must follow the approved-source advertisement")
+	}
+
+	if got := adminTextChatInstruction(features, false, "   "); strings.Contains(got, "AI-GENERATED NAVIGATION HINTS") {
+		t.Error("an empty guide must leave the instruction unchanged")
 	}
 }
 

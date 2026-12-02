@@ -442,30 +442,86 @@ func ValidateAllowedKnowledgeURLs(ctx context.Context, roomID string, urls []str
 	return nil
 }
 
-// allowedKnowledgeContentTypes are the document types htmlToText can render.
-// Everything else (images, audio, video, PDFs, binary blobs) is refused before
-// the body is read.
-var allowedKnowledgeContentTypes = map[string]struct{}{
-	"text/html":             {},
-	"text/plain":            {},
-	"text/markdown":         {},
-	"text/xml":              {},
-	"text/csv":              {},
+// knowledgeContentKind tells the fetch pipeline how to read a response body.
+type knowledgeContentKind int
+
+const (
+	// knowledgeContentBlocked is a declared binary type that is never read.
+	knowledgeContentBlocked knowledgeContentKind = iota
+	knowledgeContentText
+	knowledgeContentDocument
+	// knowledgeContentImage is a supported picture, read by the vision model.
+	knowledgeContentImage
+	// knowledgeContentSniff is a missing or generic type: only the bytes decide.
+	knowledgeContentSniff
+)
+
+// allowedKnowledgeTextTypes are the non text/* types rendered as plain text.
+var allowedKnowledgeTextTypes = map[string]struct{}{
 	"application/xhtml+xml": {},
 	"application/json":      {},
 	"application/xml":       {},
 	"application/ld+json":   {},
 }
 
-// isAllowedKnowledgeContentType reports whether the response may be read. An
-// absent Content-Type is accepted, because some documentation servers omit it.
-func isAllowedKnowledgeContentType(header string) bool {
-	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(header, ";")[0]))
-	if mediaType == "" {
-		return true
+// allowedKnowledgeDocumentTypes are the binary types whose text is extracted.
+// Their bytes are sniffed again, so the header is only a hint.
+var allowedKnowledgeDocumentTypes = map[string]struct{}{
+	"application/pdf":               {},
+	"application/msword":            {},
+	"application/vnd.ms-excel":      {},
+	"application/vnd.ms-powerpoint": {},
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document":   {},
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         {},
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": {},
+}
+
+// allowedKnowledgeImageTypes are the picture types the vision model reads, plus
+// their common non-standard spellings. No type here reaches vision directly: the
+// bytes are always classified by their magic bytes first.
+var allowedKnowledgeImageTypes = map[string]struct{}{
+	"image/png":    {},
+	"image/jpeg":   {},
+	"image/webp":   {},
+	"image/jpg":    {},
+	"image/pjpeg":  {},
+	"image/x-png":  {},
+	"image/x-webp": {},
+}
+
+// blockedKnowledgeTypePrefixes are media types never worth downloading. The
+// supported image types above are dispatched before this list.
+var blockedKnowledgeTypePrefixes = []string{"image/", "audio/", "video/", "font/", "model/"}
+
+// knowledgeContentKindOf reports how a response may be read. An absent or generic Content-Type is sniffed,
+// because some servers omit it or answer application/octet-stream for a PDF.
+func knowledgeContentKindOf(header string) knowledgeContentKind {
+	mediaType := normalizeMediaType(header)
+	if mediaType == "" || mediaType == "application/octet-stream" {
+		return knowledgeContentSniff
 	}
-	_, ok := allowedKnowledgeContentTypes[mediaType]
-	return ok
+	if strings.HasPrefix(mediaType, "text/") {
+		return knowledgeContentText
+	}
+	if _, ok := allowedKnowledgeTextTypes[mediaType]; ok {
+		return knowledgeContentText
+	}
+	if _, ok := allowedKnowledgeDocumentTypes[mediaType]; ok {
+		return knowledgeContentDocument
+	}
+	if _, ok := allowedKnowledgeImageTypes[mediaType]; ok {
+		return knowledgeContentImage
+	}
+	for _, prefix := range blockedKnowledgeTypePrefixes {
+		if strings.HasPrefix(mediaType, prefix) {
+			return knowledgeContentBlocked
+		}
+	}
+	return knowledgeContentSniff
+}
+
+func normalizeMediaType(header string) string {
+	return strings.ToLower(strings.TrimSpace(strings.Split(header, ";")[0]))
 }
 
 func hasBackslashOrDotDot(rawPath string) bool {

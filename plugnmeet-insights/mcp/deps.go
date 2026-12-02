@@ -106,10 +106,21 @@ func NewExternalURLHookRunner(cfg *hooks.Config, log *logrus.Entry) ExternalURLH
 	}
 }
 
-// CacheStore caches fetched knowledge documents.
+// ImageTranscriber turns an image into plain text with a vision model. It receives the image bytes and their mime type.
+type ImageTranscriber func(ctx context.Context, image []byte, mimeType string) (string, error)
+
+// TextDigester builds the compact navigation guide of a knowledge document. It
+// receives the document text with its real page markers and returns the model's
+// raw JSON answer.
+type TextDigester func(ctx context.Context, text string) (string, error)
+
+// CacheStore caches fetched knowledge documents and their small navigation
+// guides.
 type CacheStore interface {
 	SetAIKnowledgeDocument(ctx context.Context, roomID, rawURL, value string, ttl time.Duration) error
 	GetAIKnowledgeDocument(ctx context.Context, roomID, rawURL string) (value string, found bool, err error)
+	SetAIKnowledgeMetadata(ctx context.Context, roomID, rawURL, value string, ttl time.Duration) error
+	GetAIKnowledgeMetadata(ctx context.Context, roomID, rawURL string) (value string, found bool, err error)
 }
 
 // QuizStore keeps the answer key of a quiz next to the poll it belongs to.
@@ -254,6 +265,13 @@ type ToolDependencies struct {
 	Whiteboard WhiteboardBackend
 	// Cache stores fetched knowledge documents; nil disables caching.
 	Cache CacheStore
+	// ImageTranscriber reads the scanned pages of a document and the knowledge
+	// images with the provider's vision model; nil leaves documents and images
+	// without transcription.
+	ImageTranscriber ImageTranscriber
+	// TextDigester builds the navigation guide of an ingested source with the
+	// provider's text model; nil ingests the documents without a guide.
+	TextDigester TextDigester
 	// Breakout, Insights, RoomOps and Participants are the room-administration
 	// backends. They stay nil outside the tool wiring (e.g. in unit tests), so
 	// the tools that need them are only registered when they are present.

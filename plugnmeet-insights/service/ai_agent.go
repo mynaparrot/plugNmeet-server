@@ -54,6 +54,9 @@ const (
 	// transcriptRoleContext marks a server-side note (a poll answer, a timer) that
 	// reached the session: it belongs to the record but is not a participant turn.
 	transcriptRoleContext = "context"
+
+	// knowledgeGuideContextSource labels the injected source navigation hints.
+	knowledgeGuideContextSource = "knowledge_source_guide"
 )
 
 // aiAgentSpeakingIdle is how long the agent may stay silent before the status falls back from SPEAKING to LISTENING.
@@ -213,13 +216,17 @@ type AIAgent struct {
 	agentName   string
 	startedAt   time.Time
 
-	boundary  BoundaryConfig
-	features  *plugnmeet.InsightsAIAgentFeatures
-	guard     *BoundaryGuard
-	executor  *mcp.Executor
-	transport AIAgentTransport
-	onStopped func(reason string)
-	maxAudio  time.Duration
+	boundary BoundaryConfig
+	features *plugnmeet.InsightsAIAgentFeatures
+	guard    *BoundaryGuard
+	registry *mcp.Registry
+	// knowledgeGuide is the guide embedded in the session instruction. A newer
+	// cached guide is delivered separately to a live or new provider session.
+	knowledgeGuide string
+	executor       *mcp.Executor
+	transport      AIAgentTransport
+	onStopped      func(reason string)
+	maxAudio       time.Duration
 	// store persists the session telemetry; nil in tests without a store.
 	store *insightsstore.Store
 
@@ -409,16 +416,19 @@ type AIAgentAvatarConfig struct {
 // aiAgentCoreArgs is everything the agent needs that does not depend on a
 // LiveKit connection, so the runtime loop is testable without a media server.
 type aiAgentCoreArgs struct {
-	Ctx        context.Context
-	Payload    *insights.InsightsTaskPayload
-	Features   *plugnmeet.InsightsAIAgentFeatures
-	Boundary   BoundaryConfig
-	Session    insights.RealtimeSession
-	NewSession func(ctx context.Context) (insights.RealtimeSession, error)
-	Transport  AIAgentTransport
-	Store      *insightsstore.Store
-	Logger     *logrus.Entry
-	Registry   *mcp.Registry
+	Ctx      context.Context
+	Payload  *insights.InsightsTaskPayload
+	Features *plugnmeet.InsightsAIAgentFeatures
+	Boundary BoundaryConfig
+	// KnowledgeGuide is the guide already embedded in the session instruction.
+	// A newer cached guide is delivered on top of it.
+	KnowledgeGuide string
+	Session        insights.RealtimeSession
+	NewSession     func(ctx context.Context) (insights.RealtimeSession, error)
+	Transport      AIAgentTransport
+	Store          *insightsstore.Store
+	Logger         *logrus.Entry
+	Registry       *mcp.Registry
 	// ClientRPC runs the tools delegated to a browser; nil disables them.
 	ClientRPC      mcp.ClientRPCSender
 	OnStopped      func(reason string)
@@ -475,10 +485,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	// so a slow remote server never delays the realtime session.
 	mcp.EnsureRoomExternalMCP(args.Ctx, args.Deps.RedisService, args.Payload.RoomId, args.Features.GetMcpServers(), args.Features.GetMaxSessionSeconds(), log, args.Deps.ExternalURLHook)
 
-	// The provider receives the compiled envelope, never the host prompt verbatim.
-	registry := mcp.BuildRoomToolRegistry(args.Features, args.Deps)
 	opts := &insights.RealtimeSessionOptions{
-		SystemInstruction:  BuildLockedSystemInstruction(boundary),
 		Voice:              args.Features.GetVoice(),
 		SpokenLang:         boundary.SpokenLang,
 		TargetLang:         boundary.TargetLang,
@@ -498,6 +505,25 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ai agent: failed to create provider: %w", err)
 	}
+
+	// The provider receives the compiled envelope, never the host prompt verbatim.
+	// The knowledge tools read scanned pages through the provider's vision model
+	// and build the source guides with its text model, so they are registered
+	// once the provider exists.
+	deps := args.Deps
+	deps.ImageTranscriber = KnowledgeImageTranscriber(provider)
+	deps.TextDigester = KnowledgeTextDigester(provider)
+	registry := mcp.BuildRoomToolRegistry(args.Features, deps)
+
+	// Only the small cached guides are read here: no source is fetched. The
+	// instruction is built once the registry exists, so it carries both the
+	// guides and the actual ext_* grounding state.
+	boundary.KnowledgeGuide = registry.KnowledgeSourceGuide(args.Ctx, args.Payload.RoomId)
+	// The MCP servers are stripped from the room metadata, so the registered
+	// ext_* tools are the authoritative signal that grounding is available: the
+	// metadata may still list servers that registered no tool at all.
+	boundary.MCPToolsAvailable = registry.HasExternalTools()
+	opts.SystemInstruction = BuildLockedSystemInstruction(boundary)
 
 	model := args.ServiceConfig.GetOptionsString("realtime_model", args.ServiceConfig.GetOptionsString("model", ""))
 	newSession := func(ctx context.Context) (insights.RealtimeSession, error) {
@@ -521,6 +547,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		Payload:           args.Payload,
 		Features:          args.Features,
 		Boundary:          boundary,
+		KnowledgeGuide:    boundary.KnowledgeGuide,
 		Session:           nil,
 		NewSession:        newSession,
 		Transport:         args.Transport,
@@ -594,6 +621,15 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	agent.publisher = publisher
 	agent.Start()
 
+	// The configured knowledge sources are read in the background once the agent
+	// runs, so the first knowledge call usually hits the cache. The agent context
+	// bounds the work, so a stop cancels it. A guide that only appears after the
+	// prefetch is delivered once, without forcing a spoken turn.
+	go func() {
+		registry.PrefetchKnowledge(agent.ctx, payload.RoomId)
+		agent.deliverKnowledgeGuide(agent.ctx)
+	}()
+
 	// The room connection dropping is not a graceful stop; make it one.
 	go func() {
 		<-roomAgent.Ctx.Done()
@@ -601,6 +637,33 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	}()
 
 	return agent, nil
+}
+
+// knowledgeSourceGuide returns the cached navigation guide when it is not
+// already part of the session instruction.
+func (a *AIAgent) knowledgeSourceGuide(ctx context.Context) string {
+	if a.registry == nil {
+		return ""
+	}
+	if guide := a.registry.KnowledgeSourceGuide(ctx, a.roomId); guide != a.knowledgeGuide {
+		return guide
+	}
+	return ""
+}
+
+// deliverKnowledgeGuide sends a guide that appeared or changed after the
+// session started. It is advisory context, never a forced spoken response.
+func (a *AIAgent) deliverKnowledgeGuide(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	guide := a.knowledgeSourceGuide(ctx)
+	if guide == "" {
+		return
+	}
+	if err := a.SendContext(guide, knowledgeGuideContextSource); err != nil {
+		a.logger.WithError(err).Debug("ai agent: failed to inject the knowledge source guide")
+	}
 }
 
 // startAgentAudioPublisher opens the way the agent voice reaches the room.
@@ -751,6 +814,8 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		boundary:        boundary,
 		features:        features,
 		guard:           guard,
+		registry:        registry,
+		knowledgeGuide:  args.KnowledgeGuide,
 		transport:       args.Transport,
 		onStopped:       args.OnStopped,
 		learner:         args.Learner,

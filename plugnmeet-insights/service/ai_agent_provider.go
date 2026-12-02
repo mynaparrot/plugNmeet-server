@@ -9,12 +9,36 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 )
 
 // aiAgentCustomProviderKeyTTL bounds how long the room's provider credentials
 // outlive the room, mirroring the external MCP keys.
 const aiAgentCustomProviderKeyTTL = 24 * time.Hour
+
+// KnowledgeImageTranscriber adapts a provider's vision model to the knowledge tools.
+// It returns nil when the provider cannot read images, so those tools keep serving extracted text only.
+func KnowledgeImageTranscriber(provider insights.Provider) mcp.ImageTranscriber {
+	vision, ok := provider.(insights.ImageTextProvider)
+	if !ok {
+		return nil
+	}
+
+	return vision.TranscribeImage
+}
+
+// KnowledgeTextDigester adapts a provider's text model to the knowledge tools.
+// It returns nil when the provider cannot summarize text, so those tools keep
+// serving the document text without a navigation guide.
+func KnowledgeTextDigester(provider insights.Provider) mcp.TextDigester {
+	digest, ok := provider.(insights.TextDigestProvider)
+	if !ok {
+		return nil
+	}
+
+	return digest.DigestText
+}
 
 // AIAgentCustomProviderTTL derives the TTL of the room's provider
 // configuration: long enough for the whole session, never longer than a day.
