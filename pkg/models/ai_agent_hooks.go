@@ -21,10 +21,10 @@ func (m *AIAgentModel) OnUserJoined(ctx context.Context, roomId, userId string) 
 	// only actual 1-on-1 session rooms auto-start the agent; the parent lobby of
 	// per-user sessions and plain group rooms are ignored
 	meta, err := m.natsService.GetRoomMetadataStruct(roomId)
-	if err != nil || !isOneOnOneAIAgentRoom(meta) {
+	if err != nil || !insightsservice.IsOneOnOneAIAgentRoom(meta) {
 		return
 	}
-	features := NormalizeAIAgentFeatures(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures())
+	features := insightsservice.NormalizeAIAgentFeatures(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures())
 	log := m.logger.WithFields(logrus.Fields{"roomId": roomId, "userId": userId, "method": "OnUserJoined"})
 
 	// a waiting participant is not part of the session yet
@@ -59,12 +59,12 @@ func (m *AIAgentModel) OnUserJoined(ctx context.Context, roomId, userId string) 
 		}
 	}
 
-	if !aiAgentAutoStart(features) {
+	if !insightsservice.AIAgentAutoStart(features) {
 		return
 	}
 	// in a 1-on-1 room only the named participant starts the session, so an
 	// admin observing the room waits for them
-	if allowed := aiAgentAllowedParticipantIds(features); len(allowed) > 0 && !containsUserId(allowed, userId) {
+	if allowed := insightsservice.AIAgentAllowedParticipantIds(features); len(allowed) > 0 && !containsUserId(allowed, userId) {
 		return
 	}
 	// the session already runs, here or on the node hosting it

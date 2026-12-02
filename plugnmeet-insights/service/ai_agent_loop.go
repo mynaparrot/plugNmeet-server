@@ -217,7 +217,8 @@ func (a *AIAgent) redial() {
 		return
 	}
 	if budget := a.sessionBudget(); budget > 0 && time.Since(a.startedAt) >= budget {
-		a.Stop("budget")
+		// Never stop from a loop goroutine: Stop waits for the loops to finish.
+		go a.Stop("budget")
 		return
 	}
 
@@ -225,7 +226,8 @@ func (a *AIAgent) redial() {
 	session, err := a.newSession(a.ctx)
 	if err != nil {
 		a.logger.WithError(err).Error("ai agent: redial failed")
-		a.Stop("error")
+		// Never stop from a loop goroutine: Stop waits for the loops to finish.
+		go a.Stop("error")
 		return
 	}
 

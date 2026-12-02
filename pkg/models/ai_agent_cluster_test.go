@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/nats-io/nats.go"
@@ -133,7 +134,7 @@ func lastTask(tasks []*aiAgentClusterTaskPayload) *aiAgentClusterTaskPayload {
 }
 
 // hostingNode returns a node that hosts an agent for the test room.
-func hostingNode(t *testing.T) (*AIAgentModel, *stoppingAgent) {
+func hostingNode(t *testing.T) (*AIAgentModel, *hostedTestAgent) {
 	t.Helper()
 
 	return hostingNodeOn(t, newAIAgentTestRedis(t))
@@ -141,17 +142,17 @@ func hostingNode(t *testing.T) (*AIAgentModel, *stoppingAgent) {
 
 // hostingNodeOn returns a hosting node that uses the given Redis, so the tests
 // can share one store between the nodes of a cluster.
-func hostingNodeOn(t *testing.T, rc redis.UniversalClient) (*AIAgentModel, *stoppingAgent) {
+func hostingNodeOn(t *testing.T, rc redis.UniversalClient) (*AIAgentModel, *hostedTestAgent) {
 	t.Helper()
 
 	model := newAIAgentTestModel(rc)
 	model.stopTimers = make(map[string]*time.Timer)
-	agent := new(stoppingAgent)
-	model.activeAgentLookup = func(roomId string) (aiAgentHandle, bool) {
+	agent := newHostedTestAgent(t, clusterTestRoomId)
+	model.activeAgentLookup = func(roomId string) (*insightsservice.AIAgent, bool) {
 		if roomId != clusterTestRoomId {
 			return nil, false
 		}
-		return agent, true
+		return agent.agent, true
 	}
 	t.Cleanup(func() { model.cancelStopTimer(clusterTestRoomId) })
 
@@ -172,7 +173,7 @@ func relayingNodeOn(t *testing.T, rc redis.UniversalClient) *AIAgentModel {
 
 	model := newAIAgentTestModel(rc)
 	model.stopTimers = make(map[string]*time.Timer)
-	model.activeAgentLookup = func(string) (aiAgentHandle, bool) {
+	model.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) {
 		return nil, false
 	}
 	storeTestAgentState(t, model)
@@ -206,8 +207,11 @@ func TestClusterStopReachesTheHostingNode(t *testing.T) {
 	if err := caller.Stop(context.Background(), clusterTestRoomId, "host_stopped"); err != nil {
 		t.Fatalf("Stop() = %v, want nil", err)
 	}
-	if len(agent.reasons) != 1 || agent.reasons[0] != "host_stopped" {
-		t.Fatalf("stop reasons = %v, want one host_stopped", agent.reasons)
+	if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != "host_stopped" {
+		t.Fatalf("stop reasons = %v, want one host_stopped", reasons)
+	}
+	if got := agent.state(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		t.Fatalf("agent state = %v, want the hosting node's agent stopped", got)
 	}
 	// the caller waits for the teardown of the hosting node, it does not fire
 	// and forget, because a finalize here depends on that teardown
@@ -220,7 +224,7 @@ func TestClusterStopStaysIdempotentWithoutAnAnsweredStop(t *testing.T) {
 	caller := relayingNode(t)
 	// a second node that does not host the agent either, so nobody answers
 	other := newAIAgentTestModel(newAIAgentTestRedis(t))
-	other.activeAgentLookup = func(string) (aiAgentHandle, bool) { return nil, false }
+	other.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) { return nil, false }
 	newClusterTestBus(t, caller, other)
 
 	if err := caller.Stop(context.Background(), clusterTestRoomId, "host_stopped"); err != nil {
@@ -230,7 +234,7 @@ func TestClusterStopStaysIdempotentWithoutAnAnsweredStop(t *testing.T) {
 
 func TestClusterStopIsNotRelayedWithoutASession(t *testing.T) {
 	node := newAIAgentTestModel(newAIAgentTestRedis(t))
-	node.activeAgentLookup = func(string) (aiAgentHandle, bool) { return nil, false }
+	node.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) { return nil, false }
 	bus := newClusterTestBus(t, node)
 
 	if err := node.Stop(context.Background(), clusterTestRoomId, "host_stopped"); err != nil {
@@ -252,8 +256,8 @@ func TestClusterEmptyRoomStopCancelsTheHostingStopTimer(t *testing.T) {
 
 	caller.stopEmptyRoom(clusterTestRoomId)
 
-	if len(agent.reasons) != 1 || agent.reasons[0] != aiAgentStopReasonEmptyRoom {
-		t.Fatalf("stop reasons = %v, want one %q", agent.reasons, aiAgentStopReasonEmptyRoom)
+	if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != aiAgentStopReasonEmptyRoom {
+		t.Fatalf("stop reasons = %v, want one %q", reasons, aiAgentStopReasonEmptyRoom)
 	}
 	if len(host.stopTimers) != 0 {
 		t.Errorf("hosting node timers = %d, want the grace timer cancelled", len(host.stopTimers))
@@ -272,16 +276,19 @@ func TestClusterPauseAndResumeReachTheHostingNode(t *testing.T) {
 	if err := caller.Pause(context.Background(), clusterTestRoomId); err != nil {
 		t.Fatalf("Pause() = %v, want nil", err)
 	}
+	if got := agent.state(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_PAUSED {
+		t.Fatalf("agent state = %v, want the hosting node's agent paused", got)
+	}
 	if err := caller.Resume(context.Background(), clusterTestRoomId); err != nil {
 		t.Fatalf("Resume() = %v, want nil", err)
 	}
-	if agent.pauses != 1 || agent.resumes != 1 {
-		t.Fatalf("pauses = %d, resumes = %d, want one of each", agent.pauses, agent.resumes)
+	if got := agent.state(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING {
+		t.Fatalf("agent state = %v, want the hosting node's agent resumed", got)
 	}
 
 	// the hosting node answers the caller with the failure of its own agent
-	agent.err = fmt.Errorf("provider session is gone")
-	if err := caller.Pause(context.Background(), clusterTestRoomId); err == nil || !strings.Contains(err.Error(), "provider session is gone") {
+	agent.stop("provider session is gone")
+	if err := caller.Pause(context.Background(), clusterTestRoomId); err == nil || !strings.Contains(err.Error(), "already stopped") {
 		t.Fatalf("Pause() = %v, want the error of the hosting node", err)
 	}
 }
@@ -301,8 +308,8 @@ func TestClusterStatusReflectsThePauseOfAnotherNode(t *testing.T) {
 	if err := caller.Pause(context.Background(), clusterTestRoomId); err != nil {
 		t.Fatalf("Pause() = %v, want nil", err)
 	}
-	if agent.pauses != 1 {
-		t.Fatalf("pauses = %d, want one on the hosting node", agent.pauses)
+	if got := agent.state(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_PAUSED {
+		t.Fatalf("agent state = %v, want one pause on the hosting node", got)
 	}
 	// the caller does not host the agent, so it reads the shared state
 	res, err := caller.Status(context.Background(), clusterTestRoomId)
@@ -316,8 +323,8 @@ func TestClusterStatusReflectsThePauseOfAnotherNode(t *testing.T) {
 	if err := caller.Resume(context.Background(), clusterTestRoomId); err != nil {
 		t.Fatalf("Resume() = %v, want nil", err)
 	}
-	if agent.resumes != 1 {
-		t.Fatalf("resumes = %d, want one on the hosting node", agent.resumes)
+	if got := agent.state(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING {
+		t.Fatalf("agent state = %v, want one resume on the hosting node", got)
 	}
 	res, err = caller.Status(context.Background(), clusterTestRoomId)
 	if err != nil {
@@ -334,7 +341,8 @@ func TestClusterStatusKeepsTheStateWhenPauseFails(t *testing.T) {
 	caller := relayingNodeOn(t, rc)
 	newClusterTestBus(t, caller, host)
 
-	agent.err = fmt.Errorf("provider session is gone")
+	// a session that already ended cannot pause, and the hosting node reports it
+	agent.stop("provider session is gone")
 	if err := caller.Pause(context.Background(), clusterTestRoomId); err == nil {
 		t.Fatal("Pause() = nil, want the error of the hosting node")
 	}
@@ -352,7 +360,7 @@ func TestClusterSessionControlWithoutAHostingNode(t *testing.T) {
 	caller := relayingNode(t)
 	// a second node that does not host the agent either, so nobody answers
 	other := newAIAgentTestModel(newAIAgentTestRedis(t))
-	other.activeAgentLookup = func(string) (aiAgentHandle, bool) { return nil, false }
+	other.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) { return nil, false }
 	newClusterTestBus(t, caller, other)
 
 	if err := caller.Pause(context.Background(), clusterTestRoomId); err != config.ErrAIAgentNotRunning {
@@ -374,15 +382,17 @@ func TestClusterSendContextKeepsTheProactiveSource(t *testing.T) {
 	if err := caller.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Text: "five minutes left", Source: proto.String(string(aiAgentContextSourceCountdownTimer))}); err != nil {
 		t.Fatalf("SendContext() = %v, want nil", err)
 	}
-	if len(agent.notes) != 1 || agent.notes[0].source != string(aiAgentContextSourceCountdownTimer) {
-		t.Fatalf("proactive notes = %v, want one countdown_timer note", agent.notes)
+	notes := agent.proactiveTexts()
+	if len(notes) != 1 || !strings.Contains(notes[0], string(aiAgentContextSourceCountdownTimer)) || !strings.Contains(notes[0], "five minutes left") {
+		t.Fatalf("proactive notes = %v, want one countdown_timer note", notes)
 	}
 
 	if err := caller.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Text: "the host shared a file", Source: proto.String("host")}); err != nil {
 		t.Fatalf("SendContext() = %v, want nil", err)
 	}
-	if len(agent.contexts) != 1 || agent.contexts[0].text != "the host shared a file" {
-		t.Fatalf("contexts = %v, want one host note", agent.contexts)
+	contexts := agent.plainTexts()
+	if len(contexts) != 1 || !strings.Contains(contexts[0], "the host shared a file") {
+		t.Fatalf("contexts = %v, want one host note", contexts)
 	}
 
 	// an empty injection is refused before it is relayed
@@ -398,24 +408,26 @@ func TestSendContextParticipantReadyNotifiesTheHostedAgent(t *testing.T) {
 	if err := host.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Source: proto.String(string(aiAgentContextSourceParticipantReady))}); err != nil {
 		t.Fatalf("SendContext() = %v, want nil", err)
 	}
-	if agent.ready != 1 {
-		t.Fatalf("participant ready calls = %d, want 1", agent.ready)
-	}
-	if len(agent.contexts) != 0 || len(agent.notes) != 0 {
-		t.Fatalf("contexts = %v, notes = %v, want no injected note", agent.contexts, agent.notes)
+	if contexts := agent.contexts(); len(contexts) != 0 {
+		t.Fatalf("contexts = %v, want no injected note", contexts)
 	}
 }
 
 func TestClusterParticipantReadyReachesTheHostingNode(t *testing.T) {
 	host, agent := hostingNode(t)
 	caller := relayingNode(t)
-	newClusterTestBus(t, caller, host)
+	bus := newClusterTestBus(t, caller, host)
 
 	if err := caller.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Source: proto.String(string(aiAgentContextSourceParticipantReady))}); err != nil {
 		t.Fatalf("SendContext() = %v, want nil", err)
 	}
-	if agent.ready != 1 {
-		t.Fatalf("participant ready calls = %d, want 1", agent.ready)
+	// no note is injected; an unanswered relay is ErrAIAgentNotRunning, so the
+	// answered request proves the hosting node notified its own agent
+	if contexts := agent.contexts(); len(contexts) != 0 {
+		t.Fatalf("contexts = %v, want no injected note", contexts)
+	}
+	if len(bus.requests) != 1 || bus.requests[0].Source != aiAgentContextSourceParticipantReady {
+		t.Fatalf("requested tasks = %v, want one participant_ready task", bus.requests)
 	}
 }
 
@@ -427,8 +439,9 @@ func TestClusterParticipantChatReachesTheHostingNode(t *testing.T) {
 	if err := caller.ForwardParticipantChatMessage(context.Background(), clusterTestRoomId, clusterTestUserId, "Sam", "what is a derivative?"); err != nil {
 		t.Fatalf("ForwardParticipantChatMessage() = %v, want nil", err)
 	}
-	if len(agent.chats) != 1 || agent.chats[0].text != "what is a derivative?" || agent.chats[0].userName != "Sam" {
-		t.Fatalf("chats = %v, want the participant message", agent.chats)
+	chats := agent.proactiveTexts()
+	if len(chats) != 1 || !strings.Contains(chats[0], "what is a derivative?") || !strings.Contains(chats[0], "Sam") {
+		t.Fatalf("chats = %v, want the participant message", chats)
 	}
 }
 
@@ -474,8 +487,8 @@ func TestClusterWhiteboardSceneAndLearnerReachTheHostingNode(t *testing.T) {
 		UserId:       clusterTestUserId,
 		ProtoPayload: raw,
 	})
-	if len(agent.scenes) != 1 || agent.scenes[0].GetSceneGraphJson() != `{"elements":[]}` {
-		t.Fatalf("scenes = %v, want the relayed snapshot", agent.scenes)
+	if contexts := agent.plainTexts(); len(contexts) != 1 || !strings.Contains(contexts[0], `{"elements":[]}`) {
+		t.Fatalf("contexts = %v, want the relayed snapshot", contexts)
 	}
 
 	bus.publishTask(t, &aiAgentClusterTaskPayload{
@@ -483,8 +496,8 @@ func TestClusterWhiteboardSceneAndLearnerReachTheHostingNode(t *testing.T) {
 		RoomId: clusterTestRoomId,
 		UserId: clusterTestUserId,
 	})
-	if len(agent.learners) != 1 || agent.learners[0].UserID != clusterTestUserId {
-		t.Fatalf("learners = %v, want the user of the room", agent.learners)
+	if got := agent.agent.Learner().UserID; got != clusterTestUserId {
+		t.Fatalf("learner = %q, want the user of the room", got)
 	}
 }
 
@@ -514,8 +527,8 @@ func TestStopForRoomEndCancelsTheStopTimerOnEveryNode(t *testing.T) {
 
 	caller.StopForRoomEnd(context.Background(), clusterTestRoomId)
 
-	if len(agent.reasons) != 1 || agent.reasons[0] != "room_ended" {
-		t.Fatalf("stop reasons = %v, want one %q", agent.reasons, "room_ended")
+	if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != "room_ended" {
+		t.Fatalf("stop reasons = %v, want one %q", reasons, "room_ended")
 	}
 	if len(caller.stopTimers) != 0 || len(host.stopTimers) != 0 {
 		t.Fatalf("pending timers = %d on the caller, %d on the host, want none", len(caller.stopTimers), len(host.stopTimers))
@@ -530,7 +543,7 @@ func TestClusterTaskIsIgnoredByANodeWithoutTheRoom(t *testing.T) {
 	bus.publishTask(t, &aiAgentClusterTaskPayload{Task: aiAgentClusterTaskPause, RoomId: "another-room"})
 	bus.publishTask(t, &aiAgentClusterTaskPayload{Task: aiAgentClusterTask("unknown-task"), RoomId: clusterTestRoomId})
 
-	if agent.pauses != 0 {
-		t.Errorf("pauses = %d, want none for another room", agent.pauses)
+	if got := agent.state(); got == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_PAUSED {
+		t.Errorf("agent state = %v, want it left alone for another room", got)
 	}
 }

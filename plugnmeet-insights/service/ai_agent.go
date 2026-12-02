@@ -69,6 +69,11 @@ var aiAgentThinkingIdle = 12 * time.Second
 // rechecked, so the timer lands after the last frame reached the listener.
 const aiAgentPlayoutGrace = 150 * time.Millisecond
 
+// errAIAgentStopped is returned by every control that needs a live session.
+// Without it a pause would flip a finished session back to PAUSED and report
+// success to the caller that mirrors the state.
+var errAIAgentStopped = errors.New("ai agent: the session has already stopped")
+
 // AIAgentTransport is the room-facing messaging an AI agent needs.
 // The host application's room broadcaster implements it; tests inject a recorder.
 type AIAgentTransport interface {
@@ -308,8 +313,8 @@ type AIAgent struct {
 	toolTurn atomic.Bool
 
 	sessionTimer *time.Timer
-	startOnce    sync.Once
-	stopOnce     sync.Once
+	started      atomic.Bool
+	stopping     atomic.Bool
 	wg           sync.WaitGroup
 	done         chan struct{}
 }
@@ -860,123 +865,124 @@ func (a *AIAgent) Learner() LearnerIdentity {
 	return a.learner
 }
 
-// Start launches the audio input loop, the provider event loop and the session
-// budget timer. It is safe to call once.
+// Start launches the audio input loop, the provider event loop and the session budget timer. It is safe to call once.
 func (a *AIAgent) Start() {
-	a.startOnce.Do(func() {
-		registerActiveAIAgent(a)
-		// An empty end reason marks this as the opening snapshot, so a crash still
-		// leaves the session's identity and topic behind.
-		a.persistTelemetry("")
+	if a.stopping.Load() || !a.started.CompareAndSwap(false, true) {
+		return
+	}
+	registerActiveAIAgent(a)
+	// An empty end reason marks this as the opening snapshot, so a crash still
+	// leaves the session's identity and topic behind.
+	a.persistTelemetry("")
 
-		a.loopMu.Lock()
-		loop := a.trackLoop(a.session)
-		a.loopMu.Unlock()
+	a.loopMu.Lock()
+	loop := a.trackLoop(a.session)
+	a.loopMu.Unlock()
 
-		a.wg.Add(2)
-		go func() {
-			defer a.wg.Done()
-			a.writeAudioLoop()
-		}()
-		go func() {
-			defer a.wg.Done()
-			a.readEventLoop(loop)
-		}()
+	a.wg.Add(2)
+	go func() {
+		defer a.wg.Done()
+		a.writeAudioLoop()
+	}()
+	go func() {
+		defer a.wg.Done()
+		a.readEventLoop(loop)
+	}()
 
-		// A session restarted in the same room opens with the conversation so far,
-		// so the agent continues it instead of introducing itself again.
-		if a.resuming {
-			if handoff := a.buildReconnectHandoff(); handoff != "" {
-				if err := a.sendContextText(handoff); err != nil {
-					a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
-				}
+	// A session restarted in the same room opens with the conversation so far,
+	// so the agent continues it instead of introducing itself again.
+	if a.resuming {
+		if handoff := a.buildReconnectHandoff(); handoff != "" {
+			if err := a.sendContextText(handoff); err != nil {
+				a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
 			}
 		}
+	}
 
-		if budget := a.sessionBudget(); budget > 0 {
-			a.sessionTimer = time.AfterFunc(budget, func() {
-				a.logger.Info("ai agent: session budget reached")
-				a.Stop("budget")
-			})
+	if budget := a.sessionBudget(); budget > 0 {
+		a.sessionTimer = time.AfterFunc(budget, func() {
+			a.logger.Info("ai agent: session budget reached")
+			a.Stop("budget")
+		})
+	}
+	// The avatar is billed separately and may have less left than the
+	// session itself, so it gets its own budget.
+	if a.maxAvatar > 0 {
+		remaining := a.maxAvatar - time.Duration(a.priorAvatarMillis)*time.Millisecond
+		if remaining <= 0 {
+			a.logger.Info("ai agent: avatar budget reached")
+			a.Stop("budget")
+			return
 		}
-		// The avatar is billed separately and may have less left than the
-		// session itself, so it gets its own budget.
-		if a.maxAvatar > 0 {
-			remaining := a.maxAvatar - time.Duration(a.priorAvatarMillis)*time.Millisecond
-			if remaining <= 0 {
-				a.logger.Info("ai agent: avatar budget reached")
-				a.Stop("budget")
-				return
-			}
-			a.avatarTimer = time.AfterFunc(remaining, func() {
-				a.logger.Info("ai agent: avatar budget reached")
-				a.Stop("budget")
-			})
-		}
-		a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
-		// An agent that joins with its learner already known greets right away.
-		a.maybeScheduleOpeningGreeting()
-	})
+		a.avatarTimer = time.AfterFunc(remaining, func() {
+			a.logger.Info("ai agent: avatar budget reached")
+			a.Stop("budget")
+		})
+	}
+	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	// An agent that joins with its learner already known greets right away.
+	a.maybeScheduleOpeningGreeting()
 }
 
 // Stop ends the session exactly once and releases every resource.
 func (a *AIAgent) Stop(reason string) {
-	a.stopOnce.Do(func() {
-		a.logger.WithField("reason", reason).Info("ai agent: stopping")
-		a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED, reason)
+	if !a.stopping.CompareAndSwap(false, true) {
+		return
+	}
+	a.logger.WithField("reason", reason).Info("ai agent: stopping")
+	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED, reason)
 
-		if a.sessionTimer != nil {
-			a.sessionTimer.Stop()
-		}
-		if a.avatarTimer != nil {
-			a.avatarTimer.Stop()
-		}
-		// Neither the check-in nor the greeting may speak for a stopped session.
-		a.stopWaitClockTimers()
-		// No summary may join after this point, and the cancelled context ends the one still running.
-		a.summarizeMu.Lock()
-		a.summarizeStop = true
-		a.summarizeMu.Unlock()
+	if a.sessionTimer != nil {
+		a.sessionTimer.Stop()
+	}
+	if a.avatarTimer != nil {
+		a.avatarTimer.Stop()
+	}
+	// Neither the check-in nor the greeting may speak for a stopped session.
+	a.stopWaitClockTimers()
+	// No summary may join after this point, and the cancelled context ends the one still running.
+	a.summarizeMu.Lock()
+	a.summarizeStop = true
+	a.summarizeMu.Unlock()
 
-		a.cancel()
+	a.cancel()
 
-		if session := a.currentSession(); session != nil {
-			if err := session.Close(); err != nil {
-				a.logger.WithError(err).Debug("ai agent: failed to close the realtime session")
-			}
+	if session := a.currentSession(); session != nil {
+		if err := session.Close(); err != nil {
+			a.logger.WithError(err).Debug("ai agent: failed to close the realtime session")
 		}
-		if a.roomAgent != nil {
-			a.roomAgent.Shutdown()
-		}
-		if a.publisher != nil {
-			a.publisher.Close()
-		}
-		// The avatar bot leaves with its own session; the shutdown of the room
-		// connection above only disconnects the agent itself.
-		if a.avatarSession != nil {
-			_ = a.avatarSession.Close(context.Background())
-		}
+	}
+	if a.roomAgent != nil {
+		a.roomAgent.Shutdown()
+	}
+	if a.publisher != nil {
+		a.publisher.Close()
+	}
+	// The avatar bot leaves with its own session; the shutdown of the room
+	// connection above only disconnects the agent itself.
+	if a.avatarSession != nil {
+		_ = a.avatarSession.Close(context.Background())
+	}
 
-		// The tool serialization lock is keyed by the provider session id of the
-		// calls, so it goes with the session.
-		if a.executor != nil {
-			a.executor.ReleaseSession(a.sessionId)
-		}
+	// The tool serialization lock is keyed by the provider session id of the
+	// calls, so it goes with the session.
+	if a.executor != nil {
+		a.executor.ReleaseSession(a.sessionId)
+	}
 
-		unregisterActiveAIAgent(a)
-		a.wg.Wait()
-		// A summary still in flight updates the state, so wait for it before the
-		// closing flush reads it.
-		a.summarizeWg.Wait()
-		// Flush before logUsage so the stored snapshot matches what is logged.
-		a.persistTelemetry(reason)
-		a.logUsage()
-		close(a.done)
+	unregisterActiveAIAgent(a)
+	a.wg.Wait()
+	// A summary still in flight updates the state, so wait for it before the
+	// closing flush reads it.
+	a.summarizeWg.Wait()
+	// Flush before logUsage so the stored snapshot matches what is logged.
+	a.persistTelemetry(reason)
+	a.logUsage()
+	close(a.done)
 
-		if a.onStopped != nil {
-			a.onStopped(reason)
-		}
-	})
+	if a.onStopped != nil {
+		a.onStopped(reason)
+	}
 }
 
 // close releases resources when construction failed after the core was built.
@@ -992,6 +998,9 @@ func (a *AIAgent) close() {
 
 // Pause keeps the provider session open but stops audio in and out.
 func (a *AIAgent) Pause() error {
+	if a.stopping.Load() {
+		return errAIAgentStopped
+	}
 	if !a.paused.CompareAndSwap(false, true) {
 		return nil
 	}
@@ -1004,6 +1013,9 @@ func (a *AIAgent) Pause() error {
 
 // Resume re-enables audio and re-injects a fresh anchor before the next turn.
 func (a *AIAgent) Resume() error {
+	if a.stopping.Load() {
+		return errAIAgentStopped
+	}
 	if !a.paused.CompareAndSwap(true, false) {
 		return nil
 	}

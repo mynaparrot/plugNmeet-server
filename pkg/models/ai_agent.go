@@ -48,11 +48,6 @@ const (
 	aiAgentStopReasonEmptyRoom = "empty_room"
 	aiAgentStopReasonBudget    = "budget"
 
-	// aiAgentDefaultMaxSessionSecond is the session length applied when the host
-	// left the field unset. The defaults and limits of the whole feature set live
-	// in the insights service, which applies and validates them.
-	aiAgentDefaultMaxSessionSecond = insightsservice.AIAgentDefaultMaxSessionSecond
-
 	// Bounds of a client tool answer, so a participant's browser can neither
 	// flood the model with an unbounded payload nor inject a frame header.
 	aiAgentClientToolErrorRunes  = 1024
@@ -122,7 +117,7 @@ type AIAgentModel struct {
 	// clientAPISubmitter overrides the browser round-trip in unit tests.
 	clientAPISubmitter func(ctx context.Context, roomID, targetUserID, route string, payload proto.Message) error
 	// activeAgentLookup overrides the hosted-agent registry in unit tests.
-	activeAgentLookup func(roomID string) (aiAgentHandle, bool)
+	activeAgentLookup func(roomID string) (*insightsservice.AIAgent, bool)
 	// clusterPublish/clusterRequest override the NATS relay of the cluster tasks
 	// in unit tests, which run without a NATS server.
 	clusterPublish func(subject string, data []byte) error
@@ -131,32 +126,13 @@ type AIAgentModel struct {
 	closeBreakoutRoom func(roomID, reason string)
 }
 
-// aiAgentHandle is the slice of insightsservice.AIAgent the model drives: the
-// live session of one room, which this node either hosts or reaches over the
-// cluster channel.
-type aiAgentHandle interface {
-	SendProactiveContext(text, source string) error
-	SendContext(text, source string) error
-	NotifyParticipantReady()
-	HandleParticipantChatMessage(userID, userName, text string) error
-	HandleWhiteboardScene(msg *plugnmeet.AIAgentWhiteboardSceneMsg) error
-	SetLearner(identity insightsservice.LearnerIdentity)
-	Pause() error
-	Resume() error
-	Stop(reason string)
-}
-
 // hostedAgent returns the agent this process hosts for the room, if any.
-func (m *AIAgentModel) hostedAgent(roomID string) (aiAgentHandle, bool) {
+func (m *AIAgentModel) hostedAgent(roomID string) (*insightsservice.AIAgent, bool) {
 	if m.activeAgentLookup != nil {
 		return m.activeAgentLookup(roomID)
 	}
-	agent, ok := insightsservice.GetActiveAIAgent(roomID)
-	if !ok {
-		return nil, false
-	}
 
-	return agent, true
+	return insightsservice.GetActiveAIAgent(roomID)
 }
 
 // pendingClientToolCall is one client tool call waiting for the browser of
@@ -245,7 +221,6 @@ func (m *AIAgentModel) NewDelegateClientRPCSender() mcp.ClientRPCSender {
 }
 
 var (
-	_ aiAgentHandle       = (*insightsservice.AIAgent)(nil)
 	_ mcp.ClientRPCSender = (*userClientRPCSender)(nil)
 	_ mcp.ClientRPCSender = (*delegateClientRPCSender)(nil)
 )
@@ -449,23 +424,6 @@ func aiAgentLockKey(roomId string) string {
 	return fmt.Sprintf("%s@%s", roomId, insights.ServiceTypeAIAgent)
 }
 
-// The AI agent feature normalization and validation live in the insights
-// service; these aliases keep the model layer's call sites unchanged.
-var (
-	NormalizeAIAgentFeatures       = insightsservice.NormalizeAIAgentFeatures
-	NormalizeExternalMCPServers    = insightsservice.NormalizeExternalMCPServers
-	NormalizeAIAgentCustomProvider = insightsservice.NormalizeAIAgentCustomProvider
-	NormalizeAIAgentAvatarConfig   = insightsservice.NormalizeAIAgentAvatarConfig
-	ValidateExternalMCPServers     = insightsservice.ValidateExternalMCPServers
-	MergeExternalMCPServers        = insightsservice.MergeExternalMCPServers
-	ValidateAIAgentSessionMode     = insightsservice.ValidateAIAgentSessionMode
-	IsOpenPerUserAISessionParent   = insightsservice.IsOpenPerUserAISessionParent
-)
-
-func aiAgentAllowedParticipantIds(f *plugnmeet.InsightsAIAgentFeatures) []string {
-	return insightsservice.AIAgentAllowedParticipantIds(f)
-}
-
 // containsUserId reports whether userId is part of ids.
 func containsUserId(ids []string, userId string) bool {
 	for _, id := range ids {
@@ -475,30 +433,6 @@ func containsUserId(ids []string, userId string) bool {
 	}
 
 	return false
-}
-
-func aiAgentMaxConcurrentSessions(f *plugnmeet.InsightsAIAgentFeatures) uint32 {
-	return insightsservice.AIAgentMaxConcurrentSessions(f)
-}
-
-func aiAgentAutoStart(f *plugnmeet.InsightsAIAgentFeatures) bool {
-	return insightsservice.AIAgentAutoStart(f)
-}
-
-func isAutoPerUserAISessionRoom(f *plugnmeet.InsightsAIAgentFeatures) bool {
-	return insightsservice.IsAutoPerUserAISessionRoom(f)
-}
-
-func isOneOnOneAIAgentRoom(meta *plugnmeet.RoomMetadata) bool {
-	return insightsservice.IsOneOnOneAIAgentRoom(meta)
-}
-
-func isPerUserAISessionParent(meta *plugnmeet.RoomMetadata) bool {
-	return insightsservice.IsPerUserAISessionParent(meta)
-}
-
-func aiAgentCustomProviderTTL(maxSessionSeconds uint32) time.Duration {
-	return insightsservice.AIAgentCustomProviderTTL(maxSessionSeconds)
 }
 
 // PrepareRoomCustomProvider moves the host-supplied provider credentials out of
@@ -613,7 +547,7 @@ func (m *AIAgentModel) roomAgentFeatures(roomId string) *plugnmeet.InsightsAIAge
 		return nil
 	}
 
-	return NormalizeAIAgentFeatures(features)
+	return insightsservice.NormalizeAIAgentFeatures(features)
 }
 
 func firstNonEmptyString(values ...string) string {

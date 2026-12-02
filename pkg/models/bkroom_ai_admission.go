@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/sirupsen/logrus"
@@ -68,7 +69,7 @@ func (m *BreakoutRoomModel) waitingAISessionUsers(parentRoomId, excludeUserId st
 // activeOpenPerUserAISessionMeta returns the metadata of a running open per-user AI session parent room.
 func (m *BreakoutRoomModel) activeOpenPerUserAISessionMeta(parentRoomId string) (*plugnmeet.RoomMetadata, bool) {
 	rInfo, meta, err := m.natsService.GetRoomInfoWithMetadata(parentRoomId)
-	if err != nil || rInfo == nil || meta == nil || !m.natsService.IsRoomStatusActive(rInfo.GetStatus()) || !IsOpenPerUserAISessionParent(meta) {
+	if err != nil || rInfo == nil || meta == nil || !m.natsService.IsRoomStatusActive(rInfo.GetStatus()) || !insightsservice.IsOpenPerUserAISessionParent(meta) {
 		return nil, false
 	}
 	return meta, true
@@ -80,7 +81,7 @@ func (m *BreakoutRoomModel) activeOpenPerUserAISessionMeta(parentRoomId string) 
 func (m *BreakoutRoomModel) aiSessionDurationSec(parentRoomId string, meta *plugnmeet.RoomMetadata) uint64 {
 	maxSec := uint64(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures().GetMaxSessionSeconds())
 	if maxSec == 0 {
-		maxSec = uint64(aiAgentDefaultMaxSessionSecond)
+		maxSec = uint64(insightsservice.AIAgentDefaultMaxSessionSecond)
 	}
 	if bkSec := m.perUserAIBreakoutDuration(parentRoomId) * 60; bkSec > 0 && bkSec < maxSec {
 		return bkSec

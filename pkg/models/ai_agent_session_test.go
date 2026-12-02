@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
@@ -88,7 +89,7 @@ func TestValidateAIAgentFeaturesRefusesAvatarWithE2EE(t *testing.T) {
 
 func TestNormalizeAIAgentAvatarConfig(t *testing.T) {
 	longID := strings.Repeat("a", aiAgentAvatarMaxID+20)
-	out := NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{
+	out := insightsservice.NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{
 		IsEnabled:        true,
 		Provider:         ptrTo("  Beyond_Presence  "),
 		AvatarId:         ptrTo("  " + longID + "  "),
@@ -117,7 +118,7 @@ func TestNormalizeAIAgentAvatarConfig(t *testing.T) {
 	}
 
 	// the optional gateway fields are capped like the LLM provider ones
-	capped := NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{
+	capped := insightsservice.NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{
 		IsEnabled:  true,
 		Endpoint:   ptrTo(strings.Repeat("e", aiAgentCustomProviderMaxEndpoint+50)),
 		AuthHeader: ptrTo(strings.Repeat("h", aiAgentCustomProviderMaxHeader+50)),
@@ -130,19 +131,19 @@ func TestNormalizeAIAgentAvatarConfig(t *testing.T) {
 	}
 
 	// a disabled or missing avatar config is dropped, never kept around
-	if NormalizeAIAgentAvatarConfig(nil) != nil {
+	if insightsservice.NormalizeAIAgentAvatarConfig(nil) != nil {
 		t.Error("a missing avatar must stay nil")
 	}
-	if out := NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{AvatarId: ptrTo("avatar-1")}); out != nil {
+	if out := insightsservice.NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{AvatarId: ptrTo("avatar-1")}); out != nil {
 		t.Errorf("avatar = %+v, want a disabled one dropped", out)
 	}
 	// optional leftovers are dropped instead of sent empty
-	sparse := NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{IsEnabled: true})
+	sparse := insightsservice.NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{IsEnabled: true})
 	if sparse.GetProvider() != "" || sparse.AvatarId != nil || sparse.ApiKey != nil ||
 		sparse.Endpoint != nil || sparse.AuthHeader != nil {
 		t.Errorf("avatar = %+v, want the empty optional fields dropped", sparse)
 	}
-	blank := NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{
+	blank := insightsservice.NormalizeAIAgentAvatarConfig(&plugnmeet.InsightsAIAgentAvatarConfig{
 		IsEnabled:  true,
 		Endpoint:   ptrTo("   "),
 		AuthHeader: ptrTo("   "),
@@ -674,7 +675,7 @@ func TestNormalizeAIAgentFeaturesPerSessionMode(t *testing.T) {
 	}
 
 	t.Run("normal room drops the routing config", func(t *testing.T) {
-		out := NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
+		out := insightsservice.NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
 			IsAllow:           true,
 			IsEnabled:         true,
 			ActiveSessionId:   new("session-1"),
@@ -691,7 +692,7 @@ func TestNormalizeAIAgentFeaturesPerSessionMode(t *testing.T) {
 	})
 
 	t.Run("controlled users keeps the cleaned roster only", func(t *testing.T) {
-		out := NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
+		out := insightsservice.NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
 			IsAllow:     true,
 			SessionMode: modeControlled,
 			AutoSessionConfig: &plugnmeet.AIAgentAutoSessionConfig{
@@ -716,7 +717,7 @@ func TestNormalizeAIAgentFeaturesPerSessionMode(t *testing.T) {
 	})
 
 	t.Run("controlled users defaults the config in", func(t *testing.T) {
-		out := NormalizeAIAgentFeatures(agentFeatures(true, modeControlled, nil))
+		out := insightsservice.NormalizeAIAgentFeatures(agentFeatures(true, modeControlled, nil))
 
 		if out.GetAutoSessionConfig() == nil {
 			t.Fatal("auto_session_config = nil, want it created")
@@ -727,7 +728,7 @@ func TestNormalizeAIAgentFeaturesPerSessionMode(t *testing.T) {
 	})
 
 	t.Run("open per user drops the roster and keeps the limit", func(t *testing.T) {
-		out := NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
+		out := insightsservice.NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
 			IsAllow:     true,
 			SessionMode: modeOpenPerUse,
 			AutoSessionConfig: &plugnmeet.AIAgentAutoSessionConfig{
@@ -748,7 +749,7 @@ func TestNormalizeAIAgentFeaturesPerSessionMode(t *testing.T) {
 	})
 
 	t.Run("open per user above the cap is clamped", func(t *testing.T) {
-		out := NormalizeAIAgentFeatures(agentFeatures(true, modeOpenPerUse, openPerUserConfig(utils.AIAgentMaxConcurrentSessionsCap+1)))
+		out := insightsservice.NormalizeAIAgentFeatures(agentFeatures(true, modeOpenPerUse, openPerUserConfig(utils.AIAgentMaxConcurrentSessionsCap+1)))
 
 		if got := out.GetAutoSessionConfig().GetMaxConcurrentSessions(); got != utils.AIAgentMaxConcurrentSessionsCap {
 			t.Errorf("max_concurrent_sessions = %d, want the cap of %d", got, utils.AIAgentMaxConcurrentSessionsCap)
@@ -757,7 +758,7 @@ func TestNormalizeAIAgentFeaturesPerSessionMode(t *testing.T) {
 
 	t.Run("an explicit auto_start_agent false is kept", func(t *testing.T) {
 		for _, mode := range []plugnmeet.AIAgentSessionMode{modeControlled, modeOpenPerUse} {
-			out := NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
+			out := insightsservice.NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
 				IsAllow:     true,
 				SessionMode: mode,
 				AutoSessionConfig: &plugnmeet.AIAgentAutoSessionConfig{
@@ -774,51 +775,51 @@ func TestNormalizeAIAgentFeaturesPerSessionMode(t *testing.T) {
 
 func TestAIAgentSessionModeHelpers(t *testing.T) {
 	t.Run("allowed participant ids", func(t *testing.T) {
-		if got := aiAgentAllowedParticipantIds(nil); got != nil {
+		if got := insightsservice.AIAgentAllowedParticipantIds(nil); got != nil {
 			t.Errorf("nil features = %v, want nil", got)
 		}
-		if got := aiAgentAllowedParticipantIds(agentFeatures(true, modeNormalRoom, controlledConfig("u1"))); got != nil {
+		if got := insightsservice.AIAgentAllowedParticipantIds(agentFeatures(true, modeNormalRoom, controlledConfig("u1"))); got != nil {
 			t.Errorf("normal room = %v, want nil", got)
 		}
-		if got := aiAgentAllowedParticipantIds(agentFeatures(true, modeOpenPerUse, controlledConfig("u1"))); got != nil {
+		if got := insightsservice.AIAgentAllowedParticipantIds(agentFeatures(true, modeOpenPerUse, controlledConfig("u1"))); got != nil {
 			t.Errorf("open per user = %v, want nil", got)
 		}
-		got := aiAgentAllowedParticipantIds(agentFeatures(true, modeControlled, controlledConfig("u1", "u2")))
+		got := insightsservice.AIAgentAllowedParticipantIds(agentFeatures(true, modeControlled, controlledConfig("u1", "u2")))
 		if len(got) != 2 || got[0] != "u1" || got[1] != "u2" {
 			t.Errorf("controlled users = %v, want [u1 u2]", got)
 		}
 	})
 
 	t.Run("max concurrent sessions", func(t *testing.T) {
-		if got := aiAgentMaxConcurrentSessions(nil); got != 0 {
+		if got := insightsservice.AIAgentMaxConcurrentSessions(nil); got != 0 {
 			t.Errorf("nil features = %d, want 0", got)
 		}
-		if got := aiAgentMaxConcurrentSessions(agentFeatures(true, modeNormalRoom, openPerUserConfig(3))); got != 0 {
+		if got := insightsservice.AIAgentMaxConcurrentSessions(agentFeatures(true, modeNormalRoom, openPerUserConfig(3))); got != 0 {
 			t.Errorf("normal room = %d, want 0", got)
 		}
-		if got := aiAgentMaxConcurrentSessions(agentFeatures(true, modeControlled, openPerUserConfig(3))); got != 0 {
+		if got := insightsservice.AIAgentMaxConcurrentSessions(agentFeatures(true, modeControlled, openPerUserConfig(3))); got != 0 {
 			t.Errorf("controlled users = %d, want 0", got)
 		}
-		if got := aiAgentMaxConcurrentSessions(agentFeatures(true, modeOpenPerUse, openPerUserConfig(3))); got != 3 {
+		if got := insightsservice.AIAgentMaxConcurrentSessions(agentFeatures(true, modeOpenPerUse, openPerUserConfig(3))); got != 3 {
 			t.Errorf("open per user = %d, want 3", got)
 		}
 	})
 
 	t.Run("auto start", func(t *testing.T) {
-		if aiAgentAutoStart(nil) {
+		if insightsservice.AIAgentAutoStart(nil) {
 			t.Error("nil features = true, want false")
 		}
-		if aiAgentAutoStart(agentFeatures(true, modeNormalRoom, nil)) {
+		if insightsservice.AIAgentAutoStart(agentFeatures(true, modeNormalRoom, nil)) {
 			t.Error("normal room = true, want false (an admin starts the agent explicitly)")
 		}
 		for _, mode := range []plugnmeet.AIAgentSessionMode{modeControlled, modeOpenPerUse} {
-			if !aiAgentAutoStart(agentFeatures(true, mode, nil)) {
+			if !insightsservice.AIAgentAutoStart(agentFeatures(true, mode, nil)) {
 				t.Errorf("%s: auto start = false, want the default true", mode)
 			}
-			if aiAgentAutoStart(agentFeatures(true, mode, &plugnmeet.AIAgentAutoSessionConfig{AutoStartAgent: new(false)})) {
+			if insightsservice.AIAgentAutoStart(agentFeatures(true, mode, &plugnmeet.AIAgentAutoSessionConfig{AutoStartAgent: new(false)})) {
 				t.Errorf("%s: auto start = true, want the host value false", mode)
 			}
-			if !aiAgentAutoStart(agentFeatures(true, mode, &plugnmeet.AIAgentAutoSessionConfig{})) {
+			if !insightsservice.AIAgentAutoStart(agentFeatures(true, mode, &plugnmeet.AIAgentAutoSessionConfig{})) {
 				t.Errorf("%s: auto start = false for an empty config, want the default true", mode)
 			}
 		}
@@ -843,8 +844,8 @@ func TestIsAutoPerUserAISessionRoom(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isAutoPerUserAISessionRoom(tt.features); got != tt.want {
-				t.Fatalf("isAutoPerUserAISessionRoom() = %v, want %v", got, tt.want)
+			if got := insightsservice.IsAutoPerUserAISessionRoom(tt.features); got != tt.want {
+				t.Fatalf("insightsservice.IsAutoPerUserAISessionRoom() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -964,8 +965,8 @@ func TestIsOneOnOneAIAgentRoom(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isOneOnOneAIAgentRoom(tt.meta); got != tt.want {
-				t.Fatalf("isOneOnOneAIAgentRoom() = %v, want %v", got, tt.want)
+			if got := insightsservice.IsOneOnOneAIAgentRoom(tt.meta); got != tt.want {
+				t.Fatalf("insightsservice.IsOneOnOneAIAgentRoom() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -1024,8 +1025,8 @@ func TestIsPerUserAISessionParent(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isPerUserAISessionParent(tt.meta); got != tt.want {
-				t.Fatalf("isPerUserAISessionParent() = %v, want %v", got, tt.want)
+			if got := insightsservice.IsPerUserAISessionParent(tt.meta); got != tt.want {
+				t.Fatalf("insightsservice.IsPerUserAISessionParent() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -1070,9 +1071,9 @@ func TestValidateAIAgentSessionMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateAIAgentSessionMode(tt.features)
+			err := insightsservice.ValidateAIAgentSessionMode(tt.features)
 			if err != tt.wantErr {
-				t.Fatalf("ValidateAIAgentSessionMode() = %v, want %v", err, tt.wantErr)
+				t.Fatalf("insightsservice.ValidateAIAgentSessionMode() = %v, want %v", err, tt.wantErr)
 			}
 		})
 	}

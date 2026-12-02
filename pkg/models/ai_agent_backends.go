@@ -402,7 +402,7 @@ func (b aiAgentNotepadBackend) EnsureNotepadActive(_ context.Context, roomID str
 	}
 	// A 1-on-1 session room opens the pad locally, so only normal rooms,
 	// where participants follow the presenter's visibility, need the broadcast.
-	if !isOneOnOneAIAgentRoom(meta) && !np.GetVisible() {
+	if !insightsservice.IsOneOnOneAIAgentRoom(meta) && !np.GetVisible() {
 		np.Visible = true
 		changed = true
 	}

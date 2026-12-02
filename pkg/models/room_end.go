@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
@@ -306,9 +307,9 @@ func (m *RoomModel) EndRoomInsightsServices(ctx context.Context, r *plugnmeet.Ro
 		return false, config.ErrRoomNotFound.Error(), plugnmeet.StatusCode_ROOM_NOT_FOUND
 	}
 
-	// The lobby of an automatic per-user AI session exists only for the sessions
-	// it spawns, so stopping its insights services ends the room.
-	if isPerUserAISessionParent(meta) {
+	// The lobby of an automatic per-user AI session exists only for the sessions it spawns,
+	// so stopping its insights services ends the room.
+	if insightsservice.IsPerUserAISessionParent(meta) {
 		return m.EndRoom(ctx, r)
 	}
 
@@ -318,7 +319,7 @@ func (m *RoomModel) EndRoomInsightsServices(ctx context.Context, r *plugnmeet.Ro
 			log.WithError(err).Warn("failed to parse the parent room reference")
 		} else {
 			parentMeta, _ := m.natsService.GetRoomMetadataStruct(parentRoomId)
-			if isPerUserAISessionParent(parentMeta) {
+			if insightsservice.IsPerUserAISessionParent(parentMeta) {
 				// Ending the lobby closes each of its 1-on-1 session rooms as well.
 				return m.EndRoom(ctx, &plugnmeet.RoomEndReq{RoomId: parentRoomId})
 			}

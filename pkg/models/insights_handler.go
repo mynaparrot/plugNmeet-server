@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 )
 
@@ -430,7 +431,7 @@ func (s *InsightsModel) ExecuteAITextChat(req *plugnmeet.InsightsAITextChatConte
 func shouldHandleAIAgentChat(meta *plugnmeet.RoomMetadata, requestFrom plugnmeet.InsightsAIRequestSource) bool {
 	return requestFrom == plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT &&
 		meta.GetRoomFeatures().GetInsightsFeatures().GetIsAllow() &&
-		isOneOnOneAIAgentRoom(meta)
+		insightsservice.IsOneOnOneAIAgentRoom(meta)
 }
 
 // handleAIAgentChatMessage passes a participant's AI Chat message to the room's
@@ -445,7 +446,7 @@ func (s *InsightsModel) handleAIAgentChatMessage(req *plugnmeet.InsightsAITextCh
 	}
 
 	// a 1-on-1 room only takes turns from its named participants; an observer uses public chat instead
-	if allowed := aiAgentAllowedParticipantIds(aiAgentFeatures); len(allowed) > 0 && !containsUserId(allowed, userId) {
+	if allowed := insightsservice.AIAgentAllowedParticipantIds(aiAgentFeatures); len(allowed) > 0 && !containsUserId(allowed, userId) {
 		logger.Warn("user is not allowed to talk to the AI agent")
 		return config.ErrAIAgentUserNotAllowed
 	}

@@ -44,7 +44,7 @@ func activityRulesFeatures(rules *plugnmeet.InsightsAIAgentActivityRules) *plugn
 // An unusable knowledge prefix must survive normalization: dropping it would stop
 // validateAiExternalUrls from refusing the room.
 func TestNormalizeAIAgentFeaturesKeepsKnowledgeURLsForValidation(t *testing.T) {
-	out := NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
+	out := insightsservice.NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
 		AllowedKnowledgeUrls: []string{" https://docs.example.com/kb ", "https://docs.example.com/kb", "http://insecure.example.com/kb"},
 	})
 
@@ -66,7 +66,7 @@ func TestNormalizeAIAgentFeaturesActivityRules(t *testing.T) {
 		MinQuizzes:            3,
 		RequiredMilestones:    milestones,
 	})
-	out := NormalizeAIAgentFeatures(in)
+	out := insightsservice.NormalizeAIAgentFeatures(in)
 
 	got := out.GetActivityRules().GetRequiredMilestones()
 	if len(got) != maxAIAgentMilestoneItems {
@@ -91,7 +91,7 @@ func TestNormalizeAIAgentFeaturesActivityRules(t *testing.T) {
 	}
 
 	// a room without rules keeps none
-	if rules := NormalizeAIAgentFeatures(activityRulesFeatures(nil)).GetActivityRules(); rules != nil {
+	if rules := insightsservice.NormalizeAIAgentFeatures(activityRulesFeatures(nil)).GetActivityRules(); rules != nil {
 		t.Errorf("rules = %+v, want nil for a room without activity rules", rules)
 	}
 }
@@ -338,7 +338,7 @@ func TestNormalizeAIAgentFeaturesMCPServers(t *testing.T) {
 		},
 	}
 
-	out := NormalizeAIAgentFeatures(features)
+	out := insightsservice.NormalizeAIAgentFeatures(features)
 	servers := out.GetMcpServers()
 	if len(servers) != 2 {
 		t.Fatalf("servers = %d, want the cap of 2 (%v)", len(servers), servers)
@@ -371,7 +371,7 @@ func TestNormalizeAIAgentFeaturesMCPServers(t *testing.T) {
 		t.Errorf("normalize mutated the source features: %d servers left", len(features.GetMcpServers()))
 	}
 
-	empty := NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
+	empty := insightsservice.NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{
 		McpServers: map[string]*plugnmeet.ExternalMCPServerConfig{"bad": nil},
 	})
 	if len(empty.GetMcpServers()) != 0 {
@@ -384,7 +384,7 @@ func TestValidateAIAgentMCPServers(t *testing.T) {
 		"docs": {Url: "https://mcp.example.com/mcp"},
 		"kb":   {Url: "https://8.8.8.8:443/mcp"},
 	}
-	if err := ValidateExternalMCPServers(valid); err != nil {
+	if err := insightsservice.ValidateExternalMCPServers(valid); err != nil {
 		t.Errorf("valid servers were refused: %v", err)
 	}
 
@@ -408,7 +408,7 @@ func TestValidateAIAgentMCPServers(t *testing.T) {
 		"ipv6 loopback":    {"docs": {Url: "https://[::1]/mcp"}},
 	}
 	for name, servers := range blocked {
-		if err := ValidateExternalMCPServers(servers); !errors.Is(err, config.ErrAIAgentInvalidMCPServer) {
+		if err := insightsservice.ValidateExternalMCPServers(servers); !errors.Is(err, config.ErrAIAgentInvalidMCPServer) {
 			t.Errorf("%s must be refused with ErrAIAgentInvalidMCPServer, got %v", name, err)
 		}
 	}

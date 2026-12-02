@@ -11,82 +11,18 @@ import (
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 )
 
-type sentNote struct {
-	text   string
-	source string
-}
+const pollHookTestRoomId = "room-1"
 
-type sentChat struct {
-	userId   string
-	userName string
-	text     string
-}
-
-// recordingAgentSender records every request the model pushes into the live
-// session.
-type recordingAgentSender struct {
-	notes    []sentNote
-	contexts []sentNote
-	chats    []sentChat
-	scenes   []*plugnmeet.AIAgentWhiteboardSceneMsg
-	learners []insightsservice.LearnerIdentity
-	ready    int
-	pauses   int
-	resumes  int
-	// err is returned by every operation that can fail.
-	err error
-}
-
-func (r *recordingAgentSender) SendProactiveContext(text, source string) error {
-	r.notes = append(r.notes, sentNote{text: text, source: source})
-	return r.err
-}
-
-func (r *recordingAgentSender) SendContext(text, source string) error {
-	r.contexts = append(r.contexts, sentNote{text: text, source: source})
-	return r.err
-}
-
-func (r *recordingAgentSender) NotifyParticipantReady() {
-	r.ready++
-}
-
-func (r *recordingAgentSender) HandleParticipantChatMessage(userId, userName, text string) error {
-	r.chats = append(r.chats, sentChat{userId: userId, userName: userName, text: text})
-	return r.err
-}
-
-func (r *recordingAgentSender) HandleWhiteboardScene(msg *plugnmeet.AIAgentWhiteboardSceneMsg) error {
-	r.scenes = append(r.scenes, msg)
-	return r.err
-}
-
-func (r *recordingAgentSender) SetLearner(identity insightsservice.LearnerIdentity) {
-	r.learners = append(r.learners, identity)
-}
-
-func (r *recordingAgentSender) Pause() error {
-	r.pauses++
-	return r.err
-}
-
-func (r *recordingAgentSender) Resume() error {
-	r.resumes++
-	return r.err
-}
-
-func (r *recordingAgentSender) Stop(string) {}
-
-func pollHookTestModel(t *testing.T) (*AIAgentModel, *recordingAgentSender) {
+func pollHookTestModel(t *testing.T) (*AIAgentModel, *hostedTestAgent) {
 	t.Helper()
 
 	model := newAIAgentTestModel(newAIAgentTestRedis(t))
-	sender := new(recordingAgentSender)
-	model.activeAgentLookup = func(string) (aiAgentHandle, bool) {
-		return sender, true
+	agent := newHostedTestAgent(t, pollHookTestRoomId)
+	model.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) {
+		return agent.agent, true
 	}
 
-	return model, sender
+	return model, agent
 }
 
 func createTestPoll(t *testing.T, model *AIAgentModel, info *plugnmeet.PollInfo) {
@@ -118,94 +54,96 @@ func newChoicePoll(roomID, pollID, question string) *plugnmeet.PollInfo {
 }
 
 func TestOnPollResponseSubmittedSendsAProactiveContext(t *testing.T) {
-	model, sender := pollHookTestModel(t)
-	createTestPoll(t, model, newChoicePoll("room-1", "poll-1", "What is 2+2?"))
+	model, agent := pollHookTestModel(t)
+	createTestPoll(t, model, newChoicePoll(pollHookTestRoomId, "poll-1", "What is 2+2?"))
 	answerTestPoll(t, model, &plugnmeet.SubmitPollResponseReq{
-		RoomId: "room-1", PollId: "poll-1", UserId: "u1", Name: "Sam",
+		RoomId: pollHookTestRoomId, PollId: "poll-1", UserId: "u1", Name: "Sam",
 		SelectedOptions: []uint64{2},
 	})
 
-	model.OnPollResponseSubmitted(context.Background(), "room-1", "poll-1", "u1", "", 2)
+	model.OnPollResponseSubmitted(context.Background(), pollHookTestRoomId, "poll-1", "u1", "", 2)
 
-	if len(sender.notes) != 1 {
-		t.Fatalf("sent notes = %d, want 1", len(sender.notes))
+	notes := agent.proactiveTexts()
+	if len(notes) != 1 {
+		t.Fatalf("sent notes = %d, want 1", len(notes))
 	}
-	note := sender.notes[0]
-	if note.source != string(aiAgentContextSourcePoll) {
-		t.Errorf("source = %q, want poll", note.source)
+	note := notes[0]
+	if !strings.Contains(note, string(aiAgentContextSourcePoll)) {
+		t.Errorf("note %q is not framed as a poll note", note)
 	}
 	for _, want := range []string{"Sam", "option 2", `"4"`, "What is 2+2?"} {
-		if !strings.Contains(note.text, want) {
-			t.Errorf("note %q does not mention %q", note.text, want)
+		if !strings.Contains(note, want) {
+			t.Errorf("note %q does not mention %q", note, want)
 		}
 	}
 }
 
 func TestOnPollResponseSubmittedDescribesATextAnswer(t *testing.T) {
-	model, sender := pollHookTestModel(t)
-	newTextPoll := newChoicePoll("room-1", "poll-2", "Explain your answer")
+	model, agent := pollHookTestModel(t)
+	newTextPoll := newChoicePoll(pollHookTestRoomId, "poll-2", "Explain your answer")
 	newTextPoll.Options = nil
 	newTextPoll.IsTextAnswer = true
 	createTestPoll(t, model, newTextPoll)
 	answerTestPoll(t, model, &plugnmeet.SubmitPollResponseReq{
-		RoomId: "room-1", PollId: "poll-2", UserId: "u2", Name: "Lee",
+		RoomId: pollHookTestRoomId, PollId: "poll-2", UserId: "u2", Name: "Lee",
 		TextAnswer: "2 plus 2 equals 4",
 	})
 
-	model.OnPollResponseSubmitted(context.Background(), "room-1", "poll-2", "u2", "", 0)
+	model.OnPollResponseSubmitted(context.Background(), pollHookTestRoomId, "poll-2", "u2", "", 0)
 
-	if len(sender.notes) != 1 {
-		t.Fatalf("sent notes = %d, want 1", len(sender.notes))
+	notes := agent.proactiveTexts()
+	if len(notes) != 1 {
+		t.Fatalf("sent notes = %d, want 1", len(notes))
 	}
-	note := sender.notes[0]
-	if note.source != string(aiAgentContextSourcePoll) {
-		t.Errorf("source = %q, want poll", note.source)
+	note := notes[0]
+	if !strings.Contains(note, string(aiAgentContextSourcePoll)) {
+		t.Errorf("note %q is not framed as a poll note", note)
 	}
-	if !strings.Contains(note.text, `"2 plus 2 equals 4"`) {
-		t.Errorf("note %q does not quote the answer", note.text)
+	if !strings.Contains(note, `"2 plus 2 equals 4"`) {
+		t.Errorf("note %q does not quote the answer", note)
 	}
 }
 
 func TestOnPollResponseSubmittedSkipsWhatItCannotDescribe(t *testing.T) {
-	model, sender := pollHookTestModel(t)
-	createTestPoll(t, model, newChoicePoll("room-1", "poll-1", "What is 2+2?"))
+	model, agent := pollHookTestModel(t)
+	createTestPoll(t, model, newChoicePoll(pollHookTestRoomId, "poll-1", "What is 2+2?"))
 	answerTestPoll(t, model, &plugnmeet.SubmitPollResponseReq{
-		RoomId: "room-1", PollId: "poll-1", UserId: "u1", Name: "Sam",
+		RoomId: pollHookTestRoomId, PollId: "poll-1", UserId: "u1", Name: "Sam",
 		SelectedOptions: []uint64{2},
 	})
 
 	// the agent's own synthetic participant never answers a poll
-	model.OnPollResponseSubmitted(context.Background(), "room-1", "poll-1", config.AgentUserUserIdPrefix+"1", "", 2)
+	model.OnPollResponseSubmitted(context.Background(), pollHookTestRoomId, "poll-1", config.AgentUserUserIdPrefix+"1", "", 2)
 	// an unknown poll has no question to report
-	model.OnPollResponseSubmitted(context.Background(), "room-1", "poll-404", "u1", "", 2)
-	if len(sender.notes) != 0 {
-		t.Fatalf("sent notes = %d, want none", len(sender.notes))
+	model.OnPollResponseSubmitted(context.Background(), pollHookTestRoomId, "poll-404", "u1", "", 2)
+	if notes := agent.proactiveTexts(); len(notes) != 0 {
+		t.Fatalf("sent notes = %d, want none", len(notes))
 	}
 
 	// without a hosted agent there is no session to push the note into
-	model.activeAgentLookup = func(string) (aiAgentHandle, bool) {
+	model.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) {
 		return nil, false
 	}
-	model.OnPollResponseSubmitted(context.Background(), "room-1", "poll-1", "u1", "", 2)
-	if len(sender.notes) != 0 {
-		t.Fatalf("sent notes = %d, want none without a hosted agent", len(sender.notes))
+	model.OnPollResponseSubmitted(context.Background(), pollHookTestRoomId, "poll-1", "u1", "", 2)
+	if notes := agent.proactiveTexts(); len(notes) != 0 {
+		t.Fatalf("sent notes = %d, want none without a hosted agent", len(notes))
 	}
 }
 
 func TestBuildPollNoteRemediatesAWrongQuizAnswer(t *testing.T) {
 	model, _ := pollHookTestModel(t)
-	createTestPoll(t, model, newChoicePoll("room-1", "poll-1", "What is 2+2?"))
+	createTestPoll(t, model, newChoicePoll(pollHookTestRoomId, "poll-1", "What is 2+2?"))
 	// the answer key marks option index 1 ("4") as correct
-	if err := model.redisService.SaveAIQuizMetadata(context.Background(), "room-1", "poll-1", 1, "four is 2+2"); err != nil {
+	if err := model.redisService.SaveAIQuizMetadata(context.Background(), pollHookTestRoomId, "poll-1", 1, "four is 2+2"); err != nil {
 		t.Fatalf("save quiz metadata: %v", err)
 	}
 	// the participant picked option index 0 ("3"), which is wrong
 	answerTestPoll(t, model, &plugnmeet.SubmitPollResponseReq{
-		RoomId: "room-1", PollId: "poll-1", UserId: "u1", Name: "Sam",
+		RoomId: pollHookTestRoomId, PollId: "poll-1", UserId: "u1", Name: "Sam",
 		SelectedOptions: []uint64{1},
 	})
 
-	note := model.buildPollNote(context.Background(), "room-1", "poll-1", "u1", "Sam", 1)
+	note := model.buildPollNote(context.Background(), pollHookTestRoomId, "poll-1", "u1", "Sam", 1)
 
 	for _, want := range []string{
 		`option 2 ("4") is correct`,
@@ -224,16 +162,16 @@ func TestBuildPollNoteRemediatesAWrongQuizAnswer(t *testing.T) {
 
 func TestBuildPollNoteKeepsAShortReactionForACorrectAnswer(t *testing.T) {
 	model, _ := pollHookTestModel(t)
-	createTestPoll(t, model, newChoicePoll("room-1", "poll-1", "What is 2+2?"))
-	if err := model.redisService.SaveAIQuizMetadata(context.Background(), "room-1", "poll-1", 1, "four is 2+2"); err != nil {
+	createTestPoll(t, model, newChoicePoll(pollHookTestRoomId, "poll-1", "What is 2+2?"))
+	if err := model.redisService.SaveAIQuizMetadata(context.Background(), pollHookTestRoomId, "poll-1", 1, "four is 2+2"); err != nil {
 		t.Fatalf("save quiz metadata: %v", err)
 	}
 	answerTestPoll(t, model, &plugnmeet.SubmitPollResponseReq{
-		RoomId: "room-1", PollId: "poll-1", UserId: "u1", Name: "Sam",
+		RoomId: pollHookTestRoomId, PollId: "poll-1", UserId: "u1", Name: "Sam",
 		SelectedOptions: []uint64{2},
 	})
 
-	note := model.buildPollNote(context.Background(), "room-1", "poll-1", "u1", "Sam", 2)
+	note := model.buildPollNote(context.Background(), pollHookTestRoomId, "poll-1", "u1", "Sam", 2)
 
 	if !strings.Contains(note, "That is the correct answer.") || !strings.Contains(note, "React in one short sentence and continue the topic.") {
 		t.Errorf("a correct answer keeps the short reaction: %q", note)
@@ -242,35 +180,26 @@ func TestBuildPollNoteKeepsAShortReactionForACorrectAnswer(t *testing.T) {
 
 func TestBuildPollNoteDropsAnAnswerThatIsNoOption(t *testing.T) {
 	model, _ := pollHookTestModel(t)
-	createTestPoll(t, model, newChoicePoll("room-1", "poll-1", "What is 2+2?"))
+	createTestPoll(t, model, newChoicePoll(pollHookTestRoomId, "poll-1", "What is 2+2?"))
 
 	// the reported answer belongs to no option of this poll
-	if note := model.buildPollNote(context.Background(), "room-1", "poll-1", "u9", "", 9); note != "" {
+	if note := model.buildPollNote(context.Background(), pollHookTestRoomId, "poll-1", "u9", "", 9); note != "" {
 		t.Fatalf("buildPollNote() = %q, want an empty note", note)
 	}
 }
 
 const emptyRoomTestRoomId = "room-1"
 
-// stoppingAgent records the stop reasons of a hosted agent.
-type stoppingAgent struct {
-	recordingAgentSender
-
-	reasons []string
-}
-
-func (s *stoppingAgent) Stop(reason string) { s.reasons = append(s.reasons, reason) }
-
 // emptyRoomTestModel returns a model whose hosted agent and breakout room
 // teardown are both recorded.
-func emptyRoomTestModel(t *testing.T) (*AIAgentModel, *stoppingAgent, *[]string) {
+func emptyRoomTestModel(t *testing.T) (*AIAgentModel, *hostedTestAgent, *[]string) {
 	t.Helper()
 
 	model := newAIAgentTestModel(newAIAgentTestRedis(t))
 	model.stopTimers = make(map[string]*time.Timer)
-	agent := new(stoppingAgent)
-	model.activeAgentLookup = func(string) (aiAgentHandle, bool) {
-		return agent, true
+	agent := newHostedTestAgent(t, emptyRoomTestRoomId)
+	model.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) {
+		return agent.agent, true
 	}
 	closedWith := new([]string)
 	model.closeBreakoutRoom = func(roomId, reason string) {
@@ -285,8 +214,11 @@ func TestOnRoomEmptyClosesAnIntentionalLeaveAtOnce(t *testing.T) {
 	model, agent, closedWith := emptyRoomTestModel(t)
 	model.onRoomEmpty(emptyRoomTestRoomId, true)
 
-	if len(agent.reasons) != 1 || agent.reasons[0] != aiAgentStopReasonEmptyRoom {
-		t.Fatalf("stop reasons = %v, want one %q", agent.reasons, aiAgentStopReasonEmptyRoom)
+	if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != aiAgentStopReasonEmptyRoom {
+		t.Fatalf("stop reasons = %v, want one %q", reasons, aiAgentStopReasonEmptyRoom)
+	}
+	if got := agent.state(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		t.Errorf("agent state = %v, want it stopped", got)
 	}
 	// the stopped agent closes the room itself, via afterAgentStopped
 	if len(*closedWith) != 0 {
@@ -301,8 +233,8 @@ func TestOnRoomEmptyKeepsTheGracePeriodForADropout(t *testing.T) {
 	model, agent, closedWith := emptyRoomTestModel(t)
 	model.onRoomEmpty(emptyRoomTestRoomId, false)
 
-	if len(agent.reasons) != 0 {
-		t.Errorf("stop reasons = %v, want the agent to keep running", agent.reasons)
+	if reasons := agent.stopReasons(); len(reasons) != 0 {
+		t.Errorf("stop reasons = %v, want the agent to keep running", reasons)
 	}
 	if len(*closedWith) != 0 {
 		t.Errorf("closed rooms = %v, want none during the grace period", *closedWith)
@@ -314,7 +246,7 @@ func TestOnRoomEmptyKeepsTheGracePeriodForADropout(t *testing.T) {
 
 func TestStopEmptyRoomClosesTheRoomWithoutAHostedAgent(t *testing.T) {
 	model, _, closedWith := emptyRoomTestModel(t)
-	model.activeAgentLookup = func(string) (aiAgentHandle, bool) {
+	model.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) {
 		return nil, false
 	}
 	model.startStopTimer(emptyRoomTestRoomId)
@@ -335,18 +267,18 @@ func TestStopEndsOnlyTheHostedAgent(t *testing.T) {
 	if err := model.Stop(context.Background(), emptyRoomTestRoomId, "room_ended"); err != nil {
 		t.Fatalf("Stop() = %v, want nil", err)
 	}
-	if len(agent.reasons) != 1 || agent.reasons[0] != "room_ended" {
-		t.Fatalf("stop reasons = %v, want one room_ended", agent.reasons)
+	if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != "room_ended" {
+		t.Fatalf("stop reasons = %v, want one room_ended", reasons)
 	}
 
-	model.activeAgentLookup = func(string) (aiAgentHandle, bool) {
+	model.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) {
 		return nil, false
 	}
 	if err := model.Stop(context.Background(), emptyRoomTestRoomId, aiAgentStopReasonEmptyRoom); err != nil {
 		t.Errorf("Stop() without a hosted agent = %v, want nil", err)
 	}
-	if len(agent.reasons) != 1 {
-		t.Errorf("stop reasons = %v, want no new reason", agent.reasons)
+	if reasons := agent.stopReasons(); len(reasons) != 1 {
+		t.Errorf("stop reasons = %v, want no new reason", reasons)
 	}
 	// stopping is not a teardown: only the empty-room path closes the room
 	if len(*closedWith) != 0 {
@@ -359,7 +291,7 @@ func TestOnUserLeftIgnoresInternalUsers(t *testing.T) {
 
 	model.OnUserLeft(context.Background(), emptyRoomTestRoomId, config.AgentUserUserIdPrefix+"1", true)
 
-	if len(agent.reasons) != 0 || len(*closedWith) != 0 || len(model.stopTimers) != 0 {
-		t.Errorf("internal user stopped the session: reasons=%v closed=%v timers=%d", agent.reasons, *closedWith, len(model.stopTimers))
+	if len(agent.stopReasons()) != 0 || len(*closedWith) != 0 || len(model.stopTimers) != 0 {
+		t.Errorf("internal user stopped the session: reasons=%v closed=%v timers=%d", agent.stopReasons(), *closedWith, len(model.stopTimers))
 	}
 }

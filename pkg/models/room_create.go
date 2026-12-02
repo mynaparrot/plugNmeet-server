@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
@@ -287,7 +288,7 @@ func (m *RoomModel) setRoomDefaults(r *plugnmeet.CreateRoomReq) {
 
 			// store the AI agent features with every documented default applied
 			if aiAgentFeatures := r.Metadata.RoomFeatures.InsightsFeatures.GetAiAgentFeatures(); aiAgentFeatures != nil {
-				r.Metadata.RoomFeatures.InsightsFeatures.AiAgentFeatures = NormalizeAIAgentFeatures(aiAgentFeatures)
+				r.Metadata.RoomFeatures.InsightsFeatures.AiAgentFeatures = insightsservice.NormalizeAIAgentFeatures(aiAgentFeatures)
 			}
 		}
 	}
@@ -312,15 +313,15 @@ func (m *RoomModel) applyAIAgentRoomDefaults(r *plugnmeet.CreateRoomReq) {
 		return
 	}
 
-	// apply the defaults of the selected session mode (auto_start_agent, the
-	// cleaned participant roster, ...) before anything reads them
-	features = NormalizeAIAgentFeatures(features)
+	// apply the defaults of the selected session mode (auto_start_agent, the cleaned participant roster, ...)
+	// before anything reads them
+	features = insightsservice.NormalizeAIAgentFeatures(features)
 	insightsFeatures.AiAgentFeatures = features
 
 	// Only the participants that talk to the agent are expected to be in the
 	// room, so the media and interaction features they do not need are off.
 	// That holds for a fixed roster and for per-user sessions.
-	if len(aiAgentAllowedParticipantIds(features)) > 0 ||
+	if len(insightsservice.AIAgentAllowedParticipantIds(features)) > 0 ||
 		features.GetSessionMode() == plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER {
 		applyAIAgentSessionRoomFeatures(r.Metadata)
 	}
@@ -425,13 +426,13 @@ func (m *RoomModel) validateAITextChatMCPServers(r *plugnmeet.CreateRoomReq, log
 		return config.ErrAIAgentInvalidMCPServer
 	}
 
-	if err := ValidateExternalMCPServers(servers); err != nil {
+	if err := insightsservice.ValidateExternalMCPServers(servers); err != nil {
 		log.WithError(err).Warn("ai text chat mcp servers were refused")
 		return err
 	}
 
 	agentServers := insightsFeatures.GetAiAgentFeatures().GetMcpServers()
-	if _, err := MergeExternalMCPServers(agentServers, servers); err != nil {
+	if _, err := insightsservice.MergeExternalMCPServers(agentServers, servers); err != nil {
 		log.WithError(err).Warn("ai text chat mcp servers were refused")
 		return err
 	}

@@ -47,13 +47,13 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 	}
 	// the voice agent only ever runs inside a 1-on-1 session room, never in a
 	// normal group room or in the parent lobby of per-user sessions
-	if !isOneOnOneAIAgentRoom(metadata) {
+	if !insightsservice.IsOneOnOneAIAgentRoom(metadata) {
 		log.Warn("the ai agent can only be started in a 1-on-1 session room")
 		return config.ErrAIAgentNotAllowed
 	}
 
 	insightsFeatures := metadata.GetRoomFeatures().GetInsightsFeatures()
-	features := NormalizeAIAgentFeatures(insightsFeatures.GetAiAgentFeatures())
+	features := insightsservice.NormalizeAIAgentFeatures(insightsFeatures.GetAiAgentFeatures())
 	// A BYOK room stores its provider server-side, so the credentials are no
 	// longer part of the features: the room-aware validation must accept the
 	// stored provider in place of the server configuration.
@@ -126,7 +126,7 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		CaptureAllParticipantsTracks: true,
 	}
 	// a 1-on-1 room listens to its named participants only, so a supervisor joining to observe is never fed to the agent
-	if allowed := aiAgentAllowedParticipantIds(features); len(allowed) > 0 {
+	if allowed := insightsservice.AIAgentAllowedParticipantIds(features); len(allowed) > 0 {
 		payload.TargetUsers = make(map[string]bool, len(allowed))
 		for _, id := range allowed {
 			payload.TargetUsers[id] = true
@@ -273,7 +273,7 @@ func (m *AIAgentModel) Stop(ctx context.Context, roomId, reason string) error {
 // Status reports the agent state, from the local agent when this server hosts it
 // and from the shared Redis state otherwise.
 func (m *AIAgentModel) Status(ctx context.Context, roomId string) (*plugnmeet.AIAgentStatusRes, error) {
-	if agent, ok := insightsservice.GetActiveAIAgent(roomId); ok {
+	if agent, ok := m.hostedAgent(roomId); ok {
 		return agent.Status(), nil
 	}
 
@@ -390,7 +390,7 @@ func (m *AIAgentModel) Resume(ctx context.Context, roomId string) error {
 
 // pauseHostedAgent pauses the agent of this node and mirrors the new runtime
 // state into the shared store, so Status reports it from every node.
-func (m *AIAgentModel) pauseHostedAgent(roomId string, agent aiAgentHandle) error {
+func (m *AIAgentModel) pauseHostedAgent(roomId string, agent *insightsservice.AIAgent) error {
 	if err := agent.Pause(); err != nil {
 		return err
 	}
@@ -400,7 +400,7 @@ func (m *AIAgentModel) pauseHostedAgent(roomId string, agent aiAgentHandle) erro
 
 // resumeHostedAgent re-enables the audio of the agent of this node and mirrors
 // the new runtime state into the shared store.
-func (m *AIAgentModel) resumeHostedAgent(roomId string, agent aiAgentHandle) error {
+func (m *AIAgentModel) resumeHostedAgent(roomId string, agent *insightsservice.AIAgent) error {
 	if err := agent.Resume(); err != nil {
 		return err
 	}
@@ -651,7 +651,7 @@ func (m *AIAgentModel) closeBreakoutRoomAfterStop(roomId, reason string) {
 		log.WithError(err).Warn("could not get the parent room metadata, keeping the breakout room open")
 		return
 	}
-	if !isAutoPerUserAISessionRoom(parentMeta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()) {
+	if !insightsservice.IsAutoPerUserAISessionRoom(parentMeta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()) {
 		log.Info("breakout room does not belong to an auto per-user ai session, keeping it open")
 		return
 	}

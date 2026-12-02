@@ -149,10 +149,8 @@ func (a *AIAgent) HandleParticipantChatMessage(userID, userName, text string) er
 	if strings.TrimSpace(text) == "" {
 		return errors.New("ai agent: the chat message is empty")
 	}
-	select {
-	case <-a.done:
-		return errors.New("ai agent: the session has already stopped")
-	default:
+	if a.stopping.Load() {
+		return errAIAgentStopped
 	}
 	if !claimInterval(&a.lastChatTurnAt, aiAgentChatTurnInterval) {
 		return errors.New("ai agent: the previous message is still being answered")

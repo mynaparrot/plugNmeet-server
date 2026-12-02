@@ -439,6 +439,23 @@ func TestAIAgentPauseAndResume(t *testing.T) {
 	}, "anchor injected on resume")
 }
 
+// A finished session must not be paused or resumed: both would flip its state
+// back and report a success the caller mirrors into the shared store.
+func TestAIAgentPauseAndResumeFailOnceStopped(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	env.agent.Stop("test_done")
+
+	if err := env.agent.Pause(); !errors.Is(err, errAIAgentStopped) {
+		t.Fatalf("Pause() = %v, want %v", err, errAIAgentStopped)
+	}
+	if err := env.agent.Resume(); !errors.Is(err, errAIAgentStopped) {
+		t.Fatalf("Resume() = %v, want %v", err, errAIAgentStopped)
+	}
+	if got := env.agent.Status().GetState().GetState(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		t.Fatalf("state = %v, want the session left stopped", got)
+	}
+}
+
 func TestAIAgentWhiteboardSceneBecomesUntrustedImage(t *testing.T) {
 	env := newAgentTestEnv(t, nil, nil)
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/mynaparrot/plugnmeet-server/pkg/dbmodels"
@@ -89,7 +90,7 @@ func (m *JanitorModel) activeRoomChecker() {
 				// (they may legitimately sit empty under self-select).
 				// But: an auto per-user AI session room is the exception: its breakout rooms are created per participant,
 				// so an unused pre-created room must not keep the empty main room open.
-				if isParentWithActiveBreakouts(meta) && !isPerUserAISessionParent(meta) {
+				if isParentWithActiveBreakouts(meta) && !insightsservice.IsPerUserAISessionParent(meta) {
 					log.Info("skipping empty-close of parent room with active breakout rooms — pausing, session data preserved")
 					continue
 				}

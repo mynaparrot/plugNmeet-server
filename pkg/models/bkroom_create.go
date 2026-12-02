@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
@@ -39,7 +40,7 @@ const (
 // parallel: the configured max_concurrent_sessions of an open-per-user room,
 // otherwise the server cap. allowed_number_rooms never applies here.
 func effectiveMaxAISessions(meta *plugnmeet.RoomMetadata) uint32 {
-	maxConc := aiAgentMaxConcurrentSessions(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures())
+	maxConc := insightsservice.AIAgentMaxConcurrentSessions(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures())
 	if maxConc == 0 {
 		return utils.AIAgentMaxConcurrentSessionsCap
 	}
@@ -157,7 +158,7 @@ func (m *BreakoutRoomModel) CreateBreakoutRooms(userCtx context.Context, r *plug
 	parentAiFeatures := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
 	// only an auto per-user AI session turns a child into a 1-on-1 session room;
 	// an admin-created AI breakout room of a normal session is a regular breakout
-	isPerUserAISession := r.GetEnableAiAgent() && isAutoPerUserAISessionRoom(parentAiFeatures)
+	isPerUserAISession := r.GetEnableAiAgent() && insightsservice.IsAutoPerUserAISessionRoom(parentAiFeatures)
 
 	// disable few features
 	meta.RoomFeatures.WaitingRoomFeatures.IsActive = false
@@ -176,7 +177,7 @@ func (m *BreakoutRoomModel) CreateBreakoutRooms(userCtx context.Context, r *plug
 	}
 
 	// Important: a normal breakout room must never inherit an active AI agent; per-user AI
-	// rooms get their own features below, one per room, check isOneOnOneAIAgentRoom method
+	// rooms get their own features below, one per room, check IsOneOnOneAIAgentRoom method
 	if !r.EnableAiAgent && meta.RoomFeatures.InsightsFeatures != nil && meta.RoomFeatures.InsightsFeatures.AiAgentFeatures != nil {
 		meta.RoomFeatures.InsightsFeatures.AiAgentFeatures.IsAllow = false
 	}
@@ -253,7 +254,7 @@ func (m *BreakoutRoomModel) CreateBreakoutRooms(userCtx context.Context, r *plug
 		// them. One MGet + one pipeline clone the provider credentials, the
 		// external MCP servers and their warmed tools to the child room.
 		if r.EnableAiAgent {
-			m.rs.CopyAIAgentRoomConfig(userCtx, r.RoomId, bRoom.RoomId, aiAgentCustomProviderTTL(parentAiFeatures.GetMaxSessionSeconds()))
+			m.rs.CopyAIAgentRoomConfig(userCtx, r.RoomId, bRoom.RoomId, insightsservice.AIAgentCustomProviderTTL(parentAiFeatures.GetMaxSessionSeconds()))
 		}
 		// Step 6: capture the returned roomSid so it flows into the Redis hash,
 		// the create response, and downstream listRooms/myRooms consumers.
@@ -485,7 +486,7 @@ func prepareAIAgentBreakoutChild(parentAiFeatures *plugnmeet.InsightsAIAgentFeat
 	// keeps the auto-start preference of its parent session mode
 	autoStart := true
 	if parentAiFeatures.GetSessionMode() != plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_NORMAL_ROOM {
-		autoStart = aiAgentAutoStart(parentAiFeatures)
+		autoStart = insightsservice.AIAgentAutoStart(parentAiFeatures)
 	}
 	features.SessionMode = plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS
 	features.AutoSessionConfig = &plugnmeet.AIAgentAutoSessionConfig{

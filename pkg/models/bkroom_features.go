@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
@@ -53,7 +54,7 @@ func breakoutBlocksReturnToMainRoom(parentMeta, childMeta *plugnmeet.RoomMetadat
 	if childMeta == nil {
 		return false
 	}
-	if isAutoPerUserAISessionRoom(parentMeta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()) {
+	if insightsservice.IsAutoPerUserAISessionRoom(parentMeta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()) {
 		return true
 	}
 	// the child metadata carries the same decision, so both sides always agree

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
@@ -128,7 +129,7 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 		g.UserInfo.UserMetadata.WaitForApproval = false
 		g.UserInfo.UserMetadata.LockSettings = new(plugnmeet.LockSettings)
 
-		if !isOneOnOneAIAgentRoom(meta) {
+		if !insightsservice.IsOneOnOneAIAgentRoom(meta) {
 			// check current room users to make presenter
 			if err := m.CreateNewPresenter(g); err != nil {
 				log.WithError(err).Errorln("failed to create new presenter")
@@ -146,7 +147,7 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 	} else {
 		// only the pre-authorized participants of an AI agent session may join
 		aiFeatures := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
-		if allowedIds := aiAgentAllowedParticipantIds(aiFeatures); aiFeatures.GetIsAllow() && len(allowedIds) > 0 {
+		if allowedIds := insightsservice.AIAgentAllowedParticipantIds(aiFeatures); aiFeatures.GetIsAllow() && len(allowedIds) > 0 {
 			if !containsUserId(allowedIds, g.GetUserInfo().GetUserId()) {
 				log.Warnln("user is not allowed to join this AI session")
 				return plugnmeet.StatusCode_INVALID_PARAMETERS, "", config.ErrAIAgentUserNotAllowed
@@ -242,7 +243,7 @@ func (m *UserModel) AssignLockSettingsToUserFromRoom(g *plugnmeet.GenerateTokenR
 // It overrides whatever lock settings the user already carried, e.g. from the parent lobby, and mutes anyone who joins
 // only to observe someone else's session.
 func lockAIAgentRoomWorkspace(meta *plugnmeet.RoomMetadata, g *plugnmeet.GenerateTokenReq) {
-	if !isOneOnOneAIAgentRoom(meta) {
+	if !insightsservice.IsOneOnOneAIAgentRoom(meta) {
 		return
 	}
 	if g.UserInfo.UserMetadata.LockSettings == nil {
@@ -255,7 +256,7 @@ func lockAIAgentRoomWorkspace(meta *plugnmeet.RoomMetadata, g *plugnmeet.Generat
 	g.UserInfo.UserMetadata.LockSettings.LockSharedNotepad = new(true)
 
 	// only the named participant talks to the agent; an observer, typically an admin, joins with the microphone locked
-	if allowed := aiAgentAllowedParticipantIds(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()); len(allowed) > 0 && !containsUserId(allowed, g.GetUserInfo().GetUserId()) {
+	if allowed := insightsservice.AIAgentAllowedParticipantIds(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()); len(allowed) > 0 && !containsUserId(allowed, g.GetUserInfo().GetUserId()) {
 		g.UserInfo.UserMetadata.LockSettings.LockMicrophone = new(true)
 	}
 }
@@ -264,7 +265,7 @@ func lockAIAgentRoomWorkspace(meta *plugnmeet.RoomMetadata, g *plugnmeet.Generat
 // pre-created: only when the room runs auto per-user sessions and the admin is
 // explicitly pre-authorized. An observer admin must not hold a session slot.
 func adminAISessionPreCreate(f *plugnmeet.InsightsAIAgentFeatures, userId string) bool {
-	return isAutoPerUserAISessionRoom(f) && containsUserId(aiAgentAllowedParticipantIds(f), userId)
+	return insightsservice.IsAutoPerUserAISessionRoom(f) && containsUserId(insightsservice.AIAgentAllowedParticipantIds(f), userId)
 }
 
 // ensurePerUserRoomFn returns the participant's own 1-on-1 AI session room.
@@ -274,7 +275,7 @@ type ensurePerUserRoomFn func(ctx context.Context, parentRoomId, userId, userNam
 // per-user session, or an empty id when the participant joins the requested room.
 func (m *UserModel) perUserAISessionRoom(ctx context.Context, g *plugnmeet.GenerateTokenReq, meta *plugnmeet.RoomMetadata, ensure ensurePerUserRoomFn, log *logrus.Entry) (string, error) {
 	aiFeatures := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
-	if !isAutoPerUserAISessionRoom(aiFeatures) || meta.GetIsBreakoutRoom() {
+	if !insightsservice.IsAutoPerUserAISessionRoom(aiFeatures) || meta.GetIsBreakoutRoom() {
 		return "", nil
 	}
 	userId := g.GetUserInfo().GetUserId()

@@ -3,6 +3,7 @@ package models
 import (
 	"testing"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 )
 
@@ -268,7 +269,7 @@ func TestApplyBreakoutChildRoomFeatures(t *testing.T) {
 				LogoutUrl:    new(logoutUrl),
 				RoomFeatures: &plugnmeet.RoomCreateFeatures{},
 			}
-			isPerUserAISession := tt.req.GetEnableAiAgent() && isAutoPerUserAISessionRoom(tt.parent)
+			isPerUserAISession := tt.req.GetEnableAiAgent() && insightsservice.IsAutoPerUserAISessionRoom(tt.parent)
 
 			applyBreakoutChildRoomFeatures(meta, tt.req, isPerUserAISession)
 
@@ -338,14 +339,14 @@ func TestPrepareAIAgentBreakoutChildKeepsParentPrompt(t *testing.T) {
 		if features.GetSessionMode() != plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS {
 			t.Errorf("%s: session_mode = %v, want CONTROLLED_USERS", userId, features.GetSessionMode())
 		}
-		if !aiAgentAutoStart(features) {
+		if !insightsservice.AIAgentAutoStart(features) {
 			t.Errorf("%s: auto_start_agent = false, want the inherited default true", userId)
 		}
-		if ids := aiAgentAllowedParticipantIds(features); len(ids) != 1 || ids[0] != userId {
+		if ids := insightsservice.AIAgentAllowedParticipantIds(features); len(ids) != 1 || ids[0] != userId {
 			t.Errorf("%s: allowed participant ids = %v, want only that user", userId, ids)
 		}
 	}
-	if !isOneOnOneAIAgentRoom(meta) {
+	if !insightsservice.IsOneOnOneAIAgentRoom(meta) {
 		t.Error("the child room is not a 1-on-1 AI session room")
 	}
 	assertAIAgentSessionRoomFeatures(t, meta)

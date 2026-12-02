@@ -3,6 +3,7 @@ package models
 import (
 	"fmt"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
@@ -59,7 +60,7 @@ func (m *UserModel) SwitchPresenter(r *plugnmeet.SwitchPresenterReq) (plugnmeet.
 	}
 
 	// In a 1-on-1 agent room only the agent itself may take the presenter role.
-	if isOneOnOneAIAgentRoom(meta) && !isInternalAgentPromotion(r) {
+	if insightsservice.IsOneOnOneAIAgentRoom(meta) && !isInternalAgentPromotion(r) {
 		log.Error("The room is on the AI agent")
 		return plugnmeet.StatusCode_PERMISSION_DENIED, config.ErrAIAgentWorkspaceControlled
 	}

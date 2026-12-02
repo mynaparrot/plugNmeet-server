@@ -53,7 +53,7 @@ func (m *AIAgentModel) selectDelegate(ctx context.Context, roomId, preferredUser
 		return "", nil
 	}
 
-	target := pickDelegate(humans, aiAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)))
+	target := pickDelegate(humans, insightsservice.AIAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)))
 	if target == nil {
 		_ = m.rds.Del(ctx, aiAgentKey(roomId, aiAgentKeyDelegate)).Err()
 		return "", nil
@@ -100,7 +100,7 @@ func (m *AIAgentModel) CanControlSession(ctx context.Context, roomId, userId str
 		return true
 	}
 
-	return containsUserId(aiAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)), userId)
+	return containsUserId(insightsservice.AIAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)), userId)
 }
 
 func (m *AIAgentModel) storeDelegate(ctx context.Context, roomId, userId string) (string, error) {
@@ -147,7 +147,7 @@ func (m *AIAgentModel) isEligibleDelegate(roomId, userId string) bool {
 	}
 	// a 1-on-1 room only delegates to its named participants; an observer, an
 	// admin included, may watch but not drive the session
-	if allowed := aiAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)); len(allowed) > 0 && !containsUserId(allowed, userId) {
+	if allowed := insightsservice.AIAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)); len(allowed) > 0 && !containsUserId(allowed, userId) {
 		return false
 	}
 

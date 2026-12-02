@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/livekit/protocol/livekit"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/sirupsen/logrus"
@@ -52,7 +53,7 @@ func (m *RoomModel) ChangeVisibility(r *plugnmeet.ChangeVisibilityRes) (plugnmee
 // 1-on-1 session room the agent is the only one who may show, hide or unlock a
 // surface.
 func (m *RoomModel) aiAgentControlsWorkspace(roomId string, roomMeta *plugnmeet.RoomMetadata) bool {
-	if isOneOnOneAIAgentRoom(roomMeta) {
+	if insightsservice.IsOneOnOneAIAgentRoom(roomMeta) {
 		return true
 	}
 

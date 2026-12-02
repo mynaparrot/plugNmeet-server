@@ -102,7 +102,7 @@ func (m *AIAgentModel) aiAgentSessionLearner(ctx context.Context, roomId string,
 // human, or the user encoded in a per-user breakout room.
 func (m *AIAgentModel) aiAgentLearnerUserId(ctx context.Context, roomId string) string {
 	if m.natsService != nil {
-		if allowed := aiAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)); len(allowed) == 1 {
+		if allowed := insightsservice.AIAgentAllowedParticipantIds(m.roomAgentFeatures(roomId)); len(allowed) == 1 {
 			return allowed[0]
 		}
 	}
