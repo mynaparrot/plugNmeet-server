@@ -409,7 +409,10 @@ func (m *AIAgentModel) BuildToolDependencies(roomID, actorUserID string, clientR
 		Client:       clientRPC,
 		RedisService: m.redisService.Store,
 		RoomID:       roomID,
-		Logger:       log,
+		// A 1-on-1 session room reads the knowledge its parent room already
+		// fetched; everything else of the session stays scoped to the room.
+		KnowledgeCacheRoomID: firstNonEmptyString(m.parentRoomID(roomID), roomID),
+		Logger:               log,
 	}
 	// gates every external knowledge and MCP URL the session is about to dial
 	deps.ExternalURLHook = mcp.NewExternalURLHookRunner(m.appConfig.Hooks, log)
@@ -445,6 +448,11 @@ func (m *AIAgentModel) PrepareRoomCustomProvider(ctx context.Context, roomId str
 // metadata and pre-warms their read-only tools in Redis.
 func (m *AIAgentModel) PrepareRoomExternalMCP(ctx context.Context, roomId string, agentFeatures *plugnmeet.InsightsAIAgentFeatures, textChatFeatures ...*plugnmeet.InsightsAITextChatFeatures) {
 	insightsservice.PrepareRoomExternalMCP(ctx, m.store(), m.hooksConfig(), roomId, m.logger, agentFeatures, textChatFeatures...)
+}
+
+// PrefetchRoomKnowledge caches the room's approved knowledge sources in the background; the caller runs it in a goroutine.
+func (m *AIAgentModel) PrefetchRoomKnowledge(ctx context.Context, roomId string, agentFeatures *plugnmeet.InsightsAIAgentFeatures) {
+	insightsservice.PrefetchRoomKnowledge(ctx, m.insightsConfig(), m.store(), m.hooksConfig(), roomId, m.parentRoomID(roomId), m.logger, agentFeatures)
 }
 
 // ValidateAIAgentFeatures enforces the activation rules that must hold both when

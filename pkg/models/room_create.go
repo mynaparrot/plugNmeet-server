@@ -141,14 +141,15 @@ func (m *RoomModel) CreateRoom(userCtx context.Context, r *plugnmeet.CreateRoomR
 	insightsFeatures := r.GetMetadata().GetRoomFeatures().GetInsightsFeatures()
 	agentFeatures := insightsFeatures.GetAiAgentFeatures()
 	textChatFeatures := insightsFeatures.GetAiFeatures().GetAiTextChatFeatures()
+	isBreakoutRoom := r.Metadata.GetIsBreakoutRoom()
 
-	if !r.Metadata.GetIsBreakoutRoom() || agentFeatures.GetCustomProvider() != nil {
+	if !isBreakoutRoom || agentFeatures.GetCustomProvider() != nil {
 		m.aiAgentModel.PrepareRoomCustomProvider(userCtx, r.RoomId, agentFeatures)
 	}
 
-	// keep the external MCP endpoints and credentials out of the metadata that
-	// every participant receives, and pre-warm their tools for the session
-	if !r.Metadata.GetIsBreakoutRoom() || len(agentFeatures.GetMcpServers()) > 0 || len(textChatFeatures.GetMcpServers()) > 0 {
+	// strip inline MCP endpoints and credentials before the metadata is published,
+	// and clear stale MCP state when a room ID is reused
+	if !isBreakoutRoom || len(agentFeatures.GetMcpServers()) > 0 || len(textChatFeatures.GetMcpServers()) > 0 {
 		m.aiAgentModel.PrepareRoomExternalMCP(userCtx, r.RoomId, agentFeatures, textChatFeatures)
 	}
 
@@ -159,6 +160,11 @@ func (m *RoomModel) CreateRoom(userCtx context.Context, r *plugnmeet.CreateRoomR
 		return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, nil, config.ErrRoomUnexpectedError
 	}
 	log.WithField("table_id", roomDbInfo.ID).Info("Room info added to NATS")
+
+	// parent rooms only pre-warm knowledge; children read what the parent fetched
+	if !isBreakoutRoom && agentFeatures.GetAllowWebFetch() && len(agentFeatures.GetAllowedKnowledgeUrls()) > 0 {
+		go m.aiAgentModel.PrefetchRoomKnowledge(m.ctx, r.RoomId, agentFeatures)
+	}
 
 	// preload whiteboard file if needed
 	if !r.Metadata.IsBreakoutRoom {

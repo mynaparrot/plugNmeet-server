@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+
 	"github.com/mynaparrot/plugnmeet-insights"
 )
 
@@ -149,6 +151,27 @@ func (r *Registry) PrefetchKnowledge(ctx context.Context, roomID string) {
 		return
 	}
 	r.knowledge.prefetch(ctx, roomID)
+}
+
+// PrefetchKnowledgeSources warms the approved sources without building a registry; it blocks, so the caller runs it in the background.
+func PrefetchKnowledgeSources(ctx context.Context, features *plugnmeet.InsightsAIAgentFeatures, deps ToolDependencies) {
+	if features == nil || deps.RoomID == "" {
+		return
+	}
+	loader := newKnowledgeLoader(features, deps)
+	if len(loader.allowed) == 0 {
+		return
+	}
+	loader.prefetch(ctx, deps.RoomID)
+}
+
+// KnowledgeReady closes once the first configured source is usable, so a start
+// can wait for it. It is nil when the room has no knowledge sources.
+func (r *Registry) KnowledgeReady() <-chan struct{} {
+	if r == nil || r.knowledge == nil {
+		return nil
+	}
+	return r.knowledge.ready
 }
 
 // KnowledgeSourceGuide renders the cached navigation guides of the room's

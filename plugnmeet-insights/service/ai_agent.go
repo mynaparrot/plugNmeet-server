@@ -57,6 +57,13 @@ const (
 
 	// knowledgeGuideContextSource labels the injected source navigation hints.
 	knowledgeGuideContextSource = "knowledge_source_guide"
+
+	// aiAgentPrepareKnowledgeTool is the status label published while the
+	// configured knowledge sources are read.
+	aiAgentPrepareKnowledgeTool = "prepare_knowledge"
+	// aiAgentPrepareKnowledgeWait bounds the start, not the ingestion: the
+	// prefetch and the guide delivery keep running after it.
+	aiAgentPrepareKnowledgeWait = 5 * time.Second
 )
 
 // aiAgentSpeakingIdle is how long the agent may stay silent before the status falls back from SPEAKING to LISTENING.
@@ -619,16 +626,8 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	// Step 4: wire the runtime and start the loops.
 	agent.roomAgent = roomAgent
 	agent.publisher = publisher
+	agent.prepareKnowledge()
 	agent.Start()
-
-	// The configured knowledge sources are read in the background once the agent
-	// runs, so the first knowledge call usually hits the cache. The agent context
-	// bounds the work, so a stop cancels it. A guide that only appears after the
-	// prefetch is delivered once, without forcing a spoken turn.
-	go func() {
-		registry.PrefetchKnowledge(agent.ctx, payload.RoomId)
-		agent.deliverKnowledgeGuide(agent.ctx)
-	}()
 
 	// The room connection dropping is not a graceful stop; make it one.
 	go func() {
@@ -637,6 +636,36 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	}()
 
 	return agent, nil
+}
+
+// prepareKnowledge warms the configured knowledge sources before the agent starts
+// listening, so a lesson reads its materials instead of connecting blindly. It
+// waits for the first usable document, the end of the prefetch, the timeout or
+// the stopping agent; the ingestion and the guide delivery continue either way.
+func (a *AIAgent) prepareKnowledge() {
+	ready := a.registry.KnowledgeReady()
+	if ready == nil {
+		return
+	}
+	a.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_CONNECTING, aiAgentPrepareKnowledgeTool)
+
+	// The agent context bounds the work, so a stop cancels it. A guide that only
+	// appears after the prefetch is delivered once, without forcing a turn.
+	prefetched := make(chan struct{})
+	go func() {
+		defer close(prefetched)
+		a.registry.PrefetchKnowledge(a.ctx, a.roomId)
+		a.deliverKnowledgeGuide(a.ctx)
+	}()
+
+	timer := time.NewTimer(aiAgentPrepareKnowledgeWait)
+	defer timer.Stop()
+	select {
+	case <-ready:
+	case <-prefetched:
+	case <-timer.C:
+	case <-a.ctx.Done():
+	}
 }
 
 // knowledgeSourceGuide returns the cached navigation guide when it is not

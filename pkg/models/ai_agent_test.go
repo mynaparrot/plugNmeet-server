@@ -15,6 +15,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"github.com/nats-io/nats.go/jetstream"
@@ -547,6 +548,74 @@ func TestCleanupRoomStateRemovesExternalMCPKeys(t *testing.T) {
 	}
 	if exists, err := rc.Exists(ctx, otherRoomKey).Result(); err != nil || exists != 1 {
 		t.Errorf("another room's key was removed (err %v)", err)
+	}
+}
+
+// TestChildSessionCleanupKeepsTheSharedKnowledge locks in that a 1-on-1 session
+// room drops only its own state: the documents and guides its parent room shares
+// survive the child cleanup and are removed with the parent room.
+func TestChildSessionCleanupKeepsTheSharedKnowledge(t *testing.T) {
+	rc := newAIAgentTestRedis(t)
+	model := newAIAgentTestModel(rc)
+	ctx := context.Background()
+
+	shared := []string{
+		aiAgentTestKey("parent-1", "kb:doc"),
+		aiAgentTestKey("parent-1", "kbmeta:doc"),
+	}
+	for _, key := range shared {
+		if err := rc.Set(ctx, key, "shared", time.Hour).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	childKey := aiAgentTestKey("child-a", "kb:doc")
+	if err := rc.Set(ctx, childKey, "child", time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	model.cleanupRoomState(ctx, "child-a")
+
+	if exists, err := rc.Exists(ctx, childKey).Result(); err != nil || exists != 0 {
+		t.Errorf("the child's own knowledge must be cleaned (err %v)", err)
+	}
+	for _, key := range shared {
+		if exists, err := rc.Exists(ctx, key).Result(); err != nil || exists != 1 {
+			t.Errorf("the parent's shared knowledge was removed with the child (err %v)", err)
+		}
+	}
+
+	model.cleanupRoomState(ctx, "parent-1")
+
+	for _, key := range shared {
+		if exists, err := rc.Exists(ctx, key).Result(); err != nil || exists != 0 {
+			t.Errorf("ending the parent room must remove %s (err %v)", key, err)
+		}
+	}
+}
+
+// TestBuildToolDependenciesScopesTheKnowledgeCache locks in that only the
+// knowledge cache follows a child session to its parent room: everything else of
+// the session stays scoped to the room the tool calls run in.
+func TestBuildToolDependenciesScopesTheKnowledgeCache(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	model := newAIAgentTestModel(newAIAgentTestRedis(t))
+	model.natsService = newOfflineNatsService()
+
+	if deps := model.BuildToolDependencies("room-1", "user-1", nil, log); deps.KnowledgeCacheRoomID != "room-1" {
+		t.Errorf("knowledge cache room = %q, want a standalone room to keep its own", deps.KnowledgeCacheRoomID)
+	}
+
+	meta := agentRoomMetadata(agentFeatures(true, modeControlled, controlledConfig("learner-1")))
+	meta.IsBreakoutRoom = true
+	meta.ParentRoomId = helpers.FormatBreakoutParentRoomRef("parent-1", 42)
+	model.natsService = newDelegateRoomNatsService(t, meta)
+
+	deps := model.BuildToolDependencies("child-a", "user-1", nil, log)
+	if deps.KnowledgeCacheRoomID != "parent-1" {
+		t.Errorf("knowledge cache room = %q, want the parent room", deps.KnowledgeCacheRoomID)
+	}
+	if deps.RoomID != "child-a" {
+		t.Errorf("session room = %q, want the child room", deps.RoomID)
 	}
 }
 

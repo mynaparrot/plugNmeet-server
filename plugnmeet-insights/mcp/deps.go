@@ -265,6 +265,12 @@ type ToolDependencies struct {
 	Whiteboard WhiteboardBackend
 	// Cache stores fetched knowledge documents; nil disables caching.
 	Cache CacheStore
+	// KnowledgeCacheRoomID is the Redis namespace of the fetched knowledge
+	// documents and their guides. A child session room points it at its parent,
+	// so every child reads the same cache, while the room id of the tool call
+	// keeps scoping the URL hook and the session's own allowed URLs. Empty uses
+	// the room of the call.
+	KnowledgeCacheRoomID string
 	// ImageTranscriber reads the scanned pages of a document and the knowledge
 	// images with the provider's vision model; nil leaves documents and images
 	// without transcription.

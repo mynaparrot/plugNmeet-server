@@ -38,6 +38,7 @@ type knowledgeLoader struct {
 	client     *http.Client
 	allowed    []string
 	cache      CacheStore
+	cacheRoom  string
 	hook       ExternalURLHookRunner
 	ttl        time.Duration
 	transcribe ImageTranscriber
@@ -48,6 +49,10 @@ type knowledgeLoader struct {
 	wait       time.Duration
 	jobTimeout time.Duration
 	sem        chan struct{}
+
+	// ready closes once the first source produced a usable document.
+	ready     chan struct{}
+	readyOnce sync.Once
 
 	mu   sync.Mutex
 	jobs map[string]*knowledgeJob
@@ -72,6 +77,7 @@ func newKnowledgeLoader(features *plugnmeet.InsightsAIAgentFeatures, deps ToolDe
 		client:     client,
 		allowed:    CleanAllowedKnowledgeURLs(features.GetAllowedKnowledgeUrls()),
 		cache:      deps.Cache,
+		cacheRoom:  deps.KnowledgeCacheRoomID,
 		hook:       deps.ExternalURLHook,
 		ttl:        knowledgeCacheTTL(features.GetKnowledgeCacheTtlSeconds()),
 		transcribe: deps.ImageTranscriber,
@@ -80,15 +86,30 @@ func newKnowledgeLoader(features *plugnmeet.InsightsAIAgentFeatures, deps ToolDe
 		wait:       knowledgePreparingWait,
 		jobTimeout: knowledgeJobTimeout,
 		sem:        make(chan struct{}, knowledgeJobConcurrency),
+		ready:      make(chan struct{}),
 		jobs:       map[string]*knowledgeJob{},
 	}
+}
+
+// markReady closes the ready channel once, after the first document became usable.
+func (l *knowledgeLoader) markReady() {
+	l.readyOnce.Do(func() { close(l.ready) })
+}
+
+// cacheRoomID returns the Redis namespace holding the documents and guides: the
+// parent room of a child session, or roomID when none is configured.
+func (l *knowledgeLoader) cacheRoomID(roomID string) string {
+	if l.cacheRoom != "" {
+		return l.cacheRoom
+	}
+	return roomID
 }
 
 // document returns the document of rawURL, waiting at most wait for a cold one.
 // It answers errKnowledgePreparing when the ingestion is still running; the job
 // itself keeps going in the background.
 func (l *knowledgeLoader) document(ctx context.Context, roomID, rawURL string) (*cachedDocument, error) {
-	if doc := cachedKnowledgeDocument(ctx, l.cache, roomID, rawURL); doc != nil {
+	if doc := cachedKnowledgeDocument(ctx, l.cache, l.cacheRoomID(roomID), rawURL); doc != nil {
 		return doc, nil
 	}
 
@@ -189,7 +210,7 @@ func (l *knowledgeLoader) start(ctx context.Context, roomID, rawURL string) *kno
 func (l *knowledgeLoader) cachedGuides(ctx context.Context, roomID string) string {
 	sources := make([]knowledgeSourceGuide, 0, len(l.allowed))
 	for _, rawURL := range l.allowed {
-		if guide := cachedKnowledgeGuide(ctx, l.cache, roomID, rawURL); guide != nil {
+		if guide := cachedKnowledgeGuide(ctx, l.cache, l.cacheRoomID(roomID), rawURL); guide != nil {
 			sources = append(sources, knowledgeSourceGuide{URL: rawURL, Guide: guide})
 		}
 	}
@@ -206,10 +227,11 @@ func (l *knowledgeLoader) ingest(ctx context.Context, roomID, rawURL string) (*c
 		return nil, ctx.Err()
 	}
 
-	doc, err := fetchKnowledgeDocument(ctx, l.guard, l.client, l.allowed, l.cache, l.hook, roomID, rawURL, l.ttl, l.transcribe)
+	doc, err := fetchKnowledgeDocument(ctx, l.guard, l.client, l.allowed, l.cache, l.hook, l.cacheRoomID(roomID), roomID, rawURL, l.ttl, l.transcribe)
 	if err != nil {
 		return nil, err
 	}
+	l.markReady()
 	l.ensureGuide(ctx, roomID, rawURL, doc)
 	return doc, nil
 }
@@ -221,7 +243,7 @@ func (l *knowledgeLoader) ensureGuide(ctx context.Context, roomID, rawURL string
 	if l.digest == nil || l.cache == nil || doc == nil {
 		return
 	}
-	if cachedKnowledgeGuide(ctx, l.cache, roomID, rawURL) != nil {
+	if cachedKnowledgeGuide(ctx, l.cache, l.cacheRoomID(roomID), rawURL) != nil {
 		return
 	}
 
@@ -242,7 +264,7 @@ func (l *knowledgeLoader) ensureGuide(ctx context.Context, roomID, rawURL string
 		return
 	}
 
-	cacheKnowledgeGuide(ctx, l.cache, roomID, rawURL, guide, l.ttl)
+	cacheKnowledgeGuide(ctx, l.cache, l.cacheRoomID(roomID), rawURL, guide, l.ttl)
 	log.WithFields(logrus.Fields{"topics": len(guide.Topics), "page_hints": len(guide.PageHints)}).
 		Debug("ai agent knowledge guide cached")
 }

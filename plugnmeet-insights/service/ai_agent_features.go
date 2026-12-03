@@ -683,6 +683,65 @@ func PrepareRoomExternalMCP(ctx context.Context, store *insightsstore.Store, hoo
 	mcp.WarmRoomExternalMCP(ctx, store, roomId, servers, agentFeatures.GetMaxSessionSeconds(), log, mcp.NewExternalURLHookRunner(hooksCfg, log))
 }
 
+// PrefetchRoomKnowledge caches the room's approved knowledge sources in the background, before any session exists.
+func PrefetchRoomKnowledge(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, hooksCfg *hooks.Config, roomId, parentRoomId string, log *logrus.Entry, features *plugnmeet.InsightsAIAgentFeatures) {
+	if store == nil || roomId == "" || features == nil {
+		return
+	}
+	if !features.GetAllowWebFetch() || len(features.GetAllowedKnowledgeUrls()) == 0 {
+		return
+	}
+
+	cacheRoomId := roomId
+	if parentRoomId != "" {
+		cacheRoomId = parentRoomId
+	}
+	deps := mcp.ToolDependencies{
+		Cache:                store,
+		RoomID:               roomId,
+		KnowledgeCacheRoomID: cacheRoomId,
+		ExternalURLHook:      mcp.NewExternalURLHookRunner(hooksCfg, log),
+		Logger:               log,
+	}
+	// The guide of a source is written by the room's text model, so the prefetch
+	// uses the room's provider when it resolves; the documents are read either way.
+	if provider := knowledgePrefetchProvider(ctx, insightsCfg, store, roomId, parentRoomId, log); provider != nil {
+		deps.ImageTranscriber = KnowledgeImageTranscriber(provider)
+		deps.TextDigester = KnowledgeTextDigester(provider)
+	}
+
+	mcp.PrefetchKnowledgeSources(ctx, features, deps)
+}
+
+// knowledgePrefetchProvider resolves the room's provider for the knowledge
+// prefetch. It returns nil when the room has no usable provider: the sources are
+// then read without guides or image transcription.
+func knowledgePrefetchProvider(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, parentRoomId string, log *logrus.Entry) insights.Provider {
+	account, serviceConfig, _, err := ResolveAIAgentProvider(ctx, insightsCfg, store, roomId, parentRoomId, log)
+	if err != nil {
+		log.WithError(err).WithField("room_id", roomId).Debug("the knowledge prefetch runs without a provider")
+		return nil
+	}
+	if account == nil || serviceConfig == nil {
+		return nil
+	}
+
+	provider, err := NewProvider(&ProviderArgs{
+		Ctx:             ctx,
+		ProviderType:    serviceConfig.Provider,
+		ProviderAccount: account,
+		ServiceConfig:   serviceConfig,
+		Logger:          log,
+		RDS:             store.GetRedisClient(),
+	})
+	if err != nil {
+		log.WithError(err).WithField("room_id", roomId).Debug("the knowledge prefetch runs without a provider")
+		return nil
+	}
+
+	return provider
+}
+
 // IsOneOnOneAIAgentRoom reports whether the voice agent may run in this room.
 // Every AI session runs inside its own 1-on-1 breakout room, so a group room and
 // the parent lobby of per-user sessions are never session rooms.

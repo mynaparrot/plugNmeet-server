@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -383,6 +384,174 @@ func TestKnowledgeToolReportsReadyStatus(t *testing.T) {
 	}
 	if !strings.Contains(out.Content, "parts of a whole") || !strings.Contains(out.Content, untrustedDocumentHeader) {
 		t.Errorf("the excerpt is missing from the framed content: %s", out.Content)
+	}
+}
+
+func TestKnowledgeReadyClosesBeforeTheGuideFinishes(t *testing.T) {
+	blocked := make(chan struct{})
+	digester := TextDigester(func(context.Context, string) (string, error) {
+		<-blocked
+		return digestTestAnswer, nil
+	})
+	cache := &fakeCache{}
+	reg := BuildRoomToolRegistry(fullFeatures(), digestTextDeps(t, cache, digester))
+
+	prefetched := make(chan struct{})
+	go func() {
+		defer close(prefetched)
+		reg.PrefetchKnowledge(context.Background(), "room-1")
+	}()
+
+	select {
+	case <-reg.KnowledgeReady():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the ready signal must close once the first document is usable")
+	}
+	if _, found, _ := cache.GetAIKnowledgeDocument(context.Background(), "room-1", "https://docs.example.com/"); !found {
+		t.Error("the ready signal must only close after the document is cached")
+	}
+
+	close(blocked)
+	<-prefetched
+}
+
+func TestKnowledgeReadyIsNilWithoutSources(t *testing.T) {
+	features := fullFeatures()
+	features.AllowedKnowledgeUrls = nil
+
+	if ready := BuildRoomToolRegistry(features, testDeps()).KnowledgeReady(); ready != nil {
+		t.Error("a room without knowledge sources must not publish a ready signal")
+	}
+}
+
+// TestKnowledgeCacheIsSharedThroughTheParentNamespace locks in that a child
+// session stores its documents in its parent room's namespace, so a sibling
+// session reads them without fetching again, while the URL hook stays scoped to
+// the actual session room.
+func TestKnowledgeCacheIsSharedThroughTheParentNamespace(t *testing.T) {
+	stubResolvedHosts(t, []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil)
+
+	const pageURL = "https://docs.example.com/kb/shared"
+	argsJSON := fmt.Sprintf(`{"url":%q}`, pageURL)
+	cache := &fakeCache{}
+	var dialed atomic.Int32
+	hookRooms := make([]string, 0, 1)
+	childDeps := func(roomID string) ToolDependencies {
+		deps := testDeps()
+		deps.Cache = cache
+		deps.RoomID = roomID
+		deps.KnowledgeCacheRoomID = "parent-1"
+		deps.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			dialed.Add(1)
+			return knowledgeTextResponse(req, "Fractions show parts of a whole."), nil
+		})}
+		return deps
+	}
+
+	first := childDeps("child-a")
+	first.ExternalURLHook = func(_ context.Context, req *hooks.ExternalUrlHookData) (*hooks.ExternalUrlHookData, error) {
+		hookRooms = append(hookRooms, req.RoomId)
+		return nil, nil
+	}
+	call := func(exec *Executor, roomID string) knowledgeResult {
+		t.Helper()
+		return parseKnowledgeResult(t, exec.Execute(context.Background(), ToolCall{
+			CallID:    "call-1",
+			RoomID:    roomID,
+			SessionID: "s1",
+			ToolName:  ToolFetchExternalKnowledge,
+			ArgsJSON:  argsJSON,
+		}))
+	}
+
+	if out := call(NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), first)}), "child-a"); out.Status != knowledgeStatusReady {
+		t.Fatalf("status = %q, want ready", out.Status)
+	}
+
+	if _, found, _ := cache.GetAIKnowledgeDocument(context.Background(), "parent-1", pageURL); !found {
+		t.Error("the document must be cached in the parent room's namespace")
+	}
+	if _, found, _ := cache.GetAIKnowledgeDocument(context.Background(), "child-a", pageURL); found {
+		t.Error("the document must not be copied into the child room's namespace")
+	}
+	if len(hookRooms) != 1 || hookRooms[0] != "child-a" {
+		t.Errorf("hook rooms = %v, want the session room child-a", hookRooms)
+	}
+
+	// The sibling session reads the parent's document without dialling.
+	sibling := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), childDeps("child-b"))})
+	if out := call(sibling, "child-b"); out.Status != knowledgeStatusReady {
+		t.Fatalf("the sibling status = %q, want ready", out.Status)
+	}
+	if got := dialed.Load(); got != 1 {
+		t.Errorf("dialled %d times, want the shared cache to answer the sibling session", got)
+	}
+}
+
+// TestKnowledgeCacheDoesNotBypassTheChildAllowedURLs locks in that sharing the
+// parent's cache never widens what a child session may read.
+func TestKnowledgeCacheDoesNotBypassTheChildAllowedURLs(t *testing.T) {
+	const pageURL = "https://docs.example.com/kb/parent-only"
+	cache := &fakeCache{}
+	cacheKnowledgeDocument(context.Background(), cache, "parent-1", pageURL, &cachedDocument{URL: pageURL, Text: "A part of a whole."}, time.Hour)
+
+	deps := testDeps()
+	deps.Cache = cache
+	deps.RoomID = "child-a"
+	deps.KnowledgeCacheRoomID = "parent-1"
+	deps.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("a shared document must not be fetched outside the child's allowed urls")
+		return nil, errors.New("no dial expected")
+	})}
+	childFeatures := fullFeatures()
+	childFeatures.AllowedKnowledgeUrls = []string{"https://other.example.com/"}
+	exec := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(childFeatures, deps)})
+
+	res := exec.Execute(context.Background(), ToolCall{
+		CallID:    "call-1",
+		RoomID:    "child-a",
+		SessionID: "s1",
+		ToolName:  ToolFetchExternalKnowledge,
+		ArgsJSON:  fmt.Sprintf(`{"url":%q}`, pageURL),
+	})
+	if !res.IsError {
+		t.Fatalf("a url outside the child's allowed list must fail: %s", res.OutputJSON)
+	}
+	if !strings.Contains(res.OutputJSON, errKnowledgeURLBlocked.Error()) {
+		t.Errorf("result = %s, want the blocked url error", res.OutputJSON)
+	}
+}
+
+// TestPrefetchKnowledgeSourcesWarmsWithoutARegistry locks in the room-ready
+// prewarm: the approved sources are read with no registry, provider session or
+// browser delegate behind them.
+func TestPrefetchKnowledgeSourcesWarmsWithoutARegistry(t *testing.T) {
+	stubResolvedHosts(t, []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil)
+
+	const roomURL = "https://docs.example.com/"
+	var dialed atomic.Int32
+	cache := &fakeCache{}
+	deps := testDeps()
+	deps.Cache = cache
+	deps.RoomID = "parent-1"
+	deps.KnowledgeCacheRoomID = "parent-1"
+	deps.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		dialed.Add(1)
+		return knowledgeTextResponse(req, "Fractions show parts of a whole."), nil
+	})}
+
+	PrefetchKnowledgeSources(context.Background(), fullFeatures(), deps)
+
+	if _, found, _ := cache.GetAIKnowledgeDocument(context.Background(), "parent-1", roomURL); !found {
+		t.Error("the room-ready prefetch must cache the approved source")
+	}
+
+	// A room without approved sources reads nothing.
+	bare := fullFeatures()
+	bare.AllowedKnowledgeUrls = nil
+	PrefetchKnowledgeSources(context.Background(), bare, deps)
+	if got := dialed.Load(); got != 1 {
+		t.Errorf("dialled %d times, want a room without sources to read nothing", got)
 	}
 }
 

@@ -335,7 +335,7 @@ func TestFetchKnowledgeDocumentUsesHookTargetURL(t *testing.T) {
 		return &hooks.ExternalUrlHookData{Action: hooks.ExternalUrlHookActionAllowFetch, TargetUrl: proxyURL}, nil
 	}
 
-	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, &fakeCache{}, hook, "room-1", pageURL, time.Hour, nil)
+	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, &fakeCache{}, hook, "room-1", "room-1", pageURL, time.Hour, nil)
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 		hook := func(context.Context, *hooks.ExternalUrlHookData) (*hooks.ExternalUrlHookData, error) {
 			return nil, errors.New("not on the approved list")
 		}
-		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, hook, "room-1", pageURL, time.Hour, nil); !errors.Is(err, errKnowledgeURLBlocked) {
+		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, hook, "room-1", "room-1", pageURL, time.Hour, nil); !errors.Is(err, errKnowledgeURLBlocked) {
 			t.Fatalf("err = %v, want errKnowledgeURLBlocked", err)
 		}
 	})
@@ -440,7 +440,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", pageURL, time.Hour, nil); !errors.Is(err, errKnowledgeFetchFailed) {
+		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil); !errors.Is(err, errKnowledgeFetchFailed) {
 			t.Fatalf("err = %v, want errKnowledgeFetchFailed", err)
 		}
 	})
@@ -455,7 +455,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", pageURL, time.Hour, nil)
+		doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil)
 		if err != nil {
 			t.Fatalf("text bytes must be served as text: %v", err)
 		}
@@ -484,7 +484,7 @@ func TestFetchKnowledgeDocumentRejectsOversizedDocument(t *testing.T) {
 	})}
 
 	const pageURL = "https://docs.example.com/kb/huge.pdf"
-	_, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", pageURL, time.Hour, nil)
+	_, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil)
 	if !errors.Is(err, errKnowledgeDocumentTooLarge) {
 		t.Fatalf("err = %v, want errKnowledgeDocumentTooLarge", err)
 	}

@@ -120,7 +120,7 @@ func registerKnowledgeTools(reg *Registry, features *plugnmeet.InsightsAIAgentFe
 				"truncated": doc.Truncated,
 			}
 			// The guide stays separate from the untrusted source content.
-			if guide := cachedKnowledgeGuide(ctx, loader.cache, call.RoomID, rawURL); guide != nil {
+			if guide := cachedKnowledgeGuide(ctx, loader.cache, loader.cacheRoomID(call.RoomID), rawURL); guide != nil {
 				out["source_guide"] = sanitizeKnowledgeGuide(guide)
 			}
 
@@ -175,8 +175,11 @@ func addKnowledgePageMetadata(out map[string]any, doc *cachedDocument) {
 	}
 }
 
-func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Client, allowed []string, cache CacheStore, hook ExternalURLHookRunner, roomID, rawURL string, ttl time.Duration, transcribe ImageTranscriber) (*cachedDocument, error) {
-	if doc := cachedKnowledgeDocument(ctx, cache, roomID, rawURL); doc != nil {
+// fetchKnowledgeDocument returns the document of rawURL. The cache lives in
+// cacheRoomID, which a child session shares with its parent room, while roomID
+// stays the room the URL hook and the allowed prefixes are scoped to.
+func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Client, allowed []string, cache CacheStore, hook ExternalURLHookRunner, cacheRoomID, roomID, rawURL string, ttl time.Duration, transcribe ImageTranscriber) (*cachedDocument, error) {
+	if doc := cachedKnowledgeDocument(ctx, cache, cacheRoomID, rawURL); doc != nil {
 		return doc, nil
 	}
 
@@ -210,7 +213,7 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 	if provideContent {
 		text, truncated := knowledgeText(content, mimeType)
 		doc := &cachedDocument{URL: rawURL, Text: text, Truncated: truncated, FetchedAt: time.Now().UTC()}
-		cacheKnowledgeDocument(ctx, cache, roomID, rawURL, doc, ttl)
+		cacheKnowledgeDocument(ctx, cache, cacheRoomID, rawURL, doc, ttl)
 		return doc, nil
 	}
 
@@ -264,7 +267,7 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 	// fetched it through a proxy, so the cache and the citation match.
 	doc.URL = rawURL
 	doc.FetchedAt = time.Now().UTC()
-	cacheKnowledgeDocument(ctx, cache, roomID, rawURL, doc, ttl)
+	cacheKnowledgeDocument(ctx, cache, cacheRoomID, rawURL, doc, ttl)
 	return doc, nil
 }
 
