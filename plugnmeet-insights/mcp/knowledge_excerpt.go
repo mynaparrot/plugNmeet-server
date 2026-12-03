@@ -3,6 +3,7 @@ package mcp
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -104,6 +105,20 @@ func selectKnowledgePage(doc *cachedDocument, page int) (string, bool) {
 		return strings.TrimSpace(doc.Text[marker[0]:end]), true
 	}
 	return "", false
+}
+
+// extractMatchedPages returns the page numbers of the markers in excerpt, so
+// the model can jump straight to the pages that matched its query.
+func extractMatchedPages(excerpt string) []int {
+	var pages []int
+	for _, marker := range reKnowledgePageMarker.FindAllStringSubmatch(excerpt, -1) {
+		number, err := strconv.Atoi(marker[1])
+		if err != nil || number < 1 || slices.Contains(pages, number) {
+			continue
+		}
+		pages = append(pages, number)
+	}
+	return pages
 }
 
 // knowledgePageUnavailable explains why a requested page cannot be served.

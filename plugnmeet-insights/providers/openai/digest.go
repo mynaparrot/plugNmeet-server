@@ -14,15 +14,15 @@ import (
 var _ insights.TextDigestProvider = (*OpenAIProvider)(nil)
 
 // DigestText builds the navigation guide of one document in JSON mode.
-func (p *OpenAIProvider) DigestText(ctx context.Context, text string) (string, error) {
+func (p *OpenAIProvider) DigestText(ctx context.Context, text string) (string, uint32, uint32, error) {
 	return digestText(ctx, p.openAiClient, p.service, text)
 }
 
 // digestText sends the shared guide instruction with the document text and
 // returns the raw JSON answer, which the knowledge tools sanitize.
-func digestText(ctx context.Context, client sdk.Client, service *insights.ServiceConfig, text string) (string, error) {
+func digestText(ctx context.Context, client sdk.Client, service *insights.ServiceConfig, text string) (string, uint32, uint32, error) {
 	if strings.TrimSpace(text) == "" {
-		return "", fmt.Errorf("the text is empty")
+		return "", 0, 0, fmt.Errorf("the text is empty")
 	}
 
 	resp, err := client.Chat.Completions.New(ctx, sdk.ChatCompletionNewParams{
@@ -38,15 +38,15 @@ func digestText(ctx context.Context, client sdk.Client, service *insights.Servic
 		},
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to execute text digest request: %w", err)
+		return "", 0, 0, fmt.Errorf("failed to execute text digest request: %w", err)
 	}
 	if len(resp.Choices) == 0 {
-		return "", fmt.Errorf("no text digest content found in response")
+		return "", 0, 0, fmt.Errorf("no text digest content found in response")
 	}
 
 	content := strings.TrimSpace(resp.Choices[0].Message.Content)
 	if content == "" {
-		return "", fmt.Errorf("empty text digest content in response")
+		return "", 0, 0, fmt.Errorf("empty text digest content in response")
 	}
-	return content, nil
+	return content, uint32(resp.Usage.PromptTokens), uint32(resp.Usage.CompletionTokens), nil
 }

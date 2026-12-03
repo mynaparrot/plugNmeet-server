@@ -33,19 +33,10 @@ func (m *ArtifactModel) CreateAIAgentSessionSummaryArtifact(roomTableId uint64, 
 	// Breakout session artifacts are owned by the parent room, exactly like the
 	// meeting summary usage artifact. Resolve the owner before building the file
 	// path so both the summary and its usage live under the parent room.
-	ownerRoomId, ownerRoomSid, ownerTableId := roomId, roomSid, roomTableId
-	isBreakout := roomInfo.IsBreakoutRoom != 0
-	if isBreakout {
-		parentRoomId, parentTableId, perr := helpers.ParseBreakoutParentRoomRef(roomInfo.ParentRoomID)
-		if perr != nil {
-			log.WithError(perr).Error("failed to parse the parent room reference, keeping the ai agent artifacts in the breakout room")
-			isBreakout = false
-		} else if parentInfo, perr := m.ds.GetRoomInfoByTableId(parentTableId); perr != nil || parentInfo == nil || parentInfo.RoomId != parentRoomId {
-			log.WithError(perr).Error("failed to resolve the parent room, keeping the ai agent artifacts in the breakout room")
-			isBreakout = false
-		} else {
-			ownerRoomId, ownerRoomSid, ownerTableId = parentInfo.RoomId, parentInfo.Sid, parentInfo.ID
-		}
+	ownerRoomId, ownerRoomSid, ownerTableId, isBreakout, oerr := m.resolveAIAgentArtifactOwner(roomInfo, roomId, roomSid, roomTableId)
+	if oerr != nil {
+		log.WithError(oerr).Error("failed to resolve the parent room, keeping the ai agent artifacts in the breakout room")
+		ownerRoomId, ownerRoomSid, ownerTableId, isBreakout = roomId, roomSid, roomTableId, false
 	}
 
 	// the written JSON and the returned summary both carry the separated usage
@@ -102,6 +93,55 @@ func (m *ArtifactModel) CreateAIAgentSessionSummaryArtifact(roomTableId uint64, 
 	}
 
 	return fileArtifact, nil
+}
+
+// CreateAIAgentTokenUsageArtifact records the tokens a room spent before any
+// learner session existed, without an empty session summary artifact.
+func (m *ArtifactModel) CreateAIAgentTokenUsageArtifact(roomTableId uint64, roomId, roomSid string, telemetry *insightsstore.AIAgentSessionTelemetry, log *logrus.Entry) error {
+	log = log.WithField("method", "CreateAIAgentTokenUsageArtifact")
+	roomInfo, err := m.ds.GetRoomInfoByTableId(roomTableId)
+	if err != nil {
+		return fmt.Errorf("failed to get room info for room %d: %w", roomTableId, err)
+	}
+	if roomInfo == nil {
+		return fmt.Errorf("room not found for room %d", roomTableId)
+	}
+
+	ownerRoomId, ownerRoomSid, ownerTableId, isBreakout, oerr := m.resolveAIAgentArtifactOwner(roomInfo, roomId, roomSid, roomTableId)
+	if oerr != nil {
+		log.WithError(oerr).Error("failed to resolve the parent room, keeping the ai agent artifacts in the breakout room")
+		ownerRoomId, ownerRoomSid, ownerTableId, isBreakout = roomId, roomSid, roomTableId, false
+	}
+
+	usageMetadata := insightsservice.BuildAIAgentUsageMetadata(m.app.Insights, telemetry, 0, 0, "", nil, log)
+	m.setUsageArtifactProvenance(usageMetadata, roomInfo.ID, isBreakout)
+	if _, err := m.createAndSaveArtifact(ownerRoomId, ownerRoomSid, ownerTableId, plugnmeet.RoomArtifactType_AI_AGENT_USAGE, usageMetadata, true, log); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// resolveAIAgentArtifactOwner moves the artifacts of a breakout session to its
+// parent room. Without a breakout session the room owns them itself.
+func (m *ArtifactModel) resolveAIAgentArtifactOwner(roomInfo *dbmodels.RoomInfo, roomId, roomSid string, roomTableId uint64) (string, string, uint64, bool, error) {
+	if roomInfo.IsBreakoutRoom == 0 {
+		return roomId, roomSid, roomTableId, false, nil
+	}
+
+	parentRoomId, parentTableId, err := helpers.ParseBreakoutParentRoomRef(roomInfo.ParentRoomID)
+	if err != nil {
+		return roomId, roomSid, roomTableId, false, err
+	}
+	parentInfo, err := m.ds.GetRoomInfoByTableId(parentTableId)
+	if err != nil {
+		return roomId, roomSid, roomTableId, false, err
+	}
+	if parentInfo == nil || parentInfo.RoomId != parentRoomId {
+		return roomId, roomSid, roomTableId, false, fmt.Errorf("parent room %q of %q not found", parentRoomId, roomId)
+	}
+
+	return parentInfo.RoomId, parentInfo.Sid, parentInfo.ID, true, nil
 }
 
 // EstimateAIAgentLiveCost prices a running session exactly like its summary

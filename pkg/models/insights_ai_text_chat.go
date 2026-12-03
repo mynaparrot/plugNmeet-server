@@ -79,7 +79,7 @@ func (s *InsightsModel) AITextChatRequest(roomId, userId, prompt, streamId strin
 	if !isEphemeral && requestFrom == plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT {
 		userInfo, _ := s.natsService.GetUserInfo(roomId, userId)
 		if s.shouldAttachAdminTools(requestFrom, isEphemeral, userInfo) {
-			toolRunner = s.adminTextChatToolRunner(ctx, roomId, userId, provider, logger)
+			toolRunner = s.adminTextChatToolRunner(ctx, roomId, userId, provider, service, logger)
 		}
 	}
 
@@ -155,16 +155,27 @@ func (s *InsightsModel) shouldAttachAdminTools(requestFrom plugnmeet.InsightsAIR
 // adminTextChatToolRunner builds the tool set of an administrator's AI text chat
 // session: the room, whiteboard, notepad, poll, breakout, insights and external
 // MCP tools, with the browser side reaching the administrator's own client.
-func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, userId string, provider insights.Provider, logger *logrus.Entry) *insights.AITextChatToolRunner {
+func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, userId string, provider insights.Provider, serviceConfig *insights.ServiceConfig, logger *logrus.Entry) *insights.AITextChatToolRunner {
 	if s.aiAgentModel == nil {
 		return nil
 	}
 	deps := s.BuildToolDependencies(roomId, userId, logger)
 	// The knowledge tools read scanned pages and images with the chat provider's
 	// vision model, and build the source guides with its text model; nil leaves
-	// them without transcription or guides.
-	deps.ImageTranscriber = insightsservice.KnowledgeImageTranscriber(provider)
-	deps.TextDigester = insightsservice.KnowledgeTextDigester(provider)
+	// them without transcription or guides. Their tokens belong to the summarize
+	// role, which the chat service prices at the summarize model rate.
+	recordKnowledgeTokens := func(promptTokens, completionTokens uint32) {
+		summarizeModel := "default"
+		if serviceConfig != nil {
+			summarizeModel = strings.TrimSpace(serviceConfig.GetOptionsString("summarize_model", "default"))
+		}
+		// The sub-page ingestion runs detached from the chat stream: it may finish
+		// after the HTTP request is gone, so the booking must not inherit its
+		// cancellation.
+		s.recordAITextChatUsageAndCost(context.WithoutCancel(ctx), roomId, userId, insights.AITaskTypeSummarize, summarizeModel, promptTokens, completionTokens, promptTokens+completionTokens)
+	}
+	deps.ImageTranscriber = insightsservice.KnowledgeImageTranscriber(provider, recordKnowledgeTokens)
+	deps.TextDigester = insightsservice.KnowledgeTextDigester(provider, recordKnowledgeTokens)
 	// The external servers are discovered when the chat is configured; this only
 	// warms what is still missing, so a request never waits on a remote server.
 	mcp.EnsureRoomExternalMCP(ctx, s.redisService.Store, roomId, nil, 0, logger, deps.ExternalURLHook)

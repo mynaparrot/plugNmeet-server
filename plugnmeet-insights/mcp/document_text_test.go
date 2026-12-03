@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -595,10 +596,10 @@ func TestRescueDocumentPagesKeepsShortPageText(t *testing.T) {
 
 func TestRescueDocumentPagesStopsAtVisionLimit(t *testing.T) {
 	pages := make([]string, maxVisionPages+2)
-	var rendered int
+	var rendered atomic.Int32
 
 	render := func(_ context.Context, _ int) ([]byte, error) {
-		rendered++
+		rendered.Add(1)
 		return []byte("png"), nil
 	}
 	transcribe := func(_ context.Context, _ []byte, _ string) (string, error) {
@@ -608,8 +609,8 @@ func TestRescueDocumentPagesStopsAtVisionLimit(t *testing.T) {
 	rescued, ocr := rescueDocumentPages(context.Background(), pages, transcribe,
 		func(int) bool { return true }, render)
 
-	if ocr != maxVisionPages || rendered != maxVisionPages {
-		t.Errorf("ocr pages = %d rendered = %d, want the limit of %d", ocr, rendered, maxVisionPages)
+	if got := int(rendered.Load()); ocr != maxVisionPages || got != maxVisionPages {
+		t.Errorf("ocr pages = %d rendered = %d, want the limit of %d", ocr, got, maxVisionPages)
 	}
 	for i := 0; i < maxVisionPages; i++ {
 		if rescued[i] != "transcribed text" {
@@ -619,6 +620,62 @@ func TestRescueDocumentPagesStopsAtVisionLimit(t *testing.T) {
 	for i := maxVisionPages; i < len(rescued); i++ {
 		if rescued[i] != documentVisionPageSkipped {
 			t.Errorf("page %d = %q, want the limit marker", i+1, rescued[i])
+		}
+	}
+}
+
+// TestRescueDocumentPagesTranscribesConcurrently checks that scanned pages reach
+// vision in parallel, up to documentVisionConcurrency, and that the page order of
+// the result never depends on the completion order.
+func TestRescueDocumentPagesTranscribesConcurrently(t *testing.T) {
+	pages := make([]string, documentVisionConcurrency*2)
+	var inFlight, peak atomic.Int32
+
+	arrived := make(chan struct{}, len(pages))
+	release := make(chan struct{})
+
+	transcribe := func(_ context.Context, image []byte, _ string) (string, error) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			if p := peak.Load(); n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		arrived <- struct{}{}
+		<-release
+		return string(image), nil
+	}
+	render := func(_ context.Context, page int) ([]byte, error) {
+		return []byte("page " + strconv.Itoa(page)), nil
+	}
+
+	// Open the gate once a full batch is in flight, or when nothing else comes.
+	go func() {
+		timeout := time.After(5 * time.Second)
+		for i := 0; i < documentVisionConcurrency; i++ {
+			select {
+			case <-arrived:
+			case <-timeout:
+				close(release)
+				return
+			}
+		}
+		close(release)
+	}()
+
+	rescued, ocr := rescueDocumentPages(context.Background(), pages, transcribe,
+		func(int) bool { return true }, render)
+
+	if got := int(peak.Load()); got != documentVisionConcurrency {
+		t.Errorf("peak concurrent transcriptions = %d, want %d", got, documentVisionConcurrency)
+	}
+	if ocr != len(pages) {
+		t.Errorf("ocr pages = %d, want %d", ocr, len(pages))
+	}
+	for i := range rescued {
+		if want := "page " + strconv.Itoa(i+1); rescued[i] != want {
+			t.Errorf("page %d = %q, want %q", i+1, rescued[i], want)
 		}
 	}
 }

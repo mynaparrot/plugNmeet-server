@@ -53,6 +53,21 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 		return nil
 	}
 
+	// A lobby room where only the knowledge prefetch ran has no learner session,
+	// so it must not receive an empty session summary: its tokens become a usage artifact of their own.
+	hasSession := telemetry != nil && (telemetry.SessionID != "" || telemetry.StartedAt > 0 || telemetry.TurnsCount > 0 ||
+		telemetry.InputTokens > 0 || telemetry.OutputTokens > 0 || telemetry.AudioMillis > 0 || len(progressMap) > 0)
+	if !hasSession {
+		if m.artifactModel != nil && roomTableId > 0 && (telemetry.SummaryInputTokens > 0 || telemetry.SummaryOutputTokens > 0) {
+			if err := m.artifactModel.CreateAIAgentTokenUsageArtifact(roomTableId, roomId, roomSid, telemetry, m.logger); err != nil {
+				log.WithError(err).Error("failed to create the ai agent token usage artifact")
+			}
+		}
+		m.redisService.DeleteAIAgentSessionData(cleanupCtx, roomId)
+		m.cleanupRoomState(cleanupCtx, roomId)
+		return nil
+	}
+
 	quizzes := collectQuizEvaluation(cleanupCtx, m.redisService, roomId)
 	summary := insightsservice.BuildDeterministicSessionSummary(roomId, roomSid, telemetry, insightsservice.SortedProgressEntries(progressMap), quizzes)
 
@@ -75,9 +90,8 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 	return summary
 }
 
-// aiAgentSessionLearner resolves the participant of a 1-on-1 AI session. The
-// telemetry comes first: it is flushed while the agent runs, so the identity
-// survives a participant leaving or a session restart.
+// aiAgentSessionLearner resolves the participant of a 1-on-1 AI session. The telemetry comes first:
+// it is flushed while the agent runs, so the identity survives a participant leaving or a session restart.
 func (m *AIAgentModel) aiAgentSessionLearner(ctx context.Context, roomId string, telemetry *insightsstore.AIAgentSessionTelemetry) *plugnmeet.RoomArtifactUserInfo {
 	info := &plugnmeet.RoomArtifactUserInfo{}
 	if telemetry != nil {

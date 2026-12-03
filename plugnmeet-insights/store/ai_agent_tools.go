@@ -24,6 +24,15 @@ func AiAgentKnowledgeMetadataCacheKey(roomId, rawURL string) string {
 	return knowledgeCacheKey(roomId, "kbmeta", rawURL)
 }
 
+// AiAgentKnowledgeJobKey locks the room's knowledge job. A child session room
+// points it at its parent.
+func AiAgentKnowledgeJobKey(roomId string) string {
+	return fmt.Sprintf("%s:%s:kbjob", AiAgentRedisKey, roomId)
+}
+
+// aiKnowledgeJobReleaseScript drops the lock only while the caller still owns it.
+var aiKnowledgeJobReleaseScript = redis.NewScript(`if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) else return 0 end`)
+
 func knowledgeCacheKey(roomId, kind, rawURL string) string {
 	sum := sha256.Sum256([]byte(rawURL))
 	return fmt.Sprintf("%s:%s:%s:%s", AiAgentRedisKey, roomId, kind, hex.EncodeToString(sum[:]))
@@ -181,6 +190,29 @@ func (s *Store) GetAIKnowledgeMetadata(ctx context.Context, roomId, rawURL strin
 // SetAIKnowledgeMetadata caches the navigation guide of one knowledge document with the same TTL as its text.
 func (s *Store) SetAIKnowledgeMetadata(ctx context.Context, roomId, rawURL, value string, ttl time.Duration) error {
 	return s.rc.Set(ctx, AiAgentKnowledgeMetadataCacheKey(roomId, rawURL), value, s.resolveTTL(ttl)).Err()
+}
+
+// AcquireAIKnowledgeJobLock claims the room's knowledge job lock for ownerToken.
+func (s *Store) AcquireAIKnowledgeJobLock(ctx context.Context, roomId, ownerToken string, ttl time.Duration) (bool, error) {
+	return s.rc.SetNX(ctx, AiAgentKnowledgeJobKey(roomId), ownerToken, s.resolveTTL(ttl)).Result()
+}
+
+// ReleaseAIKnowledgeJobLock drops the lock only when ownerToken still holds it.
+func (s *Store) ReleaseAIKnowledgeJobLock(ctx context.Context, roomId, ownerToken string) error {
+	err := aiKnowledgeJobReleaseScript.Run(ctx, s.rc, []string{AiAgentKnowledgeJobKey(roomId)}, ownerToken).Err()
+	if errors.Is(err, redis.Nil) {
+		return nil
+	}
+	return err
+}
+
+// IsAIKnowledgeJobRunning reports whether a knowledge job holds the room's lock.
+func (s *Store) IsAIKnowledgeJobRunning(ctx context.Context, roomId string) (bool, error) {
+	count, err := s.rc.Exists(ctx, AiAgentKnowledgeJobKey(roomId)).Result()
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // SaveAIQuizMetadata stores the answer key of a quiz next to its poll. It

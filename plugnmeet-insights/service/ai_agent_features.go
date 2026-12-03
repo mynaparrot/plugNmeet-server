@@ -705,9 +705,17 @@ func PrefetchRoomKnowledge(ctx context.Context, insightsCfg *insights.InsightsCo
 	}
 	// The guide of a source is written by the room's text model, so the prefetch
 	// uses the room's provider when it resolves; the documents are read either way.
-	if provider := knowledgePrefetchProvider(ctx, insightsCfg, store, roomId, parentRoomId, log); provider != nil {
-		deps.ImageTranscriber = KnowledgeImageTranscriber(provider)
-		deps.TextDigester = KnowledgeTextDigester(provider)
+	if provider, serviceConfig, isCustom := knowledgePrefetchProvider(ctx, insightsCfg, store, roomId, parentRoomId, log); provider != nil {
+		customProvider := ""
+		if isCustom {
+			customProvider = string(serviceConfig.Provider)
+		}
+		summarizeModel := strings.TrimSpace(serviceConfig.GetOptionsString("summarize_model", ""))
+		record := func(promptTokens, completionTokens uint32) {
+			RecordAIAgentKnowledgeTokens(ctx, insightsCfg, store, cacheRoomId, customProvider, summarizeModel, promptTokens, completionTokens, log)
+		}
+		deps.ImageTranscriber = KnowledgeImageTranscriber(provider, record)
+		deps.TextDigester = KnowledgeTextDigester(provider, record)
 	}
 
 	mcp.PrefetchKnowledgeSources(ctx, features, deps)
@@ -716,14 +724,14 @@ func PrefetchRoomKnowledge(ctx context.Context, insightsCfg *insights.InsightsCo
 // knowledgePrefetchProvider resolves the room's provider for the knowledge
 // prefetch. It returns nil when the room has no usable provider: the sources are
 // then read without guides or image transcription.
-func knowledgePrefetchProvider(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, parentRoomId string, log *logrus.Entry) insights.Provider {
-	account, serviceConfig, _, err := ResolveAIAgentProvider(ctx, insightsCfg, store, roomId, parentRoomId, log)
+func knowledgePrefetchProvider(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, parentRoomId string, log *logrus.Entry) (insights.Provider, *insights.ServiceConfig, bool) {
+	account, serviceConfig, isCustom, err := ResolveAIAgentProvider(ctx, insightsCfg, store, roomId, parentRoomId, log)
 	if err != nil {
 		log.WithError(err).WithField("room_id", roomId).Debug("the knowledge prefetch runs without a provider")
-		return nil
+		return nil, nil, false
 	}
 	if account == nil || serviceConfig == nil {
-		return nil
+		return nil, nil, false
 	}
 
 	provider, err := NewProvider(&ProviderArgs{
@@ -736,10 +744,10 @@ func knowledgePrefetchProvider(ctx context.Context, insightsCfg *insights.Insigh
 	})
 	if err != nil {
 		log.WithError(err).WithField("room_id", roomId).Debug("the knowledge prefetch runs without a provider")
-		return nil
+		return nil, nil, false
 	}
 
-	return provider
+	return provider, serviceConfig, isCustom
 }
 
 // IsOneOnOneAIAgentRoom reports whether the voice agent may run in this room.

@@ -44,7 +44,8 @@ func newDigestTestProvider(t *testing.T, serviceOptions map[string]interface{}, 
 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,` +
-			`"finish_reason":"stop","message":{"role":"assistant","content":` + quoteJSON(answer) + `}}]}`))
+			`"finish_reason":"stop","message":{"role":"assistant","content":` + quoteJSON(answer) +
+			`}}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -63,12 +64,15 @@ func TestDigestTextSendsTheDocumentInJSONMode(t *testing.T) {
 	var requests []digestRequest
 	provider := newDigestTestProvider(t, nil, "  {\"summary\":\"Fractions.\"}  ", &requests)
 
-	answer, err := provider.DigestText(context.Background(), "--- page 1 ---\nA part of a whole.")
+	answer, promptTokens, completionTokens, err := provider.DigestText(context.Background(), "--- page 1 ---\nA part of a whole.")
 	if err != nil {
 		t.Fatalf("DigestText() error = %v", err)
 	}
 	if answer != `{"summary":"Fractions."}` {
 		t.Errorf("answer = %q, want the trimmed model content", answer)
+	}
+	if promptTokens != 7 || completionTokens != 3 {
+		t.Errorf("tokens = (%d, %d), want the reported (7, 3)", promptTokens, completionTokens)
 	}
 
 	if len(requests) != 1 {
@@ -104,7 +108,7 @@ func TestDigestTextUsesTheSummarizeModel(t *testing.T) {
 	var requests []digestRequest
 	provider := newDigestTestProvider(t, map[string]interface{}{"summarize_model": "gpt-5.4-mini"}, "{}", &requests)
 
-	if _, err := provider.DigestText(context.Background(), "A document."); err != nil {
+	if _, _, _, err := provider.DigestText(context.Background(), "A document."); err != nil {
 		t.Fatalf("DigestText() error = %v", err)
 	}
 	if len(requests) != 1 || requests[0].Model != "gpt-5.4-mini" {
@@ -116,13 +120,13 @@ func TestDigestTextRejectsAnEmptyTextAndEmptyAnswer(t *testing.T) {
 	var requests []digestRequest
 	provider := newDigestTestProvider(t, nil, "   ", &requests)
 
-	if _, err := provider.DigestText(context.Background(), "   "); err == nil {
+	if _, _, _, err := provider.DigestText(context.Background(), "   "); err == nil {
 		t.Fatal("an empty text must not reach the provider")
 	}
 	if len(requests) != 0 {
 		t.Errorf("requests = %d, want none", len(requests))
 	}
-	if _, err := provider.DigestText(context.Background(), "A document."); err == nil {
+	if _, _, _, err := provider.DigestText(context.Background(), "A document."); err == nil {
 		t.Fatal("an empty answer must be an error")
 	}
 }

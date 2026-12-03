@@ -121,6 +121,11 @@ type CacheStore interface {
 	GetAIKnowledgeDocument(ctx context.Context, roomID, rawURL string) (value string, found bool, err error)
 	SetAIKnowledgeMetadata(ctx context.Context, roomID, rawURL, value string, ttl time.Duration) error
 	GetAIKnowledgeMetadata(ctx context.Context, roomID, rawURL string) (value string, found bool, err error)
+	// AcquireAIKnowledgeJobLock claims the room's knowledge job lock for ownerToken;
+	// Release drops it only while the token still owns it.
+	AcquireAIKnowledgeJobLock(ctx context.Context, roomID, ownerToken string, ttl time.Duration) (bool, error)
+	ReleaseAIKnowledgeJobLock(ctx context.Context, roomID, ownerToken string) error
+	IsAIKnowledgeJobRunning(ctx context.Context, roomID string) (bool, error)
 }
 
 // QuizStore keeps the answer key of a quiz next to the poll it belongs to.

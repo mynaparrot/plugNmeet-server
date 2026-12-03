@@ -72,12 +72,15 @@ func TestTranscribeImageSendsTheImageAndReadsTheAnswer(t *testing.T) {
 	provider := newVisionTestProvider(t, nil, "Fractions\n1/2 of a pie", &requests)
 
 	image := []byte("\x89PNG\r\n\x1a\nimage-bytes")
-	text, err := provider.TranscribeImage(context.Background(), image, "image/png")
+	text, promptTokens, completionTokens, err := provider.TranscribeImage(context.Background(), image, "image/png")
 	if err != nil {
 		t.Fatalf("TranscribeImage() error = %v", err)
 	}
 	if text != "Fractions\n1/2 of a pie" {
 		t.Errorf("text = %q, want the model answer", text)
+	}
+	if promptTokens != 1 || completionTokens != 2 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 2)", promptTokens, completionTokens)
 	}
 
 	if len(requests) != 1 || len(requests[0].Contents) != 1 {
@@ -106,7 +109,7 @@ func TestTranscribeImageUsesTheSummarizeModel(t *testing.T) {
 	var requests []visionRequest
 	provider := newVisionTestProvider(t, map[string]interface{}{"summarize_model": "gemini-custom-vision"}, "text", &requests)
 
-	if _, err := provider.TranscribeImage(context.Background(), []byte("png"), "image/png"); err != nil {
+	if _, _, _, err := provider.TranscribeImage(context.Background(), []byte("png"), "image/png"); err != nil {
 		t.Fatalf("TranscribeImage() error = %v", err)
 	}
 	if len(requests) != 1 {
@@ -114,11 +117,24 @@ func TestTranscribeImageUsesTheSummarizeModel(t *testing.T) {
 	}
 }
 
+func TestTranscribeImageKeepsTokensWithoutText(t *testing.T) {
+	var requests []visionRequest
+	provider := newVisionTestProvider(t, nil, "", &requests)
+
+	_, promptTokens, completionTokens, err := provider.TranscribeImage(context.Background(), []byte("png"), "image/png")
+	if err == nil {
+		t.Fatal("an empty answer must be an error")
+	}
+	if promptTokens != 1 || completionTokens != 2 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 2) even on error", promptTokens, completionTokens)
+	}
+}
+
 func TestTranscribeImageRejectsAnEmptyImage(t *testing.T) {
 	var requests []visionRequest
 	provider := newVisionTestProvider(t, nil, "text", &requests)
 
-	if _, err := provider.TranscribeImage(context.Background(), nil, "image/png"); err == nil {
+	if _, _, _, err := provider.TranscribeImage(context.Background(), nil, "image/png"); err == nil {
 		t.Fatal("an empty image must not reach the provider")
 	}
 	if len(requests) != 0 {

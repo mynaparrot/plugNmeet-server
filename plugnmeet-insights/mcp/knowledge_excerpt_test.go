@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -143,6 +144,46 @@ func TestSelectKnowledgeExcerptsKeepsPageMarkers(t *testing.T) {
 	}
 	if !strings.Contains(excerpt, "needle concept explained here.") {
 		t.Errorf("the matching text is missing:\n%s", excerpt)
+	}
+	if pages := extractMatchedPages(excerpt); !slices.Contains(pages, 5) {
+		t.Errorf("extractMatchedPages = %v, want the matching page 5", pages)
+	}
+}
+
+func TestExtractMatchedPagesDeduplicatesInOrder(t *testing.T) {
+	text := fmt.Sprintf(documentPageMarker, 3) + "\na\n" +
+		fmt.Sprintf(documentPageMarker, 3) + "\nb\n" +
+		fmt.Sprintf(documentPageMarker, 1) + "\nc\n"
+
+	if pages := extractMatchedPages(text); len(pages) != 2 || pages[0] != 3 || pages[1] != 1 {
+		t.Errorf("extractMatchedPages = %v, want [3 1]", pages)
+	}
+	if pages := extractMatchedPages("no markers here"); pages != nil {
+		t.Errorf("extractMatchedPages = %v, want nil", pages)
+	}
+}
+
+func TestFetchExternalKnowledgeReportsMatchedPages(t *testing.T) {
+	pages := make([]string, 0, 4)
+	for page := 1; page <= 4; page++ {
+		body := strings.Repeat("Filler text about the lesson.\n", 50)
+		if page == 3 {
+			body = "needle concept explained here.\n" + body
+		}
+		pages = append(pages, fmt.Sprintf(documentPageMarker, page)+"\n"+body)
+	}
+	doc := &cachedDocument{URL: pagedKnowledgeURL, Text: strings.Join(pages, "\n"), PagesTotal: 4, PagesIngested: 4}
+	exec, _ := cachedKnowledgeRegistry(t, doc)
+
+	out := runKnowledgeCall(t, exec, "s1", fmt.Sprintf(`{"url":%q,"query":"needle concept"}`, doc.URL))
+	if out.Matched == nil || !*out.Matched {
+		t.Fatalf("matched = %v, want true", out.Matched)
+	}
+	if !slices.Contains(out.MatchedPages, 3) {
+		t.Errorf("matched_pages = %v, want the matching page 3", out.MatchedPages)
+	}
+	if !strings.Contains(out.Content, fmt.Sprintf(documentPageMarker, 3)) {
+		t.Errorf("the reported page is missing from the content:\n%s", out.Content)
 	}
 }
 

@@ -262,6 +262,11 @@ func (a *AIAgent) redial() {
 	if handoff := a.buildReconnectHandoff(); handoff != "" {
 		if err := session.SendContextText("user", handoff, false); err != nil {
 			a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
+		} else if guide := a.knowledgeSourceGuide(a.ctx); guide != "" {
+			// The handoff carried the current guide, so a later completion check must not send it again.
+			a.knowledgeGuideMu.Lock()
+			a.lastDeliveredGuide = guide
+			a.knowledgeGuideMu.Unlock()
 		}
 	}
 

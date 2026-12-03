@@ -17,13 +17,19 @@ import (
 
 func newMCPTestService(t *testing.T) (*Store, redis.UniversalClient) {
 	t.Helper()
+	s, rc, _ := newMCPTestServiceWithClock(t)
+	return s, rc
+}
+
+func newMCPTestServiceWithClock(t *testing.T) (*Store, redis.UniversalClient, *miniredis.Miniredis) {
+	t.Helper()
 	mr := miniredis.RunT(t)
 	ctx := context.Background()
 	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() {
 		_ = rc.Close()
 	})
-	return New(Args{Ctx: ctx, Rc: rc, DefaultTTL: 2 * time.Hour, Logger: logrus.New().WithField("service", "redis")}), rc
+	return New(Args{Ctx: ctx, Rc: rc, DefaultTTL: 2 * time.Hour, Logger: logrus.New().WithField("service", "redis")}), rc, mr
 }
 
 func TestExternalMCPConfigAndToolsRoundTrip(t *testing.T) {
@@ -156,6 +162,7 @@ func TestCleanupRoomExternalMCP(t *testing.T) {
 		aiAgentMCPCacheKey("room-clean"),
 		knowledgeKey,
 		guideKey,
+		AiAgentKnowledgeJobKey("room-clean"),
 	}
 	for _, key := range roomKeys[:2] {
 		if err := rc.Set(ctx, key, "{}", ttl).Err(); err != nil {
@@ -169,6 +176,9 @@ func TestCleanupRoomExternalMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := rc.Set(ctx, guideKey, "guide", ttl).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Set(ctx, AiAgentKnowledgeJobKey("room-clean"), "owner", ttl).Err(); err != nil {
 		t.Fatal(err)
 	}
 	otherRoomKey := aiAgentMCPConfigKey("room-keep")

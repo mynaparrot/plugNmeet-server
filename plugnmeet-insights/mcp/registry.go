@@ -98,7 +98,7 @@ type Registry struct {
 	mu    sync.RWMutex
 	tools map[string]*Tool
 	// knowledge loads the room's configured knowledge sources; nil when the
-	// room has none, which makes PrefetchKnowledge a no-op.
+	// room has none, which makes ObserveKnowledge a no-op.
 	knowledge *knowledgeLoader
 }
 
@@ -143,14 +143,14 @@ func (r *Registry) HasExternalTools() bool {
 	return false
 }
 
-// PrefetchKnowledge warms the room's configured knowledge sources through the
-// same jobs the knowledge tool uses. It blocks until they are done or ctx is
-// cancelled, so an agent start runs it in a goroutine.
-func (r *Registry) PrefetchKnowledge(ctx context.Context, roomID string) {
+// ObserveKnowledge follows the parent room's prefetch from a session: it reads
+// only the shared cache, ingests nothing, and blocks until the sources are
+// cached or the parent job ended, so a caller runs it in a goroutine.
+func (r *Registry) ObserveKnowledge(ctx context.Context, roomID string) {
 	if r == nil || r.knowledge == nil {
 		return
 	}
-	r.knowledge.prefetch(ctx, roomID)
+	r.knowledge.observe(ctx, roomID)
 }
 
 // PrefetchKnowledgeSources warms the approved sources without building a registry; it blocks, so the caller runs it in the background.

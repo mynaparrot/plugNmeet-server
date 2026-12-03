@@ -1,8 +1,10 @@
 package insightsservice
 
 import (
+	"context"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
@@ -405,6 +407,52 @@ func EstimateAIAgentLiveCost(insightsCfg *insights.InsightsConfig, telemetry *in
 		avatarCost = usage.GetDurationSecEstimatedCost()
 	}
 	return tokenCost, avatarCost
+}
+
+// knowledgeTelemetryMu serializes the read-modify-write of the room telemetry,
+// because the OCR pages of a knowledge prefetch run concurrently.
+var knowledgeTelemetryMu sync.Mutex
+
+// RecordAIAgentKnowledgeTokens books the tokens the knowledge vision and digest
+// calls of a room spent before any session existed, and refreshes its live cost.
+// A room that brought its own provider records the tokens without a platform cost.
+func RecordAIAgentKnowledgeTokens(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, customProvider, summarizeModel string, promptTokens, completionTokens uint32, log *logrus.Entry) {
+	if store == nil || roomId == "" || (promptTokens == 0 && completionTokens == 0) {
+		return
+	}
+	if log == nil {
+		log = logrus.NewEntry(logrus.StandardLogger())
+	}
+
+	knowledgeTelemetryMu.Lock()
+	defer knowledgeTelemetryMu.Unlock()
+
+	telemetry, err := store.GetAIAgentSessionTelemetry(ctx, roomId)
+	if err != nil {
+		log.WithError(err).Debug("could not read the ai agent telemetry for the knowledge tokens")
+	}
+	if telemetry == nil {
+		telemetry = &insightsstore.AIAgentSessionTelemetry{CustomProvider: customProvider}
+	}
+	telemetry.SummaryInputTokens += uint64(promptTokens)
+	telemetry.SummaryOutputTokens += uint64(completionTokens)
+
+	// The summarize model is priced at its own rate, exactly like the usage
+	// artifact will price these tokens later. Without a config there is no
+	// pricing to read, so only the tokens are booked.
+	if insightsCfg != nil {
+		if metadata := BuildAIAgentUsageMetadata(insightsCfg, telemetry, 0, 0, summarizeModel, nil, log); metadata != nil {
+			telemetry.EstimatedTokenCost = metadata.GetTokenUsage().GetTotalTokensEstimatedCost()
+		}
+		if usage := BuildAIAgentAvatarDurationUsage(insightsCfg, telemetry, log); usage != nil {
+			telemetry.EstimatedAvatarCost = usage.GetDurationSecEstimatedCost()
+		}
+	}
+	telemetry.EstimatedTotalCost = telemetry.EstimatedTokenCost + telemetry.EstimatedAvatarCost
+
+	if err := store.SaveAIAgentSessionTelemetry(ctx, roomId, *telemetry); err != nil {
+		log.WithError(err).Debug("could not save the knowledge token usage")
+	}
 }
 
 // estimateTokensCost returns the estimated price of tokens at the rate of the

@@ -162,6 +162,7 @@ func (f *fakeProgress) RecordAILearningProgress(_ context.Context, _ string, ent
 type fakeCache struct {
 	mu     sync.Mutex
 	values map[string]string
+	jobs   map[string]string
 }
 
 func (f *fakeCache) SetAIKnowledgeDocument(_ context.Context, roomID, rawURL, value string, _ time.Duration) error {
@@ -196,6 +197,35 @@ func (f *fakeCache) GetAIKnowledgeMetadata(_ context.Context, roomID, rawURL str
 	defer f.mu.Unlock()
 	value, ok := f.values[insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL)]
 	return value, ok, nil
+}
+
+func (f *fakeCache) AcquireAIKnowledgeJobLock(_ context.Context, roomID, ownerToken string, _ time.Duration) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.jobs == nil {
+		f.jobs = map[string]string{}
+	}
+	if _, held := f.jobs[roomID]; held {
+		return false, nil
+	}
+	f.jobs[roomID] = ownerToken
+	return true, nil
+}
+
+func (f *fakeCache) ReleaseAIKnowledgeJobLock(_ context.Context, roomID, ownerToken string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.jobs[roomID] == ownerToken {
+		delete(f.jobs, roomID)
+	}
+	return nil
+}
+
+func (f *fakeCache) IsAIKnowledgeJobRunning(_ context.Context, roomID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, running := f.jobs[roomID]
+	return running, nil
 }
 
 type fakeClientRPC struct {

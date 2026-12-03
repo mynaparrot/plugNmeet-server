@@ -230,3 +230,48 @@ func TestDeleteAIAgentSessionData(t *testing.T) {
 	// Deleting a room that never had a session is a no-op.
 	s.DeleteAIAgentSessionData(ctx, "room-absent")
 }
+
+func TestAIKnowledgeJobLock(t *testing.T) {
+	s, _, mr := newMCPTestServiceWithClock(t)
+	ctx := context.Background()
+	roomID := "room-job"
+
+	if key, want := AiAgentKnowledgeJobKey(roomID), "pnm:ai_agent:"+roomID+":kbjob"; key != want {
+		t.Fatalf("job key = %q, want %q", key, want)
+	}
+	if running, err := s.IsAIKnowledgeJobRunning(ctx, roomID); err != nil || running {
+		t.Fatalf("a cold room must not run a job (running %v, err %v)", running, err)
+	}
+
+	if ok, err := s.AcquireAIKnowledgeJobLock(ctx, roomID, "owner-a", time.Minute); err != nil || !ok {
+		t.Fatalf("first acquire = %v (err %v)", ok, err)
+	}
+	if ok, err := s.AcquireAIKnowledgeJobLock(ctx, roomID, "owner-b", time.Minute); err != nil || ok {
+		t.Fatalf("second acquire = %v (err %v), only one owner may win", ok, err)
+	}
+	if running, err := s.IsAIKnowledgeJobRunning(ctx, roomID); err != nil || !running {
+		t.Fatalf("running = %v (err %v), want a held lock", running, err)
+	}
+
+	if err := s.ReleaseAIKnowledgeJobLock(ctx, roomID, "owner-b"); err != nil {
+		t.Fatal(err)
+	}
+	if running, _ := s.IsAIKnowledgeJobRunning(ctx, roomID); !running {
+		t.Fatal("a foreign owner must not release the lock")
+	}
+
+	if err := s.ReleaseAIKnowledgeJobLock(ctx, roomID, "owner-a"); err != nil {
+		t.Fatal(err)
+	}
+	if running, _ := s.IsAIKnowledgeJobRunning(ctx, roomID); running {
+		t.Fatal("the owner must release the lock")
+	}
+
+	if ok, err := s.AcquireAIKnowledgeJobLock(ctx, roomID, "owner-a", time.Minute); err != nil || !ok {
+		t.Fatalf("reacquire after release = %v (err %v)", ok, err)
+	}
+	mr.FastForward(time.Minute + time.Second)
+	if running, err := s.IsAIKnowledgeJobRunning(ctx, roomID); err != nil || running {
+		t.Fatalf("an expired lock must not run (running %v, err %v)", running, err)
+	}
+}

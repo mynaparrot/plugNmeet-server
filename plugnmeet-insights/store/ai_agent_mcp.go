@@ -133,8 +133,9 @@ func (s *Store) SaveExternalMCPCachedOutput(ctx context.Context, roomId, field, 
 }
 
 // CleanupRoomExternalMCP drops every external MCP key of a room, including the
-// fetched knowledge documents. Quiz answer keys and learning progress are left
-// to their TTL: they belong to the session, not to the MCP servers.
+// fetched knowledge documents and the knowledge job lock. Quiz answer keys and
+// learning progress are left to their TTL: they belong to the session, not to
+// the MCP servers.
 func (s *Store) CleanupRoomExternalMCP(ctx context.Context, roomId string) {
 	if roomId == "" {
 		return
@@ -143,6 +144,7 @@ func (s *Store) CleanupRoomExternalMCP(ctx context.Context, roomId string) {
 		aiAgentMCPConfigKey(roomId),
 		aiAgentMCPToolsKey(roomId),
 		aiAgentMCPCacheKey(roomId),
+		AiAgentKnowledgeJobKey(roomId),
 	}
 	var cursor uint64
 	for {

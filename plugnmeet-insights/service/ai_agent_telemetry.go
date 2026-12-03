@@ -136,6 +136,20 @@ func (a *AIAgent) summarizeConversation() {
 	}
 }
 
+// recordSummaryTokens books the tokens the knowledge vision and digest calls
+// spent, so they count towards the same summary role as the rolling summaries.
+func (a *AIAgent) recordSummaryTokens(promptTokens, completionTokens uint32) {
+	if promptTokens == 0 && completionTokens == 0 {
+		return
+	}
+	a.stateMu.Lock()
+	a.state.summaryInputTokens += uint64(promptTokens)
+	a.state.summaryOutputTokens += uint64(completionTokens)
+	a.stateMu.Unlock()
+
+	a.persistTelemetry("")
+}
+
 // recentTranscriptTurns returns the tail of turns the summary still has to
 // cover, bounded by the window and by the turns the ring buffer kept.
 func recentTranscriptTurns(transcript []insightsstore.AISessionTranscriptTurn, pending, window int) []insightsstore.AISessionTranscriptTurn {

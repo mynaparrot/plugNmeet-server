@@ -74,12 +74,15 @@ func TestDigestTextSendsTheDocumentAsJSON(t *testing.T) {
 	var requests []digestRequest
 	provider := newDigestTestProvider(t, nil, "  {\"summary\":\"Fractions.\"}  ", &requests)
 
-	answer, err := provider.DigestText(context.Background(), "--- page 1 ---\nA part of a whole.")
+	answer, promptTokens, completionTokens, err := provider.DigestText(context.Background(), "--- page 1 ---\nA part of a whole.")
 	if err != nil {
 		t.Fatalf("DigestText() error = %v", err)
 	}
 	if answer != `{"summary":"Fractions."}` {
 		t.Errorf("answer = %q, want the trimmed model content", answer)
+	}
+	if promptTokens != 1 || completionTokens != 2 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 2)", promptTokens, completionTokens)
 	}
 
 	if len(requests) != 1 {
@@ -104,7 +107,7 @@ func TestDigestTextUsesTheSummarizeModel(t *testing.T) {
 	var requests []digestRequest
 	provider := newDigestTestProvider(t, map[string]interface{}{"summarize_model": "gemini-custom-summary"}, "{}", &requests)
 
-	if _, err := provider.DigestText(context.Background(), "A document."); err != nil {
+	if _, _, _, err := provider.DigestText(context.Background(), "A document."); err != nil {
 		t.Fatalf("DigestText() error = %v", err)
 	}
 	if len(requests) != 1 {
@@ -116,13 +119,19 @@ func TestDigestTextRejectsAnEmptyTextAndEmptyAnswer(t *testing.T) {
 	var requests []digestRequest
 	provider := newDigestTestProvider(t, nil, "   ", &requests)
 
-	if _, err := provider.DigestText(context.Background(), "\n  "); err == nil {
+	if _, _, _, err := provider.DigestText(context.Background(), "\n  "); err == nil {
 		t.Fatal("an empty text must not reach the provider")
 	}
 	if len(requests) != 0 {
 		t.Errorf("requests = %d, want none", len(requests))
 	}
-	if _, err := provider.DigestText(context.Background(), "A document."); err == nil {
+
+	// An empty answer is an error, but the tokens the call spent are still returned.
+	_, promptTokens, completionTokens, err := provider.DigestText(context.Background(), "A document.")
+	if err == nil {
 		t.Fatal("an empty answer must be an error")
+	}
+	if promptTokens != 1 || completionTokens != 2 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 2) even on error", promptTokens, completionTokens)
 	}
 }

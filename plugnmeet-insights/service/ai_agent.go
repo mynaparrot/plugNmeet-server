@@ -230,10 +230,15 @@ type AIAgent struct {
 	// knowledgeGuide is the guide embedded in the session instruction. A newer
 	// cached guide is delivered separately to a live or new provider session.
 	knowledgeGuide string
-	executor       *mcp.Executor
-	transport      AIAgentTransport
-	onStopped      func(reason string)
-	maxAudio       time.Duration
+	// lastDeliveredGuide is the newest guide the active session already knows,
+	// either from its instruction, a handoff or an injection; knowledgeGuideMu
+	// serializes the injections so one guide is never sent twice.
+	knowledgeGuideMu   sync.Mutex
+	lastDeliveredGuide string
+	executor           *mcp.Executor
+	transport          AIAgentTransport
+	onStopped          func(reason string)
+	maxAudio           time.Duration
 	// store persists the session telemetry; nil in tests without a store.
 	store *insightsstore.Store
 
@@ -517,9 +522,18 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	// The knowledge tools read scanned pages through the provider's vision model
 	// and build the source guides with its text model, so they are registered
 	// once the provider exists.
+	// The agent is constructed below, so the knowledge tools report the tokens
+	// they spend through a pointer that is only read once it exists.
+	var agentRef atomic.Pointer[AIAgent]
+	recordKnowledgeTokens := func(promptTokens, completionTokens uint32) {
+		if a := agentRef.Load(); a != nil {
+			a.recordSummaryTokens(promptTokens, completionTokens)
+		}
+	}
+
 	deps := args.Deps
-	deps.ImageTranscriber = KnowledgeImageTranscriber(provider)
-	deps.TextDigester = KnowledgeTextDigester(provider)
+	deps.ImageTranscriber = KnowledgeImageTranscriber(provider, recordKnowledgeTokens)
+	deps.TextDigester = KnowledgeTextDigester(provider, recordKnowledgeTokens)
 	registry := mcp.BuildRoomToolRegistry(args.Features, deps)
 
 	// Only the small cached guides are read here: no source is fetched. The
@@ -577,6 +591,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	if err != nil {
 		return nil, err
 	}
+	agentRef.Store(agent)
 
 	// A visible participant: participants see and hear the agent.
 	payload := args.Payload
@@ -640,21 +655,22 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 
 // prepareKnowledge warms the configured knowledge sources before the agent starts
 // listening, so a lesson reads its materials instead of connecting blindly. It
-// waits for the first usable document, the end of the prefetch, the timeout or
-// the stopping agent; the ingestion and the guide delivery continue either way.
+// unblocks on the first usable document so the warmup guide reaches the session
+// early; the remaining sources keep loading in the background and their finished
+// guide follows once, without forcing a turn.
 func (a *AIAgent) prepareKnowledge() {
 	ready := a.registry.KnowledgeReady()
 	if ready == nil {
 		return
 	}
 	a.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_CONNECTING, aiAgentPrepareKnowledgeTool)
+	defer a.finishToolCall(aiAgentPrepareKnowledgeTool)
 
-	// The agent context bounds the work, so a stop cancels it. A guide that only
-	// appears after the prefetch is delivered once, without forcing a turn.
-	prefetched := make(chan struct{})
+	// The agent context bounds the work, so a stop cancels it.
+	observed := make(chan struct{})
 	go func() {
-		defer close(prefetched)
-		a.registry.PrefetchKnowledge(a.ctx, a.roomId)
+		defer close(observed)
+		a.registry.ObserveKnowledge(a.ctx, a.roomId)
 		a.deliverKnowledgeGuide(a.ctx)
 	}()
 
@@ -662,7 +678,8 @@ func (a *AIAgent) prepareKnowledge() {
 	defer timer.Stop()
 	select {
 	case <-ready:
-	case <-prefetched:
+		a.deliverKnowledgeGuide(a.ctx)
+	case <-observed:
 	case <-timer.C:
 	case <-a.ctx.Done():
 	}
@@ -681,18 +698,27 @@ func (a *AIAgent) knowledgeSourceGuide(ctx context.Context) string {
 }
 
 // deliverKnowledgeGuide sends a guide that appeared or changed after the
-// session started. It is advisory context, never a forced spoken response.
+// session started. It is advisory context, never a forced spoken response, and
+// only a successful send marks the guide as delivered.
 func (a *AIAgent) deliverKnowledgeGuide(ctx context.Context) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || a.registry == nil {
 		return
 	}
-	guide := a.knowledgeSourceGuide(ctx)
+	guide := a.registry.KnowledgeSourceGuide(ctx, a.roomId)
 	if guide == "" {
+		return
+	}
+
+	a.knowledgeGuideMu.Lock()
+	defer a.knowledgeGuideMu.Unlock()
+	if guide == a.lastDeliveredGuide {
 		return
 	}
 	if err := a.SendContext(guide, knowledgeGuideContextSource); err != nil {
 		a.logger.WithError(err).Debug("ai agent: failed to inject the knowledge source guide")
+		return
 	}
+	a.lastDeliveredGuide = guide
 }
 
 // startAgentAudioPublisher opens the way the agent voice reaches the room.
@@ -845,19 +871,21 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		guard:           guard,
 		registry:        registry,
 		knowledgeGuide:  args.KnowledgeGuide,
-		transport:       args.Transport,
-		onStopped:       args.OnStopped,
-		learner:         args.Learner,
-		maxAudio:        time.Duration(maxAudioMinutes) * time.Minute,
-		store:           args.Store,
-		estimateCost:    args.EstimateCost,
-		customProvider:  args.CustomProvider,
-		summarize:       args.Summarize,
-		summarizeWindow: args.SummarizeWindow,
-		inAudio:         make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),
-		session:         args.Session,
-		newSession:      args.NewSession,
-		done:            make(chan struct{}),
+		// The instruction already carries this guide, so it is never re-sent.
+		lastDeliveredGuide: args.KnowledgeGuide,
+		transport:          args.Transport,
+		onStopped:          args.OnStopped,
+		learner:            args.Learner,
+		maxAudio:           time.Duration(maxAudioMinutes) * time.Minute,
+		store:              args.Store,
+		estimateCost:       args.EstimateCost,
+		customProvider:     args.CustomProvider,
+		summarize:          args.Summarize,
+		summarizeWindow:    args.SummarizeWindow,
+		inAudio:            make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),
+		session:            args.Session,
+		newSession:         args.NewSession,
+		done:               make(chan struct{}),
 		state: aiAgentRuntimeState{
 			state:     plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_CONNECTING,
 			toolsUsed: make(map[string]int),

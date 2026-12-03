@@ -18,14 +18,14 @@ const (
 var _ insights.ImageTextProvider = (*OpenAIProvider)(nil)
 
 // TranscribeImage reads one image with the vision model.
-func (p *OpenAIProvider) TranscribeImage(ctx context.Context, image []byte, mimeType string) (string, error) {
+func (p *OpenAIProvider) TranscribeImage(ctx context.Context, image []byte, mimeType string) (string, uint32, uint32, error) {
 	return transcribeImage(ctx, p.openAiClient, p.service, image, mimeType)
 }
 
 // transcribeImage sends the image inline and returns the model's plain text.
-func transcribeImage(ctx context.Context, client sdk.Client, service *insights.ServiceConfig, image []byte, mimeType string) (string, error) {
+func transcribeImage(ctx context.Context, client sdk.Client, service *insights.ServiceConfig, image []byte, mimeType string) (string, uint32, uint32, error) {
 	if len(image) == 0 {
-		return "", fmt.Errorf("the image is empty")
+		return "", 0, 0, fmt.Errorf("the image is empty")
 	}
 
 	resp, err := client.Chat.Completions.New(ctx, sdk.ChatCompletionNewParams{
@@ -40,13 +40,13 @@ func transcribeImage(ctx context.Context, client sdk.Client, service *insights.S
 		},
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to execute image transcription request: %w", err)
+		return "", 0, 0, fmt.Errorf("failed to execute image transcription request: %w", err)
 	}
 	if len(resp.Choices) == 0 {
-		return "", fmt.Errorf("no image transcription content found in response")
+		return "", 0, 0, fmt.Errorf("no image transcription content found in response")
 	}
 
-	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
+	return strings.TrimSpace(resp.Choices[0].Message.Content), uint32(resp.Usage.PromptTokens), uint32(resp.Usage.CompletionTokens), nil
 }
 
 // resolveVisionModel prefers the configured summarize model, which already names

@@ -17,27 +17,51 @@ import (
 // outlive the room, mirroring the external MCP keys.
 const aiAgentCustomProviderKeyTTL = 24 * time.Hour
 
+// KnowledgeTokenRecorder books the tokens a knowledge call spent.
+type KnowledgeTokenRecorder func(promptTokens, completionTokens uint32)
+
 // KnowledgeImageTranscriber adapts a provider's vision model to the knowledge tools.
 // It returns nil when the provider cannot read images, so those tools keep serving extracted text only.
-func KnowledgeImageTranscriber(provider insights.Provider) mcp.ImageTranscriber {
+func KnowledgeImageTranscriber(provider insights.Provider, record ...KnowledgeTokenRecorder) mcp.ImageTranscriber {
 	vision, ok := provider.(insights.ImageTextProvider)
 	if !ok {
 		return nil
 	}
 
-	return vision.TranscribeImage
+	return func(ctx context.Context, image []byte, mimeType string) (string, error) {
+		text, promptTokens, completionTokens, err := vision.TranscribeImage(ctx, image, mimeType)
+		reportKnowledgeTokens(record, promptTokens, completionTokens)
+		return text, err
+	}
 }
 
 // KnowledgeTextDigester adapts a provider's text model to the knowledge tools.
 // It returns nil when the provider cannot summarize text, so those tools keep
 // serving the document text without a navigation guide.
-func KnowledgeTextDigester(provider insights.Provider) mcp.TextDigester {
+func KnowledgeTextDigester(provider insights.Provider, record ...KnowledgeTokenRecorder) mcp.TextDigester {
 	digest, ok := provider.(insights.TextDigestProvider)
 	if !ok {
 		return nil
 	}
 
-	return digest.DigestText
+	return func(ctx context.Context, text string) (string, error) {
+		answer, promptTokens, completionTokens, err := digest.DigestText(ctx, text)
+		reportKnowledgeTokens(record, promptTokens, completionTokens)
+		return answer, err
+	}
+}
+
+// reportKnowledgeTokens reports the spent tokens even on error, so a failed call
+// is still billed.
+func reportKnowledgeTokens(record []KnowledgeTokenRecorder, promptTokens, completionTokens uint32) {
+	if promptTokens == 0 && completionTokens == 0 {
+		return
+	}
+	for _, rec := range record {
+		if rec != nil {
+			rec(promptTokens, completionTokens)
+		}
+	}
 }
 
 // AIAgentCustomProviderTTL derives the TTL of the room's provider

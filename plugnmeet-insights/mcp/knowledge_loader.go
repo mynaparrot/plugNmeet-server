@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
@@ -21,14 +22,22 @@ const (
 	knowledgeJobTimeout = 2 * time.Minute
 	// knowledgeJobConcurrency bounds the parallel ingestions of one registry.
 	knowledgeJobConcurrency = 2
+	// knowledgeObserveInterval is how often a child session re-reads the parent
+	// cache while the parent job is still running.
+	knowledgeObserveInterval = 500 * time.Millisecond
 
-	knowledgeStatusReady     = "ready"
-	knowledgeStatusPreparing = "preparing"
+	knowledgeStatusReady       = "ready"
+	knowledgeStatusPreparing   = "preparing"
+	knowledgeStatusUnavailable = "unavailable"
 )
 
 // errKnowledgePreparing is internal: the tool turns it into a preparing result
 // rather than an error, so a cold source never blocks the model's turn.
 var errKnowledgePreparing = errors.New("the document is still being prepared")
+
+// errKnowledgeUnavailable means a configured source could not be prepared; a
+// retry will not help, so the tool reports it instead of failing the turn.
+var errKnowledgeUnavailable = errors.New("the document is unavailable")
 
 // knowledgeLoader owns the knowledge sources of one registry. It captures the
 // ingestion settings once and shares a single ingestion job per room and URL
@@ -46,11 +55,14 @@ type knowledgeLoader struct {
 	log        *logrus.Entry
 
 	// wait is how long a tool call waits for a job before answering "preparing".
-	wait       time.Duration
-	jobTimeout time.Duration
-	sem        chan struct{}
+	wait time.Duration
+	// pollInterval is how often a waiting call re-checks the cache.
+	pollInterval time.Duration
+	jobTimeout   time.Duration
+	sem          chan struct{}
 
-	// ready closes once the first source produced a usable document.
+	// ready closes once the first source is usable: its document, plus its
+	// guide when a digester is configured, so the start's warmup has content.
 	ready     chan struct{}
 	readyOnce sync.Once
 
@@ -73,21 +85,22 @@ func newKnowledgeLoader(features *plugnmeet.InsightsAIAgentFeatures, deps ToolDe
 		client = newGuardedHTTPClient(guard)
 	}
 	return &knowledgeLoader{
-		guard:      guard,
-		client:     client,
-		allowed:    CleanAllowedKnowledgeURLs(features.GetAllowedKnowledgeUrls()),
-		cache:      deps.Cache,
-		cacheRoom:  deps.KnowledgeCacheRoomID,
-		hook:       deps.ExternalURLHook,
-		ttl:        knowledgeCacheTTL(features.GetKnowledgeCacheTtlSeconds()),
-		transcribe: deps.ImageTranscriber,
-		digest:     deps.TextDigester,
-		log:        deps.logger(),
-		wait:       knowledgePreparingWait,
-		jobTimeout: knowledgeJobTimeout,
-		sem:        make(chan struct{}, knowledgeJobConcurrency),
-		ready:      make(chan struct{}),
-		jobs:       map[string]*knowledgeJob{},
+		guard:        guard,
+		client:       client,
+		allowed:      CleanAllowedKnowledgeURLs(features.GetAllowedKnowledgeUrls()),
+		cache:        deps.Cache,
+		cacheRoom:    deps.KnowledgeCacheRoomID,
+		hook:         deps.ExternalURLHook,
+		ttl:          knowledgeCacheTTL(features.GetKnowledgeCacheTtlSeconds()),
+		transcribe:   deps.ImageTranscriber,
+		digest:       deps.TextDigester,
+		log:          deps.logger(),
+		wait:         knowledgePreparingWait,
+		pollInterval: knowledgeObserveInterval,
+		jobTimeout:   knowledgeJobTimeout,
+		sem:          make(chan struct{}, knowledgeJobConcurrency),
+		ready:        make(chan struct{}),
+		jobs:         map[string]*knowledgeJob{},
 	}
 }
 
@@ -105,12 +118,40 @@ func (l *knowledgeLoader) cacheRoomID(roomID string) string {
 	return roomID
 }
 
+// isConfiguredURL reports whether rawURL is one of the configured startup
+// sources, returning the normalized form the cache is keyed with.
+func (l *knowledgeLoader) isConfiguredURL(rawURL string) (string, bool) {
+	for _, allowed := range l.allowed {
+		if allowed == rawURL {
+			return allowed, true
+		}
+	}
+	for _, canonical := range CleanAllowedKnowledgeURLs([]string{rawURL}) {
+		for _, allowed := range l.allowed {
+			if allowed == canonical {
+				return canonical, true
+			}
+		}
+	}
+	return rawURL, false
+}
+
 // document returns the document of rawURL, waiting at most wait for a cold one.
-// It answers errKnowledgePreparing when the ingestion is still running; the job
-// itself keeps going in the background.
+// A configured source is only ever read by the parent prefetch: here it waits
+// for it or reports it, and never fetches it again. A sub-page of an allowed
+// prefix is ingested on demand. It answers errKnowledgePreparing while work is
+// still running, so a cold source never blocks the model's turn.
 func (l *knowledgeLoader) document(ctx context.Context, roomID, rawURL string) (*cachedDocument, error) {
-	if doc := cachedKnowledgeDocument(ctx, l.cache, l.cacheRoomID(roomID), rawURL); doc != nil {
+	cacheRoom := l.cacheRoomID(roomID)
+	canonicalURL, configured := l.isConfiguredURL(rawURL)
+	if configured {
+		rawURL = canonicalURL
+	}
+	if doc := cachedKnowledgeDocument(ctx, l.cache, cacheRoom, rawURL); doc != nil {
 		return doc, nil
+	}
+	if configured {
+		return l.configuredDocument(ctx, cacheRoom, rawURL)
 	}
 
 	// The ingestion outlives this call, so a finished turn does not cancel it.
@@ -128,10 +169,82 @@ func (l *knowledgeLoader) document(ctx context.Context, roomID, rawURL string) (
 	}
 }
 
-// prefetch ingests every configured source, so the first tool call of the
-// session usually finds it in the cache. Failures are logged only: the tool
-// path retries them on demand and reports them to the model then.
+// configuredDocument waits for the parent prefetch to publish a configured
+// source. It never starts an ingestion of its own.
+func (l *knowledgeLoader) configuredDocument(ctx context.Context, cacheRoom, canonicalURL string) (*cachedDocument, error) {
+	cached := func() *cachedDocument {
+		return cachedKnowledgeDocument(ctx, l.cache, cacheRoom, canonicalURL)
+	}
+	// The parent may have just released the lock after caching the document.
+	unavailable := func() (*cachedDocument, error) {
+		if doc := cached(); doc != nil {
+			return doc, nil
+		}
+		return nil, errKnowledgeUnavailable
+	}
+	if l.cache == nil {
+		return nil, errKnowledgeUnavailable
+	}
+	if running, err := l.cache.IsAIKnowledgeJobRunning(ctx, cacheRoom); err != nil || !running {
+		return unavailable()
+	}
+	if l.wait <= 0 {
+		return nil, errKnowledgePreparing
+	}
+
+	interval := l.pollInterval
+	if interval <= 0 {
+		interval = knowledgeObserveInterval
+	}
+	interval = min(interval, l.wait)
+
+	timer := time.NewTimer(l.wait)
+	defer timer.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, errKnowledgePreparing
+		case <-ticker.C:
+			if doc := cached(); doc != nil {
+				return doc, nil
+			}
+			if running, err := l.cache.IsAIKnowledgeJobRunning(ctx, cacheRoom); err != nil || !running {
+				return unavailable()
+			}
+		}
+	}
+}
+
+// prefetch ingests every configured source once per parent room: the job lock
+// makes one worker the owner, so concurrent prefetches of the same room read
+// the sources only once. Failures are logged only: the tool reports them.
 func (l *knowledgeLoader) prefetch(ctx context.Context, roomID string) {
+	if len(l.allowed) == 0 {
+		return
+	}
+	cacheRoom := l.cacheRoomID(roomID)
+	if l.cache != nil {
+		token := uuid.NewString()
+		acquired, err := l.cache.AcquireAIKnowledgeJobLock(ctx, cacheRoom, token, l.lockTTL())
+		if err != nil || !acquired {
+			if err != nil {
+				l.log.WithError(err).WithField("room_id", roomID).
+					Warn("ai agent knowledge job lock not acquired")
+			}
+			return
+		}
+		defer func() {
+			if err := l.cache.ReleaseAIKnowledgeJobLock(context.WithoutCancel(ctx), cacheRoom, token); err != nil {
+				l.log.WithError(err).WithField("room_id", roomID).
+					Warn("ai agent knowledge job lock not released")
+			}
+		}()
+	}
+
 	l.log.WithFields(logrus.Fields{"room_id": roomID, "sources": len(l.allowed)}).
 		Info("ai agent knowledge prefetch started")
 
@@ -146,6 +259,82 @@ func (l *knowledgeLoader) prefetch(ctx context.Context, roomID string) {
 			l.logPrefetchedSource(roomID, l.allowed[i], job)
 		case <-ctx.Done():
 			return
+		}
+	}
+}
+
+// lockTTL outlives the ingestions it guards: one batch per concurrent job, so a
+// large source list is never unlocked before its last batch finished.
+func (l *knowledgeLoader) lockTTL() time.Duration {
+	batches := (len(l.allowed) + knowledgeJobConcurrency - 1) / knowledgeJobConcurrency
+	return max(time.Duration(batches)*l.jobTimeout, l.jobTimeout)
+}
+
+// observe watches the parent cache of a child session without ingesting
+// anything: it closes the ready signal on the first usable source and returns
+// once every source is ready or the parent job ended.
+func (l *knowledgeLoader) observe(ctx context.Context, roomID string) {
+	if len(l.allowed) == 0 {
+		return
+	}
+	cacheRoom := l.cacheRoomID(roomID)
+
+	// A source is ready once its document is cached and, with a digester, its
+	// guide too: the warmup can only deliver a guide that already exists.
+	scan := func() (anyCached, allReady bool) {
+		allReady = true
+		for _, rawURL := range l.allowed {
+			if cachedKnowledgeDocument(ctx, l.cache, cacheRoom, rawURL) == nil {
+				allReady = false
+				continue
+			}
+			anyCached = true
+			if l.digest != nil && cachedKnowledgeGuide(ctx, l.cache, cacheRoom, rawURL) == nil {
+				allReady = false
+				continue
+			}
+			l.markReady()
+		}
+		return anyCached, allReady
+	}
+	// release frees the start once the parent stopped, even when a guide failed
+	// or was skipped: a cached document must not stall it.
+	release := func() {
+		if anyCached, _ := scan(); anyCached {
+			l.markReady()
+		}
+	}
+
+	if _, allReady := scan(); allReady {
+		return
+	}
+	if l.cache == nil {
+		return
+	}
+	if running, err := l.cache.IsAIKnowledgeJobRunning(ctx, cacheRoom); err != nil || !running {
+		// The parent may have finished between the scan and the check.
+		release()
+		return
+	}
+
+	interval := l.pollInterval
+	if interval <= 0 {
+		interval = knowledgeObserveInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, allReady := scan(); allReady {
+				return
+			}
+			if running, err := l.cache.IsAIKnowledgeJobRunning(ctx, cacheRoom); err != nil || !running {
+				release()
+				return
+			}
 		}
 	}
 }
@@ -231,8 +420,10 @@ func (l *knowledgeLoader) ingest(ctx context.Context, roomID, rawURL string) (*c
 	if err != nil {
 		return nil, err
 	}
-	l.markReady()
+	// The guide comes first: the start's warmup delivers it, so ready must not
+	// fire on a document whose guide is still missing.
 	l.ensureGuide(ctx, roomID, rawURL, doc)
+	l.markReady()
 	return doc, nil
 }
 

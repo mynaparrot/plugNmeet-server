@@ -278,9 +278,9 @@ type ToolTextChatProvider interface {
 // a vision model. Providers without vision must not implement it; the knowledge
 // tools then only serve extracted text.
 type ImageTextProvider interface {
-	// TranscribeImage returns the visible text of an image, plus a short
-	// description of its meaningful diagrams and charts, as plain text.
-	TranscribeImage(ctx context.Context, image []byte, mimeType string) (string, error)
+	// TranscribeImage returns the visible text of an image, plus a short description of its meaningful diagrams and charts,
+	// as plain text, together with the tokens the call spent.
+	TranscribeImage(ctx context.Context, image []byte, mimeType string) (text string, promptTokens uint32, completionTokens uint32, err error)
 }
 
 // VisionTranscriptionInstruction is the shared prompt of every image
@@ -296,9 +296,9 @@ const VisionTranscriptionInstruction = "Read this image and faithfully transcrib
 // text chat must not implement it; the knowledge tools then serve the document
 // text without a guide.
 type TextDigestProvider interface {
-	// DigestText answers with the model's raw JSON object describing the
-	// supplied document text: its summary, topics and page hints.
-	DigestText(ctx context.Context, text string) (string, error)
+	// DigestText answers with the model's raw JSON object describing the supplied document text:
+	// its summary, topics and page hints, together with the tokens the call spent.
+	DigestText(ctx context.Context, text string) (answer string, promptTokens uint32, completionTokens uint32, err error)
 }
 
 // TextDigestInstruction is the shared prompt of every knowledge guide: only the

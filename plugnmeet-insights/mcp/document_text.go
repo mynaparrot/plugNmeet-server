@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -31,6 +32,8 @@ const (
 
 	// maxVisionPages caps how many pages of one document the vision model reads.
 	maxVisionPages = 10
+	// documentVisionConcurrency caps how many pages are transcribed at once.
+	documentVisionConcurrency = 3
 	// documentMinPageChars is the text below which a page is a transcription
 	// candidate: a scanned or blank page keeps almost no text layer.
 	documentMinPageChars = 40
@@ -297,7 +300,7 @@ func pdfDocumentText(ctx context.Context, pdfPath string, transcribe ImageTransc
 // page beyond the budget keeps a marker.
 func rescueDocumentPages(ctx context.Context, pages []string, transcribe ImageTranscriber, hasImage func(page int) bool, render func(ctx context.Context, page int) ([]byte, error)) ([]string, int) {
 	out := make([]string, len(pages))
-	ocrPages := 0
+	var toTranscribe []int
 
 	for i, page := range pages {
 		text := normalizeDocumentPage(page)
@@ -314,12 +317,32 @@ func rescueDocumentPages(ctx context.Context, pages []string, transcribe ImageTr
 		case transcribe == nil:
 			// The extracted text is kept: it is all the model can get.
 			out[i] = strings.TrimSpace(text + "\n" + documentVisionUnavailable)
-		case ocrPages >= maxVisionPages:
+		case len(toTranscribe) >= maxVisionPages:
 			out[i] = documentVisionPageSkipped
 		default:
-			ocrPages++
-			out[i] = transcribeDocumentPage(ctx, i+1, render, transcribe)
+			toTranscribe = append(toTranscribe, i)
 		}
+	}
+
+	ocrPages := len(toTranscribe)
+	switch {
+	case ocrPages == 0:
+	case ocrPages == 1:
+		out[toTranscribe[0]] = transcribeDocumentPage(ctx, toTranscribe[0]+1, render, transcribe)
+	default:
+		// Distinct indices are written, so the goroutines need no lock.
+		sem := make(chan struct{}, min(documentVisionConcurrency, ocrPages))
+		var wg sync.WaitGroup
+		for _, i := range toTranscribe {
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				out[idx] = transcribeDocumentPage(ctx, idx+1, render, transcribe)
+			}(i)
+		}
+		wg.Wait()
 	}
 
 	return out, ocrPages

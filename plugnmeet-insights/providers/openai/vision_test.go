@@ -49,7 +49,8 @@ func newVisionTestProvider(t *testing.T, serviceOptions map[string]interface{}, 
 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,` +
-			`"finish_reason":"stop","message":{"role":"assistant","content":` + quoteJSON(answer) + `}}]}`))
+			`"finish_reason":"stop","message":{"role":"assistant","content":` + quoteJSON(answer) +
+			`}}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -74,12 +75,15 @@ func TestTranscribeImageSendsTheImageAndReadsTheAnswer(t *testing.T) {
 	provider := newVisionTestProvider(t, nil, "  Fractions\n1/2 of a pie  ", &requests)
 
 	image := []byte("\x89PNG\r\n\x1a\nimage-bytes")
-	text, err := provider.TranscribeImage(context.Background(), image, "image/png")
+	text, promptTokens, completionTokens, err := provider.TranscribeImage(context.Background(), image, "image/png")
 	if err != nil {
 		t.Fatalf("TranscribeImage() error = %v", err)
 	}
 	if text != "Fractions\n1/2 of a pie" {
 		t.Errorf("text = %q, want the trimmed answer", text)
+	}
+	if promptTokens != 7 || completionTokens != 3 {
+		t.Errorf("tokens = (%d, %d), want the reported (7, 3)", promptTokens, completionTokens)
 	}
 
 	if len(requests) != 1 {
@@ -117,7 +121,7 @@ func TestTranscribeImageUsesTheSummarizeModel(t *testing.T) {
 	var requests []visionRequest
 	provider := newVisionTestProvider(t, map[string]interface{}{"summarize_model": "gpt-5.4-mini"}, "text", &requests)
 
-	if _, err := provider.TranscribeImage(context.Background(), []byte("png"), "image/png"); err != nil {
+	if _, _, _, err := provider.TranscribeImage(context.Background(), []byte("png"), "image/png"); err != nil {
 		t.Fatalf("TranscribeImage() error = %v", err)
 	}
 	if len(requests) != 1 || requests[0].Model != "gpt-5.4-mini" {
@@ -129,7 +133,7 @@ func TestTranscribeImageRejectsAnEmptyImage(t *testing.T) {
 	var requests []visionRequest
 	provider := newVisionTestProvider(t, nil, "text", &requests)
 
-	if _, err := provider.TranscribeImage(context.Background(), nil, "image/png"); err == nil {
+	if _, _, _, err := provider.TranscribeImage(context.Background(), nil, "image/png"); err == nil {
 		t.Fatal("an empty image must not reach the provider")
 	}
 	if len(requests) != 0 {

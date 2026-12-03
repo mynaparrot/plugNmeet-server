@@ -17,14 +17,14 @@ const (
 var _ insights.ImageTextProvider = (*GoogleProvider)(nil)
 
 // TranscribeImage reads one image with the vision model.
-func (p *GoogleProvider) TranscribeImage(ctx context.Context, image []byte, mimeType string) (string, error) {
+func (p *GoogleProvider) TranscribeImage(ctx context.Context, image []byte, mimeType string) (string, uint32, uint32, error) {
 	return transcribeImage(ctx, p.client, p.service, image, mimeType)
 }
 
 // transcribeImage sends the image inline and returns the model's plain text.
-func transcribeImage(ctx context.Context, client *genai.Client, service *insights.ServiceConfig, image []byte, mimeType string) (string, error) {
+func transcribeImage(ctx context.Context, client *genai.Client, service *insights.ServiceConfig, image []byte, mimeType string) (string, uint32, uint32, error) {
 	if len(image) == 0 {
-		return "", fmt.Errorf("the image is empty")
+		return "", 0, 0, fmt.Errorf("the image is empty")
 	}
 
 	resp, err := client.Models.GenerateContent(ctx, resolveVisionModel(service),
@@ -32,16 +32,25 @@ func transcribeImage(ctx context.Context, client *genai.Client, service *insight
 			genai.NewPartFromText(insights.VisionTranscriptionInstruction),
 			genai.NewPartFromBytes(image, knowledgeImageMimeType(mimeType)),
 		}, genai.RoleUser)}, nil)
+	promptTokens, completionTokens := tokenUsage(resp)
 	if err != nil {
-		return "", fmt.Errorf("failed to execute image transcription request: %w", err)
+		return "", promptTokens, completionTokens, fmt.Errorf("failed to execute image transcription request: %w", err)
 	}
 
 	text := responseText(resp)
 	if text == "" {
-		return "", fmt.Errorf("no image transcription content found in response")
+		return "", promptTokens, completionTokens, fmt.Errorf("no image transcription content found in response")
 	}
 
-	return text, nil
+	return text, promptTokens, completionTokens, nil
+}
+
+// tokenUsage reads the reported tokens, zero when the response carries none.
+func tokenUsage(resp *genai.GenerateContentResponse) (promptTokens, completionTokens uint32) {
+	if resp == nil || resp.UsageMetadata == nil {
+		return 0, 0
+	}
+	return uint32(resp.UsageMetadata.PromptTokenCount), uint32(resp.UsageMetadata.CandidatesTokenCount)
 }
 
 // resolveVisionModel prefers the configured summarize model, which already names
