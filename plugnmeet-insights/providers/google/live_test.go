@@ -123,11 +123,17 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if activity.StartOfSpeechSensitivity != genai.StartSensitivityLow {
 		t.Fatalf("unexpected start sensitivity: %s", activity.StartOfSpeechSensitivity)
 	}
+	if activity.EndOfSpeechSensitivity != genai.EndSensitivityLow {
+		t.Fatalf("unexpected end sensitivity: %s", activity.EndOfSpeechSensitivity)
+	}
 	if activity.PrefixPaddingMs == nil || *activity.PrefixPaddingMs != 300 {
 		t.Fatalf("unexpected prefix padding: %v", activity.PrefixPaddingMs)
 	}
-	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 500 {
+	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 650 {
 		t.Fatalf("unexpected silence duration: %v", activity.SilenceDurationMs)
+	}
+	if cfg.RealtimeInputConfig.TurnCoverage != genai.TurnCoverageTurnIncludesOnlyActivity {
+		t.Fatalf("unexpected turn coverage: %s", cfg.RealtimeInputConfig.TurnCoverage)
 	}
 	if cfg.SystemInstruction == nil || len(cfg.SystemInstruction.Parts) != 1 || cfg.SystemInstruction.Parts[0].Text != "You are a tutor." {
 		t.Fatalf("system instruction not mapped: %+v", cfg.SystemInstruction)

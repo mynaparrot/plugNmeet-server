@@ -606,9 +606,9 @@ func TestHasAudiblePCM16(t *testing.T) {
 		{name: "zero filled", pcm: make([]byte, 480)},
 		{name: "dither floor", pcm: []byte{0x05, 0x00, 0xf6, 0xff}},
 		{name: "single stray byte", pcm: []byte{0x7f}},
-		{name: "just below threshold", pcm: []byte{0xc7, 0x00}},
-		{name: "at threshold", pcm: []byte{0xc8, 0x00}, want: true},
-		{name: "negative threshold", pcm: []byte{0x38, 0xff}, want: true},
+		{name: "just below threshold", pcm: []byte{0x5d, 0x01}},
+		{name: "at threshold", pcm: []byte{0x5e, 0x01}, want: true},
+		{name: "negative threshold", pcm: []byte{0xa2, 0xfe}, want: true},
 		{name: "speech", pcm: liveSpeechPCM(240), want: true},
 	}
 
@@ -1224,7 +1224,7 @@ func TestLiveSessionServerAudioAndBargeIn(t *testing.T) {
 	// Participant speech while the agent talked is a barge-in.
 	s.handleServerEvent(live.ServerEventUnion{
 		Type:                        liveEventInputTranscript,
-		OfInputTranscriptDeltaEvent: live.InputTranscriptDeltaEvent{Delta: "wait"},
+		OfInputTranscriptDeltaEvent: live.InputTranscriptDeltaEvent{Delta: "hold on"},
 	})
 
 	events = drainRealtimeEvents(t, s.Events())
@@ -1234,7 +1234,7 @@ func TestLiveSessionServerAudioAndBargeIn(t *testing.T) {
 	if events[0].Type != insights.RealtimeEventInterrupted {
 		t.Fatalf("expected interrupted first: %+v", events)
 	}
-	if events[1].Type != insights.RealtimeEventTranscriptUser || events[1].Text != "wait" {
+	if events[1].Type != insights.RealtimeEventTranscriptUser || events[1].Text != "hold on" {
 		t.Fatalf("ungroupable deltas must fall back to raw transcripts: %+v", events)
 	}
 
@@ -1263,8 +1263,9 @@ func TestLiveSessionNoiseDoesNotBargeIn(t *testing.T) {
 	drainRealtimeEvents(t, s.Events())
 
 	// Keyboard clicks transcribe as punctuation, whitespace or a single stray
-	// character: they must not cut the agent off mid-sentence.
-	for _, delta := range []string{".", " ", "...", ",", "?", "a"} {
+	// character, and background chatter as a short syllable: none of them may
+	// cut the agent off mid-sentence.
+	for _, delta := range []string{".", " ", "...", ",", "?", "a", "uh"} {
 		s.handleServerEvent(live.ServerEventUnion{
 			Type:                        liveEventInputTranscript,
 			OfInputTranscriptDeltaEvent: live.InputTranscriptDeltaEvent{Delta: delta},
@@ -1276,10 +1277,10 @@ func TestLiveSessionNoiseDoesNotBargeIn(t *testing.T) {
 		}
 	}
 
-	// Real speech still reports the barge-in, and only once.
+	// A spoken interruption still reports the barge-in, and only once.
 	s.handleServerEvent(live.ServerEventUnion{
 		Type:                        liveEventInputTranscript,
-		OfInputTranscriptDeltaEvent: live.InputTranscriptDeltaEvent{Delta: "wait"},
+		OfInputTranscriptDeltaEvent: live.InputTranscriptDeltaEvent{Delta: "hold on"},
 	})
 	events := drainRealtimeEvents(t, s.Events())
 	if len(events) != 2 || events[0].Type != insights.RealtimeEventInterrupted {

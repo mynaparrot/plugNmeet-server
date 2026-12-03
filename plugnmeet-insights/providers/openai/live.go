@@ -27,13 +27,16 @@ const (
 	liveEventBuffer      = 256
 
 	// liveBargeInRunes is how many spoken letters or digits must arrive while the
-	// agent speaks before the transcript counts as a barge-in.
-	liveBargeInRunes = 2
+	// agent speaks before the transcript counts as a barge-in. A cough, a TV
+	// syllable ("oh", "ok", "uh") or a stray word never reaches it, while a
+	// spoken interruption ("hold on", "excuse me") does.
+	liveBargeInRunes = 6
 
 	// liveSilencePeak is the loudest absolute sample a PCM16 chunk may carry and
 	// still count as silence. Live streams silent PCM (zeros or a low dither
-	// floor) down the whole session timeline; speech peaks far above it.
-	liveSilencePeak = 200
+	// floor) down the whole session timeline, and room hum stays low; speech
+	// peaks far above it.
+	liveSilencePeak = 350
 
 	// liveAppendMaxRunes bounds session.commentary.append,
 	// session.instructions.append and session.thinking.append. The Live API rejects

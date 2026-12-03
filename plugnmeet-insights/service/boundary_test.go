@@ -270,6 +270,20 @@ func TestBuildLockedSystemInstructionKeepsLessonMovingAfterReview(t *testing.T) 
 	}
 }
 
+func TestBuildLockedSystemInstructionIgnoresBackgroundChatter(t *testing.T) {
+	instruction := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
+	for _, want := range []string{
+		"Background noise, TV or media audio, unintelligible fragments, and side conversations",
+		"never answer a side conversation",
+		"acknowledge it in ONE short sentence",
+		"call manage_user_wait_clock instead of replying to what they said",
+	} {
+		if !strings.Contains(instruction, want) {
+			t.Errorf("the locked instruction must contain %q", want)
+		}
+	}
+}
+
 func TestBuildKnowledgeSourcesInstructionCleansAndLabels(t *testing.T) {
 	text := BuildKnowledgeSourcesInstruction([]string{
 		"  https://docs.example.com/guide/fractions.pdf  ",

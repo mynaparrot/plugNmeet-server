@@ -64,15 +64,18 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 		ResponseModalities:       []genai.Modality{genai.ModalityAudio},
 		InputAudioTranscription:  &genai.AudioTranscriptionConfig{},
 		OutputAudioTranscription: &genai.AudioTranscriptionConfig{},
-		// Low start sensitivity plus the prefix padding delay keeps a keyboard
-		// click or a tap from looking like the start of a user turn, which would
-		// cut off the model's own audio mid-sentence.
+		// Low sensitivities plus the padding and silence delays keep a keyboard
+		// click, a cough, or a brief pause from chopping the model's own audio or
+		// ending the learner's turn early.
 		RealtimeInputConfig: &genai.RealtimeInputConfig{
 			AutomaticActivityDetection: &genai.AutomaticActivityDetection{
 				StartOfSpeechSensitivity: genai.StartSensitivityLow,
+				EndOfSpeechSensitivity:   genai.EndSensitivityLow,
 				PrefixPaddingMs:          genai.Ptr(int32(300)),
-				SilenceDurationMs:        genai.Ptr(int32(500)),
+				SilenceDurationMs:        genai.Ptr(int32(650)),
 			},
+			// Keep non-activity frames (room hum, background media) out of the user's turn input.
+			TurnCoverage: genai.TurnCoverageTurnIncludesOnlyActivity,
 		},
 	}
 
