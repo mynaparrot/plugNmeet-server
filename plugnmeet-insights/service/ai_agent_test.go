@@ -1996,7 +1996,7 @@ func TestAIAgentWaitClockReArmingKeepsTheIdleCount(t *testing.T) {
 
 	// The cap holds: re-arming the clock again must not open a third check-in.
 	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
-	env.agent.setModelWait(6, "waiting_for_answer")
+	env.agent.setModelWait(6, "waiting_for_answer", false)
 	env.agent.waitClock.mu.Lock()
 	armed := env.agent.waitClock.timer != nil
 	env.agent.waitClock.mu.Unlock()
@@ -2202,6 +2202,118 @@ func TestAIAgentSpeechWhileWaitingInjectsClockContext(t *testing.T) {
 		return
 	}
 	t.Fatal("no wait clock context was injected")
+}
+
+func waitClockActiveItem(agent *AIAgent) (string, string, bool) {
+	agent.waitClock.mu.Lock()
+	defer agent.waitClock.mu.Unlock()
+	return agent.waitClock.activeTaskText, agent.waitClock.activeAnchorID, agent.waitClock.participantSpokeSinceItem
+}
+
+// A board item the participant already answered by voice must not hold the next
+// check-in: the tutor moved on to a different task in the same turn.
+func TestAIAgentWaitClockDropsAnsweredItemWhenMovingOn(t *testing.T) {
+	registry := mcp.NewRegistry()
+	registry.Register(anchoredTool(mcp.ToolWhiteboardWriteContent, `{"groupId":"group-7","anchorElementId":"el-42"}`))
+	env := newAgentTestEnv(t, registry, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolWhiteboardWriteContent,
+		`{"blocks":[{"text":"My name is _____"}],"expected_user_wait_seconds":30}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "my name is Jon", Final: true})
+	waitFor(t, func() bool {
+		_, _, spoke := waitClockActiveItem(env.agent)
+		return spoke
+	}, "participant answered the active item")
+
+	// The note beside their speech stays advisory instead of locking the item.
+	waitFor(t, func() bool {
+		return hasWaitClockContext(env, "Current workspace item on screen:")
+	}, "wait clock context beside the participant's speech")
+	if hasWaitClockContext(env, "active_item=") {
+		t.Fatalf("the clock note must not lock the item: %v", env.session.Contexts())
+	}
+
+	pushToolCall(t, env, "call-2", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":15,"reason":"try_coffee_sentence"}`)
+	activeText, anchorID, spoke := waitClockActiveItem(env.agent)
+	if activeText != "" || anchorID != "" || spoke {
+		t.Fatalf("expected moving on to drop the answered item, got text=%q anchor=%q spoke=%t", activeText, anchorID, spoke)
+	}
+
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	before := len(env.session.Contexts())
+	env.agent.onWaitClockFired()
+	contexts := env.session.Contexts()[before:]
+	if len(contexts) == 0 {
+		t.Fatalf("the check-in did not run: %v", env.session.Contexts())
+	}
+	checkIn := contexts[len(contexts)-1].Text
+	for _, needle := range []string{"try_coffee_sentence", "do NOT restart"} {
+		if !strings.Contains(checkIn, needle) {
+			t.Fatalf("the check-in must follow up on the new task (%q): %s", needle, checkIn)
+		}
+	}
+	for _, needle := range []string{"My name is _____", "target_element_id", "introduce the first step"} {
+		if strings.Contains(checkIn, needle) {
+			t.Fatalf("the check-in must not resurrect the answered item (%q): %s", needle, checkIn)
+		}
+	}
+}
+
+// A real retry on the same board item keeps it: extending the wait says the task
+// is still open.
+func TestAIAgentWaitClockExtendKeepsTheAnsweredItem(t *testing.T) {
+	registry := mcp.NewRegistry()
+	registry.Register(anchoredTool(mcp.ToolWhiteboardWriteContent, `{"groupId":"group-7","anchorElementId":"el-42"}`))
+	env := newAgentTestEnv(t, registry, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolWhiteboardWriteContent,
+		`{"blocks":[{"text":"My name is _____"}],"expected_user_wait_seconds":20}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "hmm", Final: true})
+	waitFor(t, func() bool {
+		_, _, spoke := waitClockActiveItem(env.agent)
+		return spoke
+	}, "participant answered the active item")
+
+	pushToolCall(t, env, "call-2", mcp.ToolManageUserWaitClock,
+		`{"action":"extend","expected_user_wait_seconds":20,"reason":"writing_name"}`)
+	activeText, anchorID, spoke := waitClockActiveItem(env.agent)
+	if activeText != "My name is _____" || anchorID != "el-42" || spoke {
+		t.Fatalf("expected the extended task to keep the item, got text=%q anchor=%q spoke=%t", activeText, anchorID, spoke)
+	}
+}
+
+// VAD often moves the agent to THINKING before STT finalizes, so a note sent then
+// would only flush into a later turn: it must be skipped.
+func TestAIAgentSpeechWhileThinkingSkipsClockContext(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":10,"reason":"reading_diagram"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "")
+	// The second turn is handled after the first one, so its count proves the
+	// first speech already passed the clock.
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "is this a fraction?", Final: true},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "hello?", Final: true},
+	)
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").TurnsCount == 2
+	}, "both participant turns counted")
+
+	if hasWaitClockContext(env, "Active wait clock:") {
+		t.Fatalf("a running reply must not get a stale clock note: %v", env.session.Contexts())
+	}
 }
 
 func TestLearnerSpeechBuffer(t *testing.T) {

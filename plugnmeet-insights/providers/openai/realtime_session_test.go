@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -757,6 +758,334 @@ func realtimeToolCallEvent(callID, name string) realtime.RealtimeServerEventUnio
 	}
 }
 
+// realtimeToolTurn plays one response that called the given tools, preceded by
+// assistant speech when narrated. The calls are released as call_1, call_2, ...
+func realtimeToolTurn(t *testing.T, s *realtimeAgentSession, narrated bool, toolNames ...string) {
+	t.Helper()
+
+	if narrated {
+		s.handleServerMessage(realtime.RealtimeServerEventUnion{
+			Type: "response.output_audio.delta",
+			OfResponseAudioDeltaEvent: realtime.ResponseAudioDeltaEvent{
+				Delta: base64.StdEncoding.EncodeToString([]byte{1, 2}),
+			},
+		})
+	}
+	output := make([]realtime.ConversationItemUnion, 0, len(toolNames))
+	for i, name := range toolNames {
+		s.handleServerMessage(realtimeToolCallEvent(fmt.Sprintf("call_%d", i+1), name))
+		output = append(output, realtime.ConversationItemUnion{Type: "function_call"})
+	}
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.done",
+		OfResponseDoneEvent: realtime.ResponseDoneEvent{Response: realtime.RealtimeResponse{
+			Status: realtime.RealtimeResponseStatusCompleted,
+			Output: output,
+		}},
+	})
+	drainRealtimeEvents(t, s.Events())
+}
+
+// realtimeResponseDone plays a completed response without tool calls.
+func realtimeResponseDone(s *realtimeAgentSession) {
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.done",
+		OfResponseDoneEvent: realtime.ResponseDoneEvent{Response: realtime.RealtimeResponse{
+			Status: realtime.RealtimeResponseStatusCompleted,
+		}},
+	})
+}
+
+// A narrated turn that only armed the wait clock left nothing to explain: its
+// result must not start a second response, but it has to close the turn because
+// the response that carried the call was never reported as complete.
+func TestRealtimeAgentSessionNarratedWaitClockClosesTurnSilently(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, true, "manage_user_wait_clock")
+	if err := s.SendToolResult("call_1", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	sent := conn.sentEvents()
+	if len(sent) != 1 {
+		t.Fatalf("a narrated wait clock needs no follow-up response: %+v", sent)
+	}
+	events := drainRealtimeEvents(t, s.Events())
+	if len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the silent settle must close the turn: %+v", events)
+	}
+
+	// A late result for a call nobody waits on must not inherit the narration
+	// of the closed batch and report the same turn complete again.
+	if err := s.SendToolResult("stale_call", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("a stale result must not close the turn again: %+v", events)
+	}
+	if s.batchNarrated {
+		t.Fatal("the closed batch must not keep its narration")
+	}
+}
+
+// A knowledge guide that warms up while the model waits on a tool must not force
+// a turn: it goes out with the function_call_output, silently.
+func TestRealtimeAgentSessionNarratedWaitClockFlushesPassiveContext(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, true, "manage_user_wait_clock")
+	if err := s.SendContextText("user", "the lesson PDF is ready: photosynthesis", false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("passive context must wait for the pending tool call: %+v", sent)
+	}
+
+	if err := s.SendToolResult("call_1", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("expected the output and the passive context: %+v", sent)
+	}
+	if sent[0].OfConversationItemCreate.Item.OfFunctionCallOutput == nil {
+		t.Fatalf("the result must go first: %+v", sent[0])
+	}
+	if sent[1].OfConversationItemCreate.Item.OfRealtimeSystemMessageItem == nil {
+		t.Fatalf("passive context must stay a system message: %+v", sent[1].OfConversationItemCreate.Item)
+	}
+	for _, ev := range sent {
+		if ev.OfResponseCreate != nil {
+			t.Fatal("passive context must not start a response")
+		}
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the silent settle must close the turn: %+v", events)
+	}
+}
+
+// A silent write tool must be explained, so its result resumes the conversation
+// and the passive context waits for that explanation.
+func TestRealtimeAgentSessionSilentWriteToolHoldsPassiveContext(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, false, "whiteboard_write_content")
+	if err := s.SendContextText("user", "the lesson PDF is ready: photosynthesis", false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+
+	if err := s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 || sent[1].OfResponseCreate == nil {
+		t.Fatalf("a silent write tool must resume with response.create: %+v", sent)
+	}
+	output := sent[0].OfConversationItemCreate.Item.OfFunctionCallOutput
+	if output == nil || !strings.Contains(output.Output, insights.WriteToolHint) {
+		t.Fatalf("the write hint is missing: %+v", output)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("the turn stays open while the model explains: %+v", events)
+	}
+
+	realtimeResponseDone(s)
+	sent = conn.sentEvents()
+	if len(sent) != 3 || sent[2].OfConversationItemCreate == nil || sent[2].OfResponseCreate != nil {
+		t.Fatalf("the passive context must go out silently after the answer: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the answer must close the turn: %+v", events)
+	}
+}
+
+// Praise followed by a progress save still needs an answer: the result carries
+// the next step of the lesson even though the turn spoke.
+func TestRealtimeAgentSessionBookkeepingOnlyKeepsFollowUp(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, true, "record_learning_progress", "manage_user_wait_clock")
+	if err := s.SendToolResult("call_1", "record_learning_progress", `{"next":"exercise 2"}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 1 {
+		t.Fatalf("an unanswered sibling call must withhold response.create: %+v", sent)
+	}
+
+	if err := s.SendToolResult("call_2", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 3 || sent[2].OfResponseCreate == nil {
+		t.Fatalf("a saved-progress result must resume the lesson: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("the turn stays open for the next step: %+v", events)
+	}
+}
+
+// realtimeWaitClockTurn plays a narrated response whose wait clock call carries argsJSON.
+func realtimeWaitClockTurn(t *testing.T, s *realtimeAgentSession, argsJSON string) {
+	t.Helper()
+
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.output_audio.delta",
+		OfResponseAudioDeltaEvent: realtime.ResponseAudioDeltaEvent{
+			Delta: base64.StdEncoding.EncodeToString([]byte{1, 2}),
+		},
+	})
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.function_call_arguments.done",
+		OfResponseFunctionCallArgumentsDoneEvent: realtime.ResponseFunctionCallArgumentsDoneEvent{
+			CallID:    "call_1",
+			Name:      "manage_user_wait_clock",
+			Arguments: argsJSON,
+		},
+	})
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.done",
+		OfResponseDoneEvent: realtime.ResponseDoneEvent{Response: realtime.RealtimeResponse{
+			Status: realtime.RealtimeResponseStatusCompleted,
+			Output: []realtime.ConversationItemUnion{{Type: "function_call"}},
+		}},
+	})
+	drainRealtimeEvents(t, s.Events())
+}
+
+// Cancelling the old wait after praising a finished task still leads into the next
+// step, so it resumes like a saved progress; set and extend only close the turn.
+func TestRealtimeAgentSessionWaitClockCancelKeepsFollowUp(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeWaitClockTurn(t, s, `{"action":"cancel"}`)
+	if err := s.SendToolResult("call_1", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 || sent[1].OfResponseCreate == nil {
+		t.Fatalf("a cancelled wait must resume with the next step: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("the turn stays open for the next step: %+v", events)
+	}
+
+	for _, action := range []string{"set", "extend"} {
+		conn = &fakeRealtimeAgentConn{}
+		s = newTestRealtimeAgentSession(conn)
+
+		realtimeWaitClockTurn(t, s, fmt.Sprintf(`{"action":%q,"expected_user_wait_seconds":10}`, action))
+		if err := s.SendToolResult("call_1", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		if sent := conn.sentEvents(); len(sent) != 1 {
+			t.Fatalf("%s must close the turn silently: %+v", action, sent)
+		}
+		if events := drainRealtimeEvents(t, s.Events()); len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+			t.Fatalf("%s must close the turn silently: %+v", action, events)
+		}
+	}
+}
+
+// A narrated visible action is what the batch explains, so the progress result of
+// the same turn adds context only and must not start another response.
+func TestRealtimeAgentSessionVisibleActionCancelsProgressFollowUp(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, true, "whiteboard_write_content", "record_learning_progress")
+	if err := s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if err := s.SendToolResult("call_2", "record_learning_progress", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("expected both function call outputs only: %+v", sent)
+	}
+	for _, ev := range sent {
+		if ev.OfResponseCreate != nil {
+			t.Fatal("the narrated action needs no second answer")
+		}
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the silent settle must close the turn: %+v", events)
+	}
+}
+
+// A read result is the answer itself, so the model has to speak after it.
+func TestRealtimeAgentSessionReadOnlyResultKeepsFollowUp(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, true, "evaluate_speech")
+	if err := s.SendToolResult("call_1", "evaluate_speech", `{"score":4}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	sent := conn.sentEvents()
+	if len(sent) != 2 || sent[1].OfResponseCreate == nil {
+		t.Fatalf("a read result must resume the conversation: %+v", sent)
+	}
+	output := sent[0].OfConversationItemCreate.Item.OfFunctionCallOutput
+	if output == nil || strings.Contains(output.Output, insights.WriteToolHint) {
+		t.Fatalf("read results must not carry the write hint: %+v", output)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("the turn stays open for the answer: %+v", events)
+	}
+}
+
+// A failed action may need a retry or a spoken recovery, even after narration.
+func TestRealtimeAgentSessionFailedResultKeepsFollowUp(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, true, "whiteboard_write_content")
+	if err := s.SendToolResult("call_1", "whiteboard_write_content", "delegate offline", true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	sent := conn.sentEvents()
+	if len(sent) != 2 || sent[1].OfResponseCreate == nil {
+		t.Fatalf("a failed action must resume the conversation: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("the turn stays open for the recovery: %+v", events)
+	}
+}
+
+func TestFormatRealtimeToolOutputJSON(t *testing.T) {
+	write := formatRealtimeToolOutputJSON("whiteboard_write_content", `{"ok":true}`, false)
+	if !strings.Contains(write, insights.WriteToolHint) || !strings.Contains(write, `"ok":true`) {
+		t.Fatalf("write results need the hint and their own fields: %s", write)
+	}
+
+	kept := formatRealtimeToolOutputJSON("notepad_write", `{"ok":true,"status":"saved"}`, false)
+	if kept != `{"ok":true,"status":"saved"}` {
+		t.Fatalf("an existing status must be kept as is: %s", kept)
+	}
+
+	if read := formatRealtimeToolOutputJSON("get_poll_results", `{"votes":3}`, false); read != `{"votes":3}` {
+		t.Fatalf("read results must stay untouched: %s", read)
+	}
+	failed := formatRealtimeToolOutputJSON("notepad_write", "delegate offline", true)
+	if strings.Contains(failed, insights.WriteToolHint) || !strings.Contains(failed, "delegate offline") {
+		t.Fatalf("failures must stay untouched: %s", failed)
+	}
+	if raw := formatRealtimeToolOutputJSON("notepad_write", `[1,2]`, false); raw != `[1,2]` {
+		t.Fatalf("a non-object result must stay untouched: %s", raw)
+	}
+}
+
 // A response may call several tools at once: response.create must wait until the
 // last function_call_output is on the wire, and context that arrives in between
 // must not jump the queue.
@@ -812,17 +1141,36 @@ func TestRealtimeAgentSessionMultipleToolCallsWaitForAllOutputs(t *testing.T) {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 	sent = conn.sentEvents()
-	if len(sent) != 5 {
-		t.Fatalf("expected the second output, both deferred events and response.create: %+v", sent)
+	if len(sent) != 4 {
+		t.Fatalf("expected the second output, the deferred image and response.create: %+v", sent)
 	}
 	if callID := sent[1].OfConversationItemCreate.Item.OfFunctionCallOutput.CallID; callID != "call_2" {
 		t.Fatalf("unexpected second function call output: %+v", sent[1])
 	}
-	if sent[2].OfConversationItemCreate == nil || sent[3].OfConversationItemCreate == nil {
+	if sent[2].OfConversationItemCreate == nil {
 		t.Fatalf("deferred context must follow the last output: %+v", sent)
 	}
-	if sent[4].OfResponseCreate == nil {
-		t.Fatalf("response.create must stay last: %+v", sent[4])
+	if sent[3].OfResponseCreate == nil {
+		t.Fatalf("response.create must stay last: %+v", sent[3])
+	}
+
+	// The passive context waited for the answer this tool turn started, because
+	// sending it into that response would have cut it off.
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.done",
+		OfResponseDoneEvent: realtime.ResponseDoneEvent{Response: realtime.RealtimeResponse{
+			Status: realtime.RealtimeResponseStatusCompleted,
+		}},
+	})
+	sent = conn.sentEvents()
+	if len(sent) != 5 || sent[4].OfConversationItemCreate == nil {
+		t.Fatalf("the passive context must go out after the answer: %+v", sent)
+	}
+	if sent[4].OfConversationItemCreate.Item.OfRealtimeSystemMessageItem == nil {
+		t.Fatalf("passive context must stay a system message: %+v", sent[4].OfConversationItemCreate.Item)
+	}
+	if sent[4].OfResponseCreate != nil {
+		t.Fatal("passive context must never start a response")
 	}
 }
 

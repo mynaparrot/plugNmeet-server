@@ -35,6 +35,46 @@ const (
 // ErrRealtimeNotSupported is returned by providers without realtime support.
 var ErrRealtimeNotSupported = errors.New("insights: realtime session not supported by provider")
 
+// WriteToolHint tells the model that a write tool already reached the
+// participant's screen. Without it a bare {"ok":true} acknowledgement reads like
+// "nothing happened yet", and the model calls the tool a second time.
+const WriteToolHint = "done: this action is already visible to the participant. Do not call this tool again with the same arguments; tell the participant what you did."
+
+// readOnlyTools hold the tools that return a payload the model needs in order to answer.
+var readOnlyTools = map[string]struct{}{
+	"notepad_read":                {},
+	"whiteboard_capture_snapshot": {},
+	"get_poll_results":            {},
+	"get_room_info":               {},
+	"fetch_external_knowledge":    {},
+	"evaluate_speech":             {},
+}
+
+// IsReadOnlyTool reports whether a tool only reads state, so the model must wait
+// for its payload instead of speaking over it.
+func IsReadOnlyTool(toolName string) bool {
+	_, ok := readOnlyTools[toolName]
+	return ok || strings.HasPrefix(toolName, "ext_")
+}
+
+// IsInvisibleTool reports whether a tool leaves nothing in the room for the model
+// to explain, so it must not claim the narration of its turn.
+func IsInvisibleTool(toolName string) bool {
+	return toolName == "report_off_topic_attempt" || toolName == "manage_user_wait_clock"
+}
+
+// IsBookkeepingTool reports whether a tool only stores internal state: saving
+// progress leaves nothing on the board, the notepad or the quiz to explain.
+func IsBookkeepingTool(toolName string) bool {
+	return toolName == "record_learning_progress"
+}
+
+// IsVisibleActionTool reports whether a tool changes what the participant sees,
+// which is what the model explains once the call has settled.
+func IsVisibleActionTool(toolName string) bool {
+	return !IsReadOnlyTool(toolName) && !IsInvisibleTool(toolName) && !IsBookkeepingTool(toolName)
+}
+
 // RealtimeEvent is a single item on a session's Events() channel.
 // Only the fields relevant to Type are populated.
 type RealtimeEvent struct {

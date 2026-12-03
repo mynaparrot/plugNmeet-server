@@ -141,17 +141,12 @@ func buildFunctionDeclarations(tools []*insights.MCPToolSpec) []*genai.FunctionD
 func buildLiveFunctionDeclarations(tools []*insights.MCPToolSpec) []*genai.FunctionDeclaration {
 	decls := buildFunctionDeclarations(tools)
 	for _, decl := range decls {
-		if !isReadOnlyTool(decl.Name) {
+		if !insights.IsReadOnlyTool(decl.Name) {
 			decl.Behavior = genai.BehaviorNonBlocking
 		}
 	}
 	return decls
 }
-
-// writeToolHint tells the model that the effect of a write tool is already on
-// the participant's screen. Without it a bare {"ok":true} acknowledgement reads
-// like "nothing happened yet", and the model calls the tool a second time.
-const writeToolHint = "done: this action is already visible to the participant. Do not call this tool again with the same arguments; tell the participant what you did."
 
 // functionResponsePayload shapes a tool result the way Gemini expects:
 // the "output" key for results, the "error" key for failures.
@@ -170,8 +165,8 @@ func functionResponsePayload(toolName, resultJSON string, isError bool) map[stri
 	}
 
 	payload := map[string]any{key: value}
-	if !isError && !isReadOnlyTool(toolName) {
-		payload["status"] = writeToolHint
+	if !isError && !insights.IsReadOnlyTool(toolName) {
+		payload["status"] = insights.WriteToolHint
 	}
 	return payload
 }
@@ -599,13 +594,13 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 			s.turnActive = true
 			s.pendingCalls[ev.CallID] = struct{}{}
 			s.turnCalls[ev.CallID] = struct{}{}
-			if isBookkeepingTool(ev.ToolName) {
+			if insights.IsBookkeepingTool(ev.ToolName) {
 				// The turn may have spoken, but only saved progress: its result
 				// carries the next step of the lesson.
 				if !s.turnAction {
 					s.soloProgress[ev.CallID] = struct{}{}
 				}
-			} else if !isInvisibleTool(ev.ToolName) {
+			} else if !insights.IsInvisibleTool(ev.ToolName) {
 				// A visible action is what this turn explains, so the progress
 				// result of the same turn adds context only.
 				s.turnAction = true
@@ -799,41 +794,6 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 	})
 }
 
-// readOnlyTools return a payload the model needs in order to answer.
-var readOnlyTools = map[string]struct{}{
-	"notepad_read":                {},
-	"whiteboard_capture_snapshot": {},
-	"get_poll_results":            {},
-	"get_room_info":               {},
-	"fetch_external_knowledge":    {},
-	"evaluate_speech":             {},
-}
-
-// isReadOnlyTool reports whether a tool only reads state, so the model must wait
-// for its payload instead of speaking over it.
-func isReadOnlyTool(toolName string) bool {
-	_, ok := readOnlyTools[toolName]
-	return ok || strings.HasPrefix(toolName, "ext_")
-}
-
-// toolReportOffTopic files a boundary report without touching the room.
-const toolReportOffTopic = "report_off_topic_attempt"
-
-// toolManageUserWaitClock arms the agent's own silence check-in in b-server.
-const toolManageUserWaitClock = "manage_user_wait_clock"
-
-// isInvisibleTool reports whether a tool leaves nothing in the room for the
-// model to explain, so it must not claim the narration of its turn.
-func isInvisibleTool(toolName string) bool {
-	return toolName == toolReportOffTopic || toolName == toolManageUserWaitClock
-}
-
-// isBookkeepingTool reports whether a tool only stores internal state, so its
-// call leaves nothing on the board, the notepad or the quiz to explain.
-func isBookkeepingTool(toolName string) bool {
-	return toolName == "record_learning_progress"
-}
-
 // toolResponseScheduling decides whether a tool result resumes generation.
 //
 // A result that arrives while a sibling call is still running stays silent:
@@ -856,7 +816,7 @@ func toolResponseScheduling(toolName string, isError, narrated, settled bool) ge
 		return genai.FunctionResponseSchedulingSilent
 	}
 	// A failure may need a retry or a spoken recovery.
-	if isError || isReadOnlyTool(toolName) || !narrated {
+	if isError || insights.IsReadOnlyTool(toolName) || !narrated {
 		return genai.FunctionResponseSchedulingWhenIdle
 	}
 	return genai.FunctionResponseSchedulingSilent

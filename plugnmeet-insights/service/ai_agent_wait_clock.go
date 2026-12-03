@@ -69,6 +69,9 @@ type aiAgentWaitClock struct {
 	// instead of writing a new question while it is still unanswered.
 	activeTaskText string
 	activeAnchorID string
+	// participantSpokeSinceItem says the participant answered the active item by voice,
+	// so moving on with the next turn may drop it.
+	participantSpokeSinceItem bool
 }
 
 // manageUserWaitClockTool declares the model's own pacing control.
@@ -81,9 +84,10 @@ func manageUserWaitClockTool(agent *AIAgent) *mcp.Tool {
 		Spec: &insights.MCPToolSpec{
 			Name: mcp.ToolManageUserWaitClock,
 			Description: "Set, extend, or cancel the silence wait clock (expected_user_wait_seconds) that triggers your " +
-				"automatic check-in when the participant stays quiet after you speak. Call this on pure voice turns " +
-				"(e.g. 4-6s after your opening greeting, 10-15s after a spoken question or explanation) and whenever the " +
-				"participant speaks mid-task to adjust or cancel the wait time.",
+				"automatic check-in when the participant stays quiet after you speak. IMPORTANT: 'set' and 'extend' end your " +
+				"turn into silent listening without another model turn — always speak your complete question, example, or " +
+				"explanation (and call any whiteboard/notepad tool) in the SAME turn before calling this tool; never promise " +
+				"an example or action for after this call. Use 'cancel' when the current task is complete.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -123,7 +127,7 @@ func manageUserWaitClockTool(agent *AIAgent) *mcp.Tool {
 			switch action {
 			case "set", "extend":
 				seconds = clampWaitSeconds(in.ExpectedWait)
-				agent.setModelWait(seconds, strings.TrimSpace(in.Reason))
+				agent.setModelWait(seconds, strings.TrimSpace(in.Reason), action == "extend")
 			case "cancel":
 				agent.cancelModelWait()
 			default:
@@ -156,10 +160,16 @@ func clampWaitSeconds(seconds int) int {
 }
 
 // setModelWait stores an explicit wait and re-arms the clock when the agent is
-// already idle in LISTENING.
-func (a *AIAgent) setModelWait(seconds int, reason string) {
+// already idle in LISTENING. 'set' on a turn that answers the active item drops
+// that item; 'extend' keeps the participant on it.
+func (a *AIAgent) setModelWait(seconds int, reason string, extend bool) {
 	wc := &a.waitClock
 	wc.mu.Lock()
+	if extend {
+		wc.participantSpokeSinceItem = false
+	} else if wc.participantSpokeSinceItem {
+		a.clearActiveItemLocked()
+	}
 	wc.modelWait = time.Duration(clampWaitSeconds(seconds)) * time.Second
 	wc.reason = reason
 	wc.mu.Unlock()
@@ -171,10 +181,18 @@ func (a *AIAgent) setModelWait(seconds int, reason string) {
 func (a *AIAgent) cancelModelWait() {
 	wc := &a.waitClock
 	wc.mu.Lock()
+	a.clearActiveItemLocked()
 	wc.modelWait = 0
 	wc.reason = ""
 	wc.participantEdited = false
 	wc.mu.Unlock()
+}
+
+// clearActiveItemLocked forgets the item the lesson was on.
+func (a *AIAgent) clearActiveItemLocked() {
+	a.waitClock.activeTaskText = ""
+	a.waitClock.activeAnchorID = ""
+	a.waitClock.participantSpokeSinceItem = false
 }
 
 // waitClockToolMeta is the part of a tool call's arguments the clock reads: how
@@ -284,9 +302,12 @@ func (a *AIAgent) onToolCallWaitClock(toolName, argsJSON string) {
 			a.resetWorkspaceWaitLocked()
 		case "clear_board":
 			// The board no longer shows an item to stay on.
-			wc.activeTaskText = ""
-			wc.activeAnchorID = ""
+			a.clearActiveItemLocked()
 		}
+
+	case mcp.ToolWhiteboardLaserPoint:
+		// Pointing back at the item keeps it active for this turn.
+		wc.participantSpokeSinceItem = false
 
 	case mcp.ToolCreateQuiz, mcp.ToolCreatePoll:
 		wc.quizOpen = true
@@ -294,10 +315,12 @@ func (a *AIAgent) onToolCallWaitClock(toolName, argsJSON string) {
 
 	case mcp.ToolClosePoll:
 		wc.quizOpen = false
+		a.clearActiveItemLocked()
 
 	case mcp.ToolRecordLearningProgress:
 		wc.participantEdited = false
 		wc.quizOpen = false
+		a.clearActiveItemLocked()
 	}
 
 	// A new item on screen replaces the previous one, so the next check-in talks
@@ -305,6 +328,7 @@ func (a *AIAgent) onToolCallWaitClock(toolName, argsJSON string) {
 	if summary := summarizeActiveToolText(toolName, meta); summary != "" {
 		wc.activeTaskText = summary
 		wc.activeAnchorID = ""
+		wc.participantSpokeSinceItem = false
 	}
 
 	if meta.ExpectedWait > 0 && toolName != mcp.ToolManageUserWaitClock {
@@ -320,6 +344,7 @@ func (a *AIAgent) resetWorkspaceWaitLocked() {
 	a.waitClock.participantEdited = false
 	a.waitClock.modelWait = 0
 	a.waitClock.reason = ""
+	a.clearActiveItemLocked()
 }
 
 // agentState returns the current runtime state.
@@ -478,9 +503,13 @@ func (a *AIAgent) onWaitClockFired() {
 				"if this current item is a demo walkthrough, diagram, or explanation, briefly highlight one key takeaway on THIS item%s and ask if they have any questions about it or are ready to move to the next section. "+
 				"Also call manage_user_wait_clock to set the next wait duration.",
 				int(waited.Seconds()), SanitizeUntrustedToolText(reason, 60), activeText, anchorHint, anchorHint)
-		} else {
+		} else if strings.EqualFold(strings.TrimSpace(reason), "greeting_reply") {
 			prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet. "+
 				"In 1-2 short, warm sentences, check if they are ready or gently introduce the first step, and call manage_user_wait_clock to set the next wait duration.",
+				int(waited.Seconds()), SanitizeUntrustedToolText(reason, 60))
+		} else {
+			prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet. "+
+				"In 1-2 short, warm sentences, gently follow up or offer a brief hint on what you just asked — do NOT restart the lesson from the beginning — and call manage_user_wait_clock to set the next wait duration.",
 				int(waited.Seconds()), SanitizeUntrustedToolText(reason, 60))
 		}
 	case wc.consecutiveIdle == 1:
@@ -519,12 +548,21 @@ func (a *AIAgent) onWaitClockParticipantEdit(reason string) {
 // onWaitClockUserSpeech resets the clock and tells the model what it is pacing,
 // so it can adjust or cancel the wait alongside the participant's words.
 func (a *AIAgent) onWaitClockUserSpeech() {
+	// A note is only useful before a reply starts: VAD often moves the agent to
+	// THINKING before STT finalizes, and a passive note sent then lands at the end
+	// of a later turn instead.
+	state := a.agentState()
+	isListening := state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING && !state.speaking
+
 	wc := &a.waitClock
 	wc.mu.Lock()
 	wc.consecutiveIdle = 0
+	if wc.activeTaskText != "" {
+		wc.participantSpokeSinceItem = true
+	}
 	active := wc.modelWait > 0 || wc.workspaceUnlocked || wc.quizOpen || wc.participantEdited
 	var note string
-	if active {
+	if active && isListening {
 		remaining := int(time.Until(wc.armedAt.Add(wc.armedDuration)).Seconds())
 		if remaining < 0 {
 			remaining = 0
@@ -536,7 +574,8 @@ func (a *AIAgent) onWaitClockUserSpeech() {
 			SanitizeUntrustedToolText(wc.reason, 60), int(wc.armedDuration.Seconds()), remaining,
 			wc.workspaceUnlocked, wc.participantEdited)
 		if wc.activeTaskText != "" {
-			note += fmt.Sprintf(" The active item currently on screen is active_item=%q — stay on it and do not write a new question until it is finished.", wc.activeTaskText)
+			note += fmt.Sprintf(" Current workspace item on screen: %q (stay on it only if still unfinished; "+
+				"if the participant answered it or asked to move on, advance normally).", wc.activeTaskText)
 		}
 	}
 	wc.mu.Unlock()
@@ -564,6 +603,8 @@ func (a *AIAgent) onWaitClockExternalActivity() {
 	a.waitClock.consecutiveIdle = 0
 	a.waitClock.quizOpen = false
 	a.waitClock.countdownUntil = time.Time{}
+	// A poll answer or a countdown expiry closes the item the clock waited on.
+	a.clearActiveItemLocked()
 }
 
 // canAcceptParticipantAudio reports whether participant audio may reach the provider yet. Microphone frames that

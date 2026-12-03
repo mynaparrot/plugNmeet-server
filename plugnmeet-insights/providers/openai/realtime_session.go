@@ -225,6 +225,31 @@ func formatToolOutputJSON(resultJSON string, isError bool) string {
 	return string(payload)
 }
 
+// formatRealtimeToolOutputJSON adds the write hint to a tool result, the way the Gemini provider does:
+// the model must know that the action already reached the participant's screen. Read results and failures stay untouched,
+// and so does a result that is not a JSON object or already carries a status.
+func formatRealtimeToolOutputJSON(toolName, resultJSON string, isError bool) string {
+	output := formatToolOutputJSON(resultJSON, isError)
+	if isError || insights.IsReadOnlyTool(toolName) {
+		return output
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(output), &payload); err != nil || payload == nil {
+		return output
+	}
+	if _, ok := payload["status"]; ok {
+		return output
+	}
+	payload["status"] = insights.WriteToolHint
+
+	enriched, err := json.Marshal(payload)
+	if err != nil {
+		return output
+	}
+	return string(enriched)
+}
+
 func defaultArgsJSON(args string) string {
 	if strings.TrimSpace(args) == "" {
 		return "{}"
@@ -446,9 +471,24 @@ type realtimeAgentSession struct {
 	// deferredEvents holds context that arrived during a tool turn; it goes out
 	// right before the response.create that resumes the conversation.
 	deferredEvents []realtime.RealtimeClientEventUnionParam
+	// deferredPassiveEvents holds context that must not force a turn: it waits
+	// while the model answers or waits on a tool, and goes out silently after.
+	deferredPassiveEvents []realtime.RealtimeClientEventUnionParam
 	// responseActive reports whether the server is still working on a response:
 	// response.create is rejected until it reports response.done.
 	responseActive bool
+	// currentResponseNarrated reports whether the running response spoke yet, so
+	// a write tool it called reads as already explained.
+	currentResponseNarrated bool
+	// batchNarrated is the narration of the response whose tool calls are pending.
+	batchNarrated bool
+	// batchHadError reports whether one of the pending calls failed.
+	batchHadError bool
+	// batchHasReadOnly, batchHasBookkeeping and batchHasVisibleAction classify the
+	// calls of the pending batch, which decide whether their results resume.
+	batchHasReadOnly      bool
+	batchHasBookkeeping   bool
+	batchHasVisibleAction bool
 
 	// emitMu guards eventsClosed, so a send can never race with the close.
 	emitMu       sync.Mutex
@@ -510,12 +550,16 @@ func (s *realtimeAgentSession) SendContextText(role, text string, triggerRespons
 		})
 	}
 
-	events := []realtime.RealtimeClientEventUnionParam{create}
-	if triggerResponse {
-		events = append(events, realtime.RealtimeClientEventUnionParam{OfResponseCreate: &realtime.ResponseCreateEventParam{}})
+	if !triggerResponse {
+		// A passive context, such as a knowledge guide that finished warming up,
+		// must never cut into the turn the model is composing.
+		return s.dispatchPassive(create)
 	}
 
-	return s.dispatch(events...)
+	return s.dispatch(
+		create,
+		realtime.RealtimeClientEventUnionParam{OfResponseCreate: &realtime.ResponseCreateEventParam{}},
+	)
 }
 
 func (s *realtimeAgentSession) SendImage(mimeType string, data []byte, caption string) error {
@@ -547,7 +591,7 @@ func (s *realtimeAgentSession) SendImage(mimeType string, data []byte, caption s
 func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON string, isError bool) error {
 	item := realtime.RealtimeClientEventParamOfConversationItemCreate(realtime.RealtimeConversationItemFunctionCallOutputParam{
 		CallID: callID,
-		Output: formatToolOutputJSON(resultJSON, isError),
+		Output: formatRealtimeToolOutputJSON(toolName, resultJSON, isError),
 	})
 
 	s.toolMu.Lock()
@@ -557,11 +601,23 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 	// response.create sent now is rejected with function_call_outputs_required.
 	settled := len(s.pendingToolCalls) == 0
 	pendingRemaining := len(s.pendingToolCalls)
+	if isError {
+		s.batchHadError = true
+	}
+	s.trackBatchCall(toolName)
+	needsFollowUp := s.needsFollowUp()
+	if settled {
+		// The batch is over: a later result for an unknown call must not
+		// inherit its narration or its classifications.
+		s.resetBatch()
+	}
+
 	if s.responseActive {
 		// The server still works on a response, so it rejects the item and the
 		// response.create until response.done: the batch waits for that flush.
+		// That response closes the turn itself when it does not call a tool.
 		s.deferredEvents = append(s.deferredEvents, item)
-		if settled && !deferredTriggersResponse(s.deferredEvents) {
+		if settled && needsFollowUp && !deferredTriggersResponse(s.deferredEvents) {
 			s.deferredEvents = append(s.deferredEvents, realtime.RealtimeClientEventUnionParam{OfResponseCreate: &realtime.ResponseCreateEventParam{}})
 		}
 		s.toolMu.Unlock()
@@ -572,14 +628,23 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 			"isError":          isError,
 			"settled":          settled,
 			"pendingRemaining": pendingRemaining,
+			"followUpNeeded":   needsFollowUp,
 		}).Debug("openai realtime: tool result deferred until the running response is done")
 		return nil
 	}
 
-	var deferred []realtime.RealtimeClientEventUnionParam
+	var deferred, passive []realtime.RealtimeClientEventUnionParam
+	triggered := false
 	if settled {
 		deferred = s.deferredEvents
 		s.deferredEvents = nil
+		triggered = deferredTriggersResponse(deferred)
+		if !needsFollowUp && !triggered {
+			// Nothing resumes the conversation, so the context held back during
+			// the tool call goes out silently and the turn closes here.
+			passive = s.deferredPassiveEvents
+			s.deferredPassiveEvents = nil
+		}
 	}
 	s.toolMu.Unlock()
 
@@ -590,7 +655,10 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 		}).Warn("openai realtime: tool result for a call that was not pending")
 	}
 
-	followUp := settled && !deferredTriggersResponse(deferred)
+	followUp := settled && needsFollowUp && !triggered
+	// Only a call this session was waiting on closes the turn; a stale result
+	// must not report the turn as complete a second time.
+	settledSilently := pending && settled && !needsFollowUp && !triggered
 	s.logger.WithFields(logrus.Fields{
 		"callId":           callID,
 		"tool":             toolName,
@@ -598,17 +666,74 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 		"settled":          settled,
 		"pendingRemaining": pendingRemaining,
 		"deferredFlushed":  len(deferred),
+		"passiveFlushed":   len(passive),
 		"followUpResponse": followUp,
 	}).Debug("openai realtime: sending tool result")
 
-	events := make([]realtime.RealtimeClientEventUnionParam, 0, 2+len(deferred))
+	events := make([]realtime.RealtimeClientEventUnionParam, 0, 2+len(deferred)+len(passive))
 	events = append(events, item)
 	events = append(events, deferred...)
+	events = append(events, passive...)
 	if followUp {
 		events = append(events, realtime.RealtimeClientEventUnionParam{OfResponseCreate: &realtime.ResponseCreateEventParam{}})
 	}
 
-	return s.send(events...)
+	if err := s.send(events...); err != nil {
+		return err
+	}
+	if settledSilently {
+		// A response that called a function is never reported as a finished
+		// turn, so the silent settle closes it for the wait clock.
+		s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
+	}
+	return nil
+}
+
+// resetBatch clears the classification of the finished batch, so a late result or an unknown call cannot inherit it.
+// toolMu must be held.
+func (s *realtimeAgentSession) resetBatch() {
+	s.batchNarrated = false
+	s.batchHadError = false
+	s.batchHasReadOnly = false
+	s.batchHasBookkeeping = false
+	s.batchHasVisibleAction = false
+}
+
+// trackBatchCall records how one answered call affects the follow-up decision.
+// The categories are exclusive: a result that only reads state, only stores
+// progress, changes nothing, or is the visible action of its turn.
+func (s *realtimeAgentSession) trackBatchCall(toolName string) {
+	switch {
+	case insights.IsReadOnlyTool(toolName):
+		s.batchHasReadOnly = true
+	case insights.IsBookkeepingTool(toolName):
+		s.batchHasBookkeeping = true
+	case insights.IsVisibleActionTool(toolName):
+		s.batchHasVisibleAction = true
+	}
+}
+
+// isWaitClockCancel reports whether the call cleared the wait clock for a finished task.
+func isWaitClockCancel(toolName, argsJSON string) bool {
+	if toolName != "manage_user_wait_clock" {
+		return false
+	}
+	var args struct {
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(args.Action), "cancel")
+}
+
+// needsFollowUp reports whether the settled batch still needs the model to speak.
+// It does after a failure, a silent turn, a read result, or a turn that only
+// saved progress; a visible action that was already narrated needs no answer.
+// toolMu must be held.
+func (s *realtimeAgentSession) needsFollowUp() bool {
+	soloProgress := s.batchHasBookkeeping && !s.batchHasVisibleAction
+	return s.batchHadError || !s.batchNarrated || s.batchHasReadOnly || soloProgress
 }
 
 // deferredTriggersResponse reports whether the batch already asks the model to
@@ -650,6 +775,20 @@ func (s *realtimeAgentSession) dispatch(events ...realtime.RealtimeClientEventUn
 	return s.send(events...)
 }
 
+// dispatchPassive sends context that must not force a turn, or holds it back
+// while the model answers or waits on a tool: sending now would make it cut into
+// its own reply. It is never released together with a response.create.
+func (s *realtimeAgentSession) dispatchPassive(create realtime.RealtimeClientEventUnionParam) error {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	if len(s.pendingToolCalls) > 0 || s.responseActive {
+		s.deferredPassiveEvents = append(s.deferredPassiveEvents, create)
+		return nil
+	}
+	return s.send(create)
+}
+
 // completeResponse registers every tool call of the finished response and hands
 // them to the caller. The whole set is registered before the first call is
 // emitted, so a fast tool can never resume the conversation while a sibling call
@@ -663,12 +802,17 @@ func (s *realtimeAgentSession) completeResponse(status realtime.RealtimeResponse
 	defer s.toolMu.Unlock()
 
 	s.responseActive = false
+	// This response is the batch its tool results belong to.
+	narrated := s.currentResponseNarrated
+	s.currentResponseNarrated = false
+	s.resetBatch()
 
 	if status == realtime.RealtimeResponseStatusFailed {
 		// A failed response abandons its tool turn: its calls can no longer be
 		// answered, so waiting for them would block every later turn.
 		s.pendingToolCalls = make(map[string]struct{})
 		s.deferredEvents = nil
+		s.deferredPassiveEvents = nil
 		return nil, nil
 	}
 
@@ -679,12 +823,29 @@ func (s *realtimeAgentSession) completeResponse(status realtime.RealtimeResponse
 		}
 	}
 	if len(s.pendingToolCalls) > 0 {
+		// Only a response whose calls are pending owns a batch: the narration and
+		// the call categories are read when its results settle.
+		s.batchNarrated = narrated
+		for _, call := range calls {
+			s.trackBatchCall(call.ToolName)
+			// Cancelling the old wait after praising a finished task is bookkeeping:
+			// the result may still lead into the next step.
+			if isWaitClockCancel(call.ToolName, call.ArgsJSON) {
+				s.batchHasBookkeeping = true
+			}
+		}
 		// The queue keeps waiting for the last function_call_output.
 		return calls, nil
 	}
 
 	deferred := s.deferredEvents
 	s.deferredEvents = nil
+	if !deferredTriggersResponse(deferred) {
+		// No new response is starting, so nothing is left to talk over: the
+		// passive context can go out silently.
+		deferred = append(deferred, s.deferredPassiveEvents...)
+		s.deferredPassiveEvents = nil
+	}
 	return calls, deferred
 }
 
@@ -791,8 +952,10 @@ func (s *realtimeAgentSession) handleServerMessage(msg realtime.RealtimeServerEv
 		}
 	}
 
+	narrated := false
 	for _, ev := range translateRealtimeServerEvent(msg) {
-		if ev.Type == insights.RealtimeEventToolCall {
+		switch ev.Type {
+		case insights.RealtimeEventToolCall:
 			s.queuedToolCalls = append(s.queuedToolCalls, ev)
 			s.logger.WithFields(logrus.Fields{
 				"callId":  ev.CallID,
@@ -800,16 +963,29 @@ func (s *realtimeAgentSession) handleServerMessage(msg realtime.RealtimeServerEv
 				"argsLen": len(ev.ArgsJSON),
 			}).Debug("openai realtime: tool call queued")
 			continue
+		case insights.RealtimeEventAudioDelta:
+			narrated = true
+		case insights.RealtimeEventTranscriptAgent:
+			if strings.TrimSpace(ev.Text) != "" {
+				narrated = true
+			}
 		}
 		if !s.emit(ev) {
 			return false
 		}
+	}
+	if narrated {
+		// The response explained itself, so the tools it calls need no answer.
+		s.toolMu.Lock()
+		s.currentResponseNarrated = true
+		s.toolMu.Unlock()
 	}
 
 	switch msg.Type {
 	case "response.created":
 		s.toolMu.Lock()
 		s.responseActive = true
+		s.currentResponseNarrated = false
 		s.toolMu.Unlock()
 		s.logger.WithField("responseId", msg.OfResponseCreatedEvent.Response.ID).Debug("openai realtime: response started")
 

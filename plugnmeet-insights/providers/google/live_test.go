@@ -255,12 +255,12 @@ func TestIsReadOnlyTool(t *testing.T) {
 		"evaluate_speech",
 	}
 	for _, name := range readOnly {
-		if !isReadOnlyTool(name) {
+		if !insights.IsReadOnlyTool(name) {
 			t.Errorf("%s must be read-only", name)
 		}
 	}
 	for _, name := range []string{"notepad_write", "whiteboard_draw_diagram", "create_poll"} {
-		if isReadOnlyTool(name) {
+		if insights.IsReadOnlyTool(name) {
 			t.Errorf("%s must not be read-only", name)
 		}
 	}
