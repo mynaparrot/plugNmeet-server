@@ -3,6 +3,7 @@ package insightsservice
 import (
 	"encoding/binary"
 	"errors"
+	"strings"
 	"sync"
 
 	mediasdk "github.com/livekit/media-sdk"
@@ -36,18 +37,18 @@ type learnerSpeechBuffer struct {
 	preRoll []int16
 	// utterance is the clip of the current turn, seeded with the pre-roll.
 	utterance []int16
-	// speechLen is len(utterance) at the last speech frame, so trailing
-	// silence can be dropped without losing the speech before it.
+	// speechLen is len(utterance) at the last speech frame, so trailing silence can be dropped without losing the speech before it.
 	speechLen int
 	silence   int
 	capturing bool
-	// resetOnNextSpeech starts a fresh clip: the agent finished its turn, so
-	// whatever the participant says next is a new utterance.
+	// resetOnNextSpeech starts a fresh clip: the agent finished its turn, so whatever the participant says next is a new utterance.
 	resetOnNextSpeech bool
+	// speakerID is the participant the current clip was captured from.
+	speakerID string
 }
 
 // add feeds one participant frame into the clip.
-func (b *learnerSpeechBuffer) add(sample mediasdk.PCM16Sample) {
+func (b *learnerSpeechBuffer) add(userID string, sample mediasdk.PCM16Sample) {
 	if len(sample) == 0 {
 		return
 	}
@@ -64,6 +65,7 @@ func (b *learnerSpeechBuffer) add(sample mediasdk.PCM16Sample) {
 		b.silence = 0
 		b.capturing = true
 		b.resetOnNextSpeech = false
+		b.speakerID = strings.TrimSpace(userID)
 	}
 	b.appendPreRoll(sample)
 
@@ -71,6 +73,9 @@ func (b *learnerSpeechBuffer) add(sample mediasdk.PCM16Sample) {
 		return
 	}
 	if speech {
+		if u := strings.TrimSpace(userID); u != "" {
+			b.speakerID = u
+		}
 		b.appendSample(sample)
 		b.speechLen = len(b.utterance)
 		b.silence = 0
@@ -98,20 +103,21 @@ func (b *learnerSpeechBuffer) onTurnComplete() {
 	b.resetOnNextSpeech = true
 }
 
-// wav returns the captured clip as a mono 16 kHz PCM16 RIFF/WAVE buffer.
-func (b *learnerSpeechBuffer) wav() ([]byte, error) {
+// wav returns the captured clip as a mono 16 kHz PCM16 RIFF/WAVE buffer, plus the participant it belongs to.
+func (b *learnerSpeechBuffer) wav() ([]byte, string, error) {
 	b.mu.Lock()
 	// Trim the silence after the last spoken frame, keeping the pauses inside
 	// the utterance.
 	limit := min(b.speechLen, len(b.utterance))
 	samples := append([]int16(nil), b.utterance[:limit]...)
+	speakerID := b.speakerID
 	b.mu.Unlock()
 
 	if len(samples) < learnerSpeechMinSamples {
-		return nil, errLearnerSpeechTooShort
+		return nil, "", errLearnerSpeechTooShort
 	}
 
-	return encodePCM16WAV(samples, learnerSpeechSampleRate), nil
+	return encodePCM16WAV(samples, learnerSpeechSampleRate), speakerID, nil
 }
 
 func (b *learnerSpeechBuffer) appendPreRoll(sample mediasdk.PCM16Sample) {
@@ -171,8 +177,8 @@ func encodePCM16WAV(samples []int16, sampleRate int) []byte {
 	return out
 }
 
-// LatestUserSpeechWAV returns the participant's latest utterance as a mono
-// 16 kHz WAV, which the speech evaluation tool sends to the examiner model.
-func (a *AIAgent) LatestUserSpeechWAV() ([]byte, error) {
+// LatestUserSpeechWAV returns the participant's latest utterance as a mono 16 kHz WAV,
+// which the speech evaluation tool sends to the examiner model, plus the participant it was captured from.
+func (a *AIAgent) LatestUserSpeechWAV() ([]byte, string, error) {
 	return a.speech.wav()
 }

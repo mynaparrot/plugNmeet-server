@@ -58,7 +58,11 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 	hasSession := telemetry != nil && (telemetry.SessionID != "" || telemetry.StartedAt > 0 || telemetry.TurnsCount > 0 ||
 		telemetry.InputTokens > 0 || telemetry.OutputTokens > 0 || telemetry.AudioMillis > 0 || len(progressMap) > 0)
 	if !hasSession {
-		if m.artifactModel != nil && roomTableId > 0 && (telemetry.SummaryInputTokens > 0 || telemetry.SummaryOutputTokens > 0) {
+		// The knowledge prefetch and the pre-session image reading both spend
+		// tokens before the learner arrives, so either one alone is billed.
+		if m.artifactModel != nil && roomTableId > 0 && telemetry != nil &&
+			(telemetry.SummaryInputTokens > 0 || telemetry.SummaryOutputTokens > 0 ||
+				telemetry.VisionInputTokens > 0 || telemetry.VisionOutputTokens > 0) {
 			if err := m.artifactModel.CreateAIAgentTokenUsageArtifact(roomTableId, roomId, roomSid, telemetry, m.logger); err != nil {
 				log.WithError(err).Error("failed to create the ai agent token usage artifact")
 			}
@@ -75,6 +79,9 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 	// and the usage artifact all carry the same participant.
 	learner := m.aiAgentSessionLearner(cleanupCtx, roomId, telemetry)
 	insightsservice.ApplyAIAgentSessionLearner(summary, learner)
+	// The names are resolved before the synthesis, so the model summarizes a
+	// class or a breakout room by who actually spoke, not by user id.
+	m.resolveSpeechEvaluationNames(roomId, summary)
 
 	var promptTokens, completionTokens uint32
 	summarizeModel := m.synthesizeSessionSummary(cleanupCtx, roomId, summary, telemetry, &promptTokens, &completionTokens, log)
@@ -88,6 +95,46 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 	m.redisService.DeleteAIAgentSessionData(cleanupCtx, roomId)
 	m.cleanupRoomState(cleanupCtx, roomId)
 	return summary
+}
+
+// resolveSpeechEvaluationNames fills the participant names of the speech
+// scorecard, so both the summary artifact and the model that synthesizes it see
+// the real student names.
+func (m *AIAgentModel) resolveSpeechEvaluationNames(roomId string, summary *plugnmeet.AIAgentSessionSummary) {
+	speech := summary.GetSpeechEvaluation()
+	if speech == nil {
+		return
+	}
+
+	// A student with several attempts is resolved once, not once per attempt and
+	// participant entry.
+	names := make(map[string]*string, len(speech.GetParticipants())+len(speech.GetAttempts()))
+	nameFor := func(userId string) *string {
+		if userId == "" {
+			return nil
+		}
+		if name, ok := names[userId]; ok {
+			return name
+		}
+		var name *string
+		if learner := summary.GetUserInfo(); learner.GetUserId() == userId && learner.GetName() != "" {
+			name = optionalString(learner.GetName())
+		} else {
+			name = optionalString(m.aiAgentParticipantInfo(roomId, userId).GetName())
+		}
+		names[userId] = name
+		return name
+	}
+	for _, participant := range speech.GetParticipants() {
+		if participant.GetName() == "" {
+			participant.Name = nameFor(participant.GetUserId())
+		}
+	}
+	for _, attempt := range speech.GetAttempts() {
+		if attempt.GetName() == "" {
+			attempt.Name = nameFor(attempt.GetUserId())
+		}
+	}
 }
 
 // aiAgentSessionLearner resolves the participant of a 1-on-1 AI session. The telemetry comes first:

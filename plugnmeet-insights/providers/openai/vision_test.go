@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	sdk "github.com/openai/openai-go/v3"
 	"github.com/sirupsen/logrus"
 )
 
@@ -146,18 +147,107 @@ func TestResolveVisionModel(t *testing.T) {
 		name    string
 		service *insights.ServiceConfig
 		want    string
+		wantErr bool
 	}{
-		{"defaults without a service", nil, defaultVisionModel},
-		{"defaults without options", &insights.ServiceConfig{}, defaultVisionModel},
-		{"uses the summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "custom-vision"}}, "custom-vision"},
-		{"ignores a blank summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "  "}}, defaultVisionModel},
+		{"defaults without a service", nil, string(defaultVisionModel), false},
+		{"defaults without options", &insights.ServiceConfig{}, string(defaultVisionModel), false},
+		{"prefers the vision model", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": "custom-vision", "summarize_model": "custom-summarize"}}, "custom-vision", false},
+		{"falls back to the summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "custom-vision"}}, "custom-vision", false},
+		{"ignores a blank summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "  "}}, string(defaultVisionModel), false},
+		{"none disables image reading", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": "none", "summarize_model": "custom-vision"}}, "", true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := resolveVisionModel(tc.service); got != tc.want {
+			got, err := resolveVisionModel(tc.service)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveVisionModel() error = nil, want a disabled service to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveVisionModel() error = %v", err)
+			}
+			if string(got) != tc.want {
 				t.Errorf("resolveVisionModel() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestResolveSpeechEvalModel(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *insights.ServiceConfig
+		want    string
+		wantErr bool
+	}{
+		{"defaults without a service", nil, string(defaultSpeechEvalModel), false},
+		{"defaults without options", &insights.ServiceConfig{}, string(defaultSpeechEvalModel), false},
+		{"uses the speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "custom-audio", "summarize_model": "custom-summarize"}}, "custom-audio", false},
+		{"ignores a blank speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "  "}}, string(defaultSpeechEvalModel), false},
+		{"none disables speech evaluation", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "none"}}, "", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveSpeechEvalModel(tc.service)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveSpeechEvalModel() error = nil, want a disabled service to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveSpeechEvalModel() error = %v", err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("resolveSpeechEvalModel() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSpeechEvalUsageReadsTheModalitySplit(t *testing.T) {
+	usage := speechEvalUsage(&sdk.ChatCompletion{Usage: sdk.CompletionUsage{
+		PromptTokens:     100,
+		CompletionTokens: 20,
+		PromptTokensDetails: sdk.CompletionUsagePromptTokensDetails{
+			AudioTokens:      80,
+			CachedTokens:     40,
+			CacheWriteTokens: 10,
+		},
+		CompletionTokensDetails: sdk.CompletionUsageCompletionTokensDetails{ReasoningTokens: 5},
+	}})
+
+	want := insights.SpeechEvalUsage{
+		PromptTokens:       100,
+		AudioPromptTokens:  80,
+		CachedPromptTokens: 40,
+		// The text prompt is the 20 non-audio tokens, so the other 20 cached
+		// tokens are cached audio.
+		CachedAudioPromptTokens:  20,
+		CacheWritePromptTokens:   10,
+		CompletionTokens:         20,
+		ThinkingCompletionTokens: 5,
+	}
+	if usage != want {
+		t.Errorf("speechEvalUsage() = %+v, want %+v", usage, want)
+	}
+	if usage.Total() != 120 {
+		t.Errorf("Total() = %d, want 120", usage.Total())
+	}
+
+	if got := speechEvalUsage(nil); got != (insights.SpeechEvalUsage{}) {
+		t.Errorf("speechEvalUsage(nil) = %+v, want the zero usage", got)
+	}
+	// A cache hit that only covers the text prefix caches no audio.
+	cachedText := speechEvalUsage(&sdk.ChatCompletion{Usage: sdk.CompletionUsage{
+		PromptTokens:        100,
+		PromptTokensDetails: sdk.CompletionUsagePromptTokensDetails{AudioTokens: 80, CachedTokens: 20},
+	}})
+	if cachedText.CachedAudioPromptTokens != 0 {
+		t.Errorf("cached audio = %d, want 0 when the whole cache hit is text", cachedText.CachedAudioPromptTokens)
 	}
 }

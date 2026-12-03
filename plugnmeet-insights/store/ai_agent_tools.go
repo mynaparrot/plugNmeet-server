@@ -69,6 +69,29 @@ type AISessionTranscriptTurn struct {
 	Text string `json:"text"`
 }
 
+// AIPronunciationIssue is one sound the examiner reported as wrong.
+type AIPronunciationIssue struct {
+	Segment  string `json:"segment,omitempty"`
+	Heard    string `json:"heard,omitempty"`
+	Expected string `json:"expected,omitempty"`
+	Tip      string `json:"tip,omitempty"`
+}
+
+// AISpeechEvaluationRecord is one spoken utterance the examiner judged, kept so
+// the room summary can score the pronunciation instead of guessing it.
+type AISpeechEvaluationRecord struct {
+	UserID              string                 `json:"user_id,omitempty"`
+	UserName            string                 `json:"user_name,omitempty"`
+	Language            string                 `json:"language,omitempty"`
+	ExpectedText        string                 `json:"expected_text,omitempty"`
+	PhoneticHeard       string                 `json:"phonetic_heard,omitempty"`
+	IntendedText        string                 `json:"intended_text,omitempty"`
+	PronunciationScore  int32                  `json:"pronunciation_score"`
+	Verdict             string                 `json:"verdict,omitempty"`
+	PronunciationIssues []AIPronunciationIssue `json:"pronunciation_issues,omitempty"`
+	GrammarIssues       []string               `json:"grammar_issues,omitempty"`
+}
+
 // AIAgentSessionTelemetry is the session's counters and transcript, flushed
 // while the agent runs so an abrupt crash still leaves usable metadata.
 type AIAgentSessionTelemetry struct {
@@ -140,6 +163,24 @@ type AIAgentSessionTelemetry struct {
 	// Cumulative tokens the rolling summaries spent during the session.
 	SummaryInputTokens  uint64 `json:"summary_input_tokens,omitempty"`
 	SummaryOutputTokens uint64 `json:"summary_output_tokens,omitempty"`
+
+	// Tokens the speech evaluations spent, split by the modality the examiner
+	// bills apart; they are priced at the speech_eval_model rate.
+	SpeechEvalInputTokens            uint64 `json:"speech_eval_input_tokens,omitempty"`
+	SpeechEvalOutputTokens           uint64 `json:"speech_eval_output_tokens,omitempty"`
+	SpeechEvalAudioInputTokens       uint64 `json:"speech_eval_audio_input_tokens,omitempty"`
+	SpeechEvalCachedInputTokens      uint64 `json:"speech_eval_cached_input_tokens,omitempty"`
+	SpeechEvalCachedAudioInputTokens uint64 `json:"speech_eval_cached_audio_input_tokens,omitempty"`
+	SpeechEvalCacheWriteInputTokens  uint64 `json:"speech_eval_cache_write_input_tokens,omitempty"`
+	SpeechEvalThinkingOutputTokens   uint64 `json:"speech_eval_thinking_output_tokens,omitempty"`
+
+	// Tokens the image reading spent, priced at the vision_model rate.
+	VisionInputTokens  uint64 `json:"vision_input_tokens,omitempty"`
+	VisionOutputTokens uint64 `json:"vision_output_tokens,omitempty"`
+
+	// SpeechEvaluations are the bounded verdicts of the session, the input of
+	// the pronunciation scorecard of the summary.
+	SpeechEvaluations []AISpeechEvaluationRecord `json:"speech_evaluations,omitempty"`
 
 	// CustomProvider is the name of the host's own provider (BYOK) the session
 	// ran on, so the platform never bills its tokens. It is empty when the

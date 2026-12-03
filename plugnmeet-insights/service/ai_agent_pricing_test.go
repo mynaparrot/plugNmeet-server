@@ -1463,3 +1463,156 @@ func TestEstimateAIAgentLiveCostWithoutInput(t *testing.T) {
 		t.Errorf("nil telemetry cost = (%v, %v), want none", tokenCost, avatarCost)
 	}
 }
+
+// newSpeechEvalPricingConfig prices the pronunciation examiner and the summary
+// role, the way config_sample.yaml does, and leaves the vision model unpriced so
+// its summarize fallback is exercised.
+func newSpeechEvalPricingConfig() *insights.InsightsConfig {
+	return &insights.InsightsConfig{
+		Providers: map[insights.ProviderType][]insights.ProviderAccount{
+			insights.ProviderGoogle: {{ID: "account-1"}},
+		},
+		Services: map[insights.ServiceType]*insights.ServiceConfig{
+			insights.ServiceTypeAIAgent: {
+				Provider: insights.ProviderGoogle,
+				ID:       "account-1",
+				Options: map[string]interface{}{
+					"speech_eval_model": "gemini-3.8-flash",
+					"summarize_model":   "gemini-3.1-flash-lite",
+				},
+				Pricing: map[string]insights.ModelPricing{
+					"speech_eval_model": {InputPricePerMillionTokens: 1, AudioInputPricePerMillionTokens: 10, OutputPricePerMillionTokens: 4},
+					"summarize_model":   {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
+				},
+			},
+		},
+	}
+}
+
+func TestBuildAIAgentSessionUsagesSpeechEvaluation(t *testing.T) {
+	cfg := newSpeechEvalPricingConfig()
+	log := testLogger()
+	telemetry := &insightsstore.AIAgentSessionTelemetry{
+		SpeechEvalInputTokens:          1000000,
+		SpeechEvalAudioInputTokens:     1000000,
+		SpeechEvalOutputTokens:         100000,
+		SpeechEvalThinkingOutputTokens: 20000,
+	}
+
+	usages := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)
+	speechEval, ok := usages[aiAgentUsageKeySpeechEval]
+	if !ok {
+		t.Fatalf("usages = %+v, want a speech_eval entry", usages)
+	}
+	if speechEval.GetPromptTokens() != 1000000 || speechEval.GetCompletionTokens() != 100000 {
+		t.Errorf("speech eval tokens = (%d, %d), want the reported totals", speechEval.GetPromptTokens(), speechEval.GetCompletionTokens())
+	}
+	if got := speechEval.GetBreakdown()["speech_eval_audio_prompt_tokens"]; got != 1000000 {
+		t.Errorf("audio prompt tokens = %d, want the examiner audio rate split", got)
+	}
+	// 1M audio input at 10/M plus 100k output at 4/M.
+	if got := speechEval.GetTotalTokensEstimatedCost(); !floatEquals(got, 10.4) {
+		t.Errorf("speech eval cost = %v, want 10.4", got)
+	}
+
+	// The room total carries the same tokens and cost, so the platform bills the
+	// examiner once.
+	total := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+	if total.GetPromptTokens() != 1000000 || total.GetCompletionTokens() != 100000 {
+		t.Errorf("room total = (%d, %d), want the speech eval tokens folded in", total.GetPromptTokens(), total.GetCompletionTokens())
+	}
+	if got := total.GetTotalTokensEstimatedCost(); !floatEquals(got, 10.4) {
+		t.Errorf("room total cost = %v, want 10.4", got)
+	}
+	if got := total.GetBreakdown()["speech_eval_prompt_tokens"]; got != 1000000 {
+		t.Errorf("breakdown = %+v, want the speech eval tokens", total.GetBreakdown())
+	}
+
+	// A room that brought its own provider records the tokens without a cost.
+	telemetry.CustomProvider = "google"
+	custom := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+	if custom.GetTotalTokensEstimatedCost() != 0 || custom.GetPromptTokens() != 1000000 {
+		t.Errorf("custom provider usage = %+v, want the tokens without a platform cost", custom)
+	}
+}
+
+// A deployment that prices the concrete default examiner model but omits the
+// speech_eval_model option is still billed at that model's rate.
+func TestBuildAIAgentSessionUsagesSpeechEvalDefaultModel(t *testing.T) {
+	log := testLogger()
+	telemetry := &insightsstore.AIAgentSessionTelemetry{SpeechEvalInputTokens: 1000000, SpeechEvalOutputTokens: 100000}
+
+	// Google prices the default examiner model: 1M input at 1/M and 100k output at 4/M.
+	cfg := newSpeechEvalPricingConfig()
+	service := cfg.Services[insights.ServiceTypeAIAgent]
+	service.Pricing["gemini-3.8-flash"] = service.Pricing[aiAgentSpeechEvalPricingKey]
+	delete(service.Options, aiAgentSpeechEvalPricingKey)
+	delete(service.Pricing, aiAgentSpeechEvalPricingKey)
+	if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); !floatEquals(got, 1.4) {
+		t.Errorf("google speech eval cost = %v, want the default examiner rate 1.4", got)
+	}
+	if got := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage().GetTotalTokensEstimatedCost(); !floatEquals(got, 1.4) {
+		t.Errorf("google room total cost = %v, want the default examiner rate 1.4", got)
+	}
+
+	// OpenAI prices its own default audio model the same way.
+	cfg.Providers[insights.ProviderOpenAI] = cfg.Providers[insights.ProviderGoogle]
+	service.Provider = insights.ProviderOpenAI
+	service.Pricing["gpt-audio-1.5"] = service.Pricing["gemini-3.8-flash"]
+	delete(service.Pricing, "gemini-3.8-flash")
+	if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); !floatEquals(got, 1.4) {
+		t.Errorf("openai speech eval cost = %v, want the default examiner rate 1.4", got)
+	}
+
+	// A provider without a default examiner model is not priced by name.
+	cfg.Providers[insights.ProviderAzure] = cfg.Providers[insights.ProviderGoogle]
+	service.Provider = insights.ProviderAzure
+	delete(service.Pricing, "gpt-audio-1.5")
+	if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); got != 0 {
+		t.Errorf("speech eval cost = %v, want no cost for a provider without a default model", got)
+	}
+}
+
+func TestBuildAIAgentSessionUsagesVision(t *testing.T) {
+	cfg := newSpeechEvalPricingConfig()
+	log := testLogger()
+	telemetry := &insightsstore.AIAgentSessionTelemetry{VisionInputTokens: 1000000, VisionOutputTokens: 100000}
+
+	usages := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)
+	vision, ok := usages[aiAgentUsageKeyVision]
+	if !ok {
+		t.Fatalf("usages = %+v, want a vision entry", usages)
+	}
+	// Without a vision_model price the summarize_model rates apply: 1/M and 3/M.
+	if got := vision.GetTotalTokensEstimatedCost(); !floatEquals(got, 1.3) {
+		t.Errorf("vision cost = %v, want the summarize fallback 1.3", got)
+	}
+	if got := vision.GetBreakdown()["vision_prompt_tokens"]; got != 1000000 {
+		t.Errorf("breakdown = %+v, want the vision prompt tokens", vision.GetBreakdown())
+	}
+
+	total := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+	if total.GetPromptTokens() != 1000000 || !floatEquals(total.GetTotalTokensEstimatedCost(), 1.3) {
+		t.Errorf("room total = %+v, want the vision tokens folded in", total)
+	}
+
+	// An explicit vision_model price overrides the summarize fallback.
+	cfg.Services[insights.ServiceTypeAIAgent].Pricing[aiAgentVisionPricingKey] = insights.ModelPricing{
+		InputPricePerMillionTokens:  5,
+		OutputPricePerMillionTokens: 10,
+	}
+	vision = BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeyVision]
+	if got := vision.GetTotalTokensEstimatedCost(); !floatEquals(got, 6) {
+		t.Errorf("vision cost = %v, want the explicit vision_model price 6", got)
+	}
+}
+
+func TestBuildAIAgentSessionUsagesOmitsUnusedRoles(t *testing.T) {
+	usages := BuildAIAgentSessionUsages(newSpeechEvalPricingConfig(), &insightsstore.AIAgentSessionTelemetry{InputTokens: 10}, 0, 0, "", testLogger())
+	if _, ok := usages[aiAgentUsageKeySpeechEval]; ok {
+		t.Error("a session without verdicts must not carry a speech_eval entry")
+	}
+	if _, ok := usages[aiAgentUsageKeyVision]; ok {
+		t.Error("a session without image reading must not carry a vision entry")
+	}
+}

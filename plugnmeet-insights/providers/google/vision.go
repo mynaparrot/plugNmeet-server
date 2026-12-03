@@ -27,7 +27,12 @@ func transcribeImage(ctx context.Context, client *genai.Client, service *insight
 		return "", 0, 0, fmt.Errorf("the image is empty")
 	}
 
-	resp, err := client.Models.GenerateContent(ctx, resolveVisionModel(service),
+	model, err := resolveVisionModel(service)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
+	resp, err := client.Models.GenerateContent(ctx, model,
 		[]*genai.Content{genai.NewContentFromParts([]*genai.Part{
 			genai.NewPartFromText(insights.VisionTranscriptionInstruction),
 			genai.NewPartFromBytes(image, knowledgeImageMimeType(mimeType)),
@@ -50,12 +55,30 @@ func tokenUsage(resp *genai.GenerateContentResponse) (promptTokens, completionTo
 	if resp == nil || resp.UsageMetadata == nil {
 		return 0, 0
 	}
-	return uint32(resp.UsageMetadata.PromptTokenCount), uint32(resp.UsageMetadata.CandidatesTokenCount)
+	return tokenCount(resp.UsageMetadata.PromptTokenCount), tokenCount(resp.UsageMetadata.CandidatesTokenCount)
 }
 
-// resolveVisionModel prefers the configured summarize model, which already names
-// a multimodal chat model for every deployment.
-func resolveVisionModel(service *insights.ServiceConfig) string {
+// resolveVisionModel reads the image model of the service: the dedicated vision
+// model first, then the summarize model, which already names a multimodal chat
+// model for every deployment.
+func resolveVisionModel(service *insights.ServiceConfig) (string, error) {
+	if insights.VisionDisabled(service) {
+		return "", fmt.Errorf("image reading is disabled by the vision_model option")
+	}
+	if model := strings.TrimSpace(serviceOptionString(service, "vision_model", "")); model != "" {
+		return model, nil
+	}
+	if model := strings.TrimSpace(serviceOptionString(service, "summarize_model", "")); model != "" {
+		return model, nil
+	}
+
+	return defaultVisionModel, nil
+}
+
+// resolveDigestModel reads the text model of the knowledge guide. It never looks
+// at the vision model: the guide is built from text, so disabling image reading
+// must not disable it.
+func resolveDigestModel(service *insights.ServiceConfig) string {
 	if model := strings.TrimSpace(serviceOptionString(service, "summarize_model", "")); model != "" {
 		return model
 	}

@@ -2,6 +2,7 @@ package insightsservice
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"time"
@@ -136,8 +137,8 @@ func (a *AIAgent) summarizeConversation() {
 	}
 }
 
-// recordSummaryTokens books the tokens the knowledge vision and digest calls
-// spent, so they count towards the same summary role as the rolling summaries.
+// recordSummaryTokens books the tokens the knowledge digest calls spent, so
+// they count towards the same summary role as the rolling summaries.
 func (a *AIAgent) recordSummaryTokens(promptTokens, completionTokens uint32) {
 	if promptTokens == 0 && completionTokens == 0 {
 		return
@@ -148,6 +149,142 @@ func (a *AIAgent) recordSummaryTokens(promptTokens, completionTokens uint32) {
 	a.stateMu.Unlock()
 
 	a.persistTelemetry("")
+}
+
+// recordVisionTokens books the tokens the knowledge image reading spent, priced apart from the text digest.
+func (a *AIAgent) recordVisionTokens(promptTokens, completionTokens uint32) {
+	if promptTokens == 0 && completionTokens == 0 {
+		return
+	}
+	a.stateMu.Lock()
+	a.state.visionInputTokens += uint64(promptTokens)
+	a.state.visionOutputTokens += uint64(completionTokens)
+	a.stateMu.Unlock()
+
+	a.persistTelemetry("")
+}
+
+// recordSpeechEvalUsage books the tokens one speech evaluation spent.
+func (a *AIAgent) recordSpeechEvalUsage(usage insights.SpeechEvalUsage) {
+	if usage.Total() == 0 {
+		return
+	}
+	a.stateMu.Lock()
+	a.state.speechEvalInputTokens += uint64(usage.PromptTokens)
+	a.state.speechEvalOutputTokens += uint64(usage.CompletionTokens)
+	a.state.speechEvalAudioInputTokens += uint64(usage.AudioPromptTokens)
+	a.state.speechEvalCachedInputTokens += uint64(usage.CachedPromptTokens)
+	a.state.speechEvalCachedAudioInputTokens += uint64(usage.CachedAudioPromptTokens)
+	a.state.speechEvalCacheWriteInputTokens += uint64(usage.CacheWritePromptTokens)
+	a.state.speechEvalThinkingOutputTokens += uint64(usage.ThinkingCompletionTokens)
+	a.stateMu.Unlock()
+
+	a.persistTelemetry("")
+}
+
+// aiAgentMaxSpeechEvaluations bounds the verdicts one session keeps.
+const aiAgentMaxSpeechEvaluations = 100
+
+// recordSpeechEvaluation parses the examiner verdict and keeps it for the room summary.
+// The answer is untrusted model output, so it is capped and clipped.
+func (a *AIAgent) recordSpeechEvaluation(req insights.SpeechEvalRequest, answer string) {
+	record := insightsstore.AISpeechEvaluationRecord{}
+	if err := json.Unmarshal([]byte(StripJSONFence(answer)), &record); err != nil {
+		a.logger.WithError(err).Debug("the speech evaluation answer was not a JSON verdict")
+		return
+	}
+
+	// The answer is untrusted: the identity and the request fields override
+	// whatever the model invented.
+	record.UserID = a.speechEvalUserID(req.SpeakerUserID)
+	record.UserName = ""
+	if learner := a.Learner(); learner.UserID != "" && learner.UserID == record.UserID {
+		record.UserName = learner.UserName
+	}
+	record.Language = cleanSpeechEvalText(firstNonEmpty(record.Language, req.Language), 40)
+	record.ExpectedText = cleanSpeechEvalText(req.ExpectedText, 200)
+	record.PhoneticHeard = cleanSpeechEvalText(record.PhoneticHeard, 200)
+	record.IntendedText = cleanSpeechEvalText(record.IntendedText, 200)
+	record.PronunciationScore = min(max(record.PronunciationScore, 0), 100)
+	record.Verdict = firstNonEmpty(normalizeSpeechVerdict(record.Verdict), speechVerdictForScore(record.PronunciationScore))
+
+	issues := record.PronunciationIssues[:0]
+	for _, issue := range record.PronunciationIssues {
+		issues = append(issues, insightsstore.AIPronunciationIssue{
+			Segment:  cleanSpeechEvalText(issue.Segment, 80),
+			Heard:    cleanSpeechEvalText(issue.Heard, 80),
+			Expected: cleanSpeechEvalText(issue.Expected, 80),
+			Tip:      cleanSpeechEvalText(issue.Tip, 160),
+		})
+		if len(issues) == 10 {
+			break
+		}
+	}
+	record.PronunciationIssues = issues
+
+	grammar := record.GrammarIssues[:0]
+	for _, issue := range record.GrammarIssues {
+		if issue = cleanSpeechEvalText(issue, 160); issue != "" {
+			grammar = append(grammar, issue)
+		}
+		if len(grammar) == 10 {
+			break
+		}
+	}
+	record.GrammarIssues = grammar
+
+	a.stateMu.Lock()
+	a.state.speechEvaluations = append(a.state.speechEvaluations, record)
+	if extra := len(a.state.speechEvaluations) - aiAgentMaxSpeechEvaluations; extra > 0 {
+		kept := make([]insightsstore.AISpeechEvaluationRecord, aiAgentMaxSpeechEvaluations)
+		copy(kept, a.state.speechEvaluations[extra:])
+		a.state.speechEvaluations = kept
+	}
+	a.stateMu.Unlock()
+
+	a.persistTelemetry("")
+}
+
+// cleanSpeechEvalText keeps one untrusted examiner field on a single line with
+// the frame delimiters defused, so it can never reshape the telemetry payload.
+func cleanSpeechEvalText(s string, max int) string {
+	return clipRunes(defuseFrameBreakers(singleLine(s)), max)
+}
+
+// clipRunes bounds a field without appending anything to it.
+func clipRunes(s string, max int) string {
+	if r := []rune(s); len(r) > max {
+		return string(r[:max])
+	}
+	return s
+}
+
+// speechEvalUserID names the participant of the clip. An unidentified clip of a 1-on-1 session falls back to the learner.
+func (a *AIAgent) speechEvalUserID(speakerUserID string) string {
+	if speakerUserID = strings.TrimSpace(speakerUserID); speakerUserID != "" {
+		return speakerUserID
+	}
+	return a.Learner().UserID
+}
+
+// normalizeSpeechVerdict keeps only the documented verdicts.
+func normalizeSpeechVerdict(verdict string) string {
+	switch verdict = strings.ToLower(strings.TrimSpace(verdict)); verdict {
+	case "native_like", "acceptable", "needs_practice":
+		return verdict
+	}
+	return ""
+}
+
+// speechVerdictForScore derives the verdict the examiner is scored as.
+func speechVerdictForScore(score int32) string {
+	switch {
+	case score >= 85:
+		return "native_like"
+	case score >= 60:
+		return "acceptable"
+	}
+	return "needs_practice"
 }
 
 // recentTranscriptTurns returns the tail of turns the summary still has to
@@ -186,6 +323,7 @@ func (a *AIAgent) TelemetrySnapshot(endReason string) insightsstore.AIAgentSessi
 		toolsUsed[name] = count
 	}
 	transcript := append([]insightsstore.AISessionTranscriptTurn(nil), state.transcript...)
+	speechEvaluations := append([]insightsstore.AISpeechEvaluationRecord(nil), state.speechEvaluations...)
 	a.stateMu.Unlock()
 
 	learner := a.Learner()
@@ -255,6 +393,17 @@ func (a *AIAgent) TelemetrySnapshot(endReason string) insightsstore.AIAgentSessi
 		TotalTranscriptTurns: state.totalTranscriptTurns,
 		SummaryInputTokens:   state.summaryInputTokens,
 		SummaryOutputTokens:  state.summaryOutputTokens,
+
+		SpeechEvalInputTokens:            state.speechEvalInputTokens,
+		SpeechEvalOutputTokens:           state.speechEvalOutputTokens,
+		SpeechEvalAudioInputTokens:       state.speechEvalAudioInputTokens,
+		SpeechEvalCachedInputTokens:      state.speechEvalCachedInputTokens,
+		SpeechEvalCachedAudioInputTokens: state.speechEvalCachedAudioInputTokens,
+		SpeechEvalCacheWriteInputTokens:  state.speechEvalCacheWriteInputTokens,
+		SpeechEvalThinkingOutputTokens:   state.speechEvalThinkingOutputTokens,
+		VisionInputTokens:                state.visionInputTokens,
+		VisionOutputTokens:               state.visionOutputTokens,
+		SpeechEvaluations:                speechEvaluations,
 
 		CustomProvider: a.customProvider,
 	}
@@ -348,6 +497,16 @@ func (a *AIAgent) seedStateFromTelemetry(t *insightsstore.AIAgentSessionTelemetr
 	state.audioMillis = t.AudioMillis
 	state.summaryInputTokens = t.SummaryInputTokens
 	state.summaryOutputTokens = t.SummaryOutputTokens
+	state.speechEvalInputTokens = t.SpeechEvalInputTokens
+	state.speechEvalOutputTokens = t.SpeechEvalOutputTokens
+	state.speechEvalAudioInputTokens = t.SpeechEvalAudioInputTokens
+	state.speechEvalCachedInputTokens = t.SpeechEvalCachedInputTokens
+	state.speechEvalCachedAudioInputTokens = t.SpeechEvalCachedAudioInputTokens
+	state.speechEvalCacheWriteInputTokens = t.SpeechEvalCacheWriteInputTokens
+	state.speechEvalThinkingOutputTokens = t.SpeechEvalThinkingOutputTokens
+	state.visionInputTokens = t.VisionInputTokens
+	state.visionOutputTokens = t.VisionOutputTokens
+	state.speechEvaluations = append([]insightsstore.AISpeechEvaluationRecord(nil), t.SpeechEvaluations...)
 
 	state.toolsUsed = make(map[string]int, len(t.ToolsUsed))
 	for name, count := range t.ToolsUsed {

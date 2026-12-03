@@ -28,8 +28,13 @@ func transcribeImage(ctx context.Context, client sdk.Client, service *insights.S
 		return "", 0, 0, fmt.Errorf("the image is empty")
 	}
 
+	model, err := resolveVisionModel(service)
+	if err != nil {
+		return "", 0, 0, err
+	}
+
 	resp, err := client.Chat.Completions.New(ctx, sdk.ChatCompletionNewParams{
-		Model: resolveVisionModel(service),
+		Model: model,
 		Messages: []sdk.ChatCompletionMessageParamUnion{
 			sdk.UserMessage([]sdk.ChatCompletionContentPartUnionParam{
 				sdk.TextContentPart(insights.VisionTranscriptionInstruction),
@@ -42,19 +47,42 @@ func transcribeImage(ctx context.Context, client sdk.Client, service *insights.S
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("failed to execute image transcription request: %w", err)
 	}
+	// The provider bills the request even when the answer is unusable, so the
+	// tokens are reported on the error paths too.
+	promptTokens, completionTokens := clampTokens(resp.Usage.PromptTokens), clampTokens(resp.Usage.CompletionTokens)
 	if len(resp.Choices) == 0 {
-		return "", 0, 0, fmt.Errorf("no image transcription content found in response")
+		return "", promptTokens, completionTokens, fmt.Errorf("no image transcription content found in response")
 	}
 
-	return strings.TrimSpace(resp.Choices[0].Message.Content), uint32(resp.Usage.PromptTokens), uint32(resp.Usage.CompletionTokens), nil
+	return strings.TrimSpace(resp.Choices[0].Message.Content), promptTokens, completionTokens, nil
 }
 
-// resolveVisionModel prefers the configured summarize model, which already names
-// a multimodal chat model for every deployment.
-func resolveVisionModel(service *insights.ServiceConfig) string {
+// resolveVisionModel reads the image model of the service: the dedicated vision
+// model first, then the summarize model, which already names a multimodal chat
+// model for every deployment.
+func resolveVisionModel(service *insights.ServiceConfig) (sdk.ChatModel, error) {
+	if insights.VisionDisabled(service) {
+		return "", fmt.Errorf("image reading is disabled by the vision_model option")
+	}
+	if service != nil {
+		if model := strings.TrimSpace(service.GetOptionsString("vision_model", "")); model != "" {
+			return sdk.ChatModel(model), nil
+		}
+		if model := strings.TrimSpace(service.GetOptionsString("summarize_model", "")); model != "" {
+			return sdk.ChatModel(model), nil
+		}
+	}
+
+	return defaultVisionModel, nil
+}
+
+// resolveDigestModel reads the text model of the knowledge guide. It never looks
+// at the vision model: the guide is built from text, so disabling image reading
+// must not disable it.
+func resolveDigestModel(service *insights.ServiceConfig) sdk.ChatModel {
 	if service != nil {
 		if model := strings.TrimSpace(service.GetOptionsString("summarize_model", "")); model != "" {
-			return model
+			return sdk.ChatModel(model)
 		}
 	}
 

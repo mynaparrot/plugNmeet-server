@@ -291,9 +291,10 @@ type ToolDependencies struct {
 	// provider's audio model; nil (together with LatestUserSpeechWAV) leaves the
 	// agent unable to verify pronunciation.
 	SpeechEvaluator SpeechEvaluator
-	// LatestUserSpeechWAV returns the WAV of the participant's latest utterance;
-	// nil disables the speech evaluation tool.
-	LatestUserSpeechWAV func() ([]byte, error)
+	// LatestUserSpeechWAV returns the WAV of the latest participant utterance
+	// and the participant it is attributed to, "" when that is unknown; nil
+	// disables the speech evaluation tool.
+	LatestUserSpeechWAV func() (wav []byte, speakerUserID string, err error)
 	// Breakout, Insights, RoomOps and Participants are the room-administration
 	// backends. They stay nil outside the tool wiring (e.g. in unit tests), so
 	// the tools that need them are only registered when they are present.

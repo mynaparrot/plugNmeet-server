@@ -14,11 +14,11 @@ import (
 
 // pushAudio queues participant audio, dropping the oldest chunk on overflow so the RTP reader is never blocked.
 // Audio that arrives before the opening greeting prompt is dropped, so the provider hears nothing until the lesson opens.
-func (a *AIAgent) pushAudio(sample mediasdk.PCM16Sample) {
+func (a *AIAgent) pushAudio(userID string, sample mediasdk.PCM16Sample) {
 	if !a.canAcceptParticipantAudio() {
 		return
 	}
-	a.speech.add(sample)
+	a.speech.add(userID, sample)
 	select {
 	case a.inAudio <- sample:
 		return
@@ -316,10 +316,10 @@ func (a *AIAgent) sessionBudget() time.Duration {
 // aiAgentAudioTask forwards a participant's transcoded PCM into the agent's
 // bounded input queue. It is the insights.Task the RoomAgent pipelines run.
 type aiAgentAudioTask struct {
-	sink func(mediasdk.PCM16Sample)
+	sink func(userID string, sample mediasdk.PCM16Sample)
 }
 
-func (t *aiAgentAudioTask) RunAudioStream(ctx context.Context, stream <-chan mediasdk.PCM16Sample, muted <-chan bool, _ uint64, _, _ string, _ []byte) error {
+func (t *aiAgentAudioTask) RunAudioStream(ctx context.Context, stream <-chan mediasdk.PCM16Sample, muted <-chan bool, _ uint64, _, userId string, _ []byte) error {
 	var isMuted bool
 	for {
 		select {
@@ -336,7 +336,7 @@ func (t *aiAgentAudioTask) RunAudioStream(ctx context.Context, stream <-chan med
 				return nil
 			}
 			if !isMuted && t.sink != nil {
-				t.sink(sample)
+				t.sink(userId, sample)
 			}
 		}
 	}

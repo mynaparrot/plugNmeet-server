@@ -714,7 +714,13 @@ func PrefetchRoomKnowledge(ctx context.Context, insightsCfg *insights.InsightsCo
 		record := func(promptTokens, completionTokens uint32) {
 			RecordAIAgentKnowledgeTokens(ctx, insightsCfg, store, cacheRoomId, customProvider, summarizeModel, promptTokens, completionTokens, log)
 		}
-		deps.ImageTranscriber = KnowledgeImageTranscriber(provider, record)
+		// "vision_model: none" ingests the documents with their embedded text
+		// only, so a turned-off model is never called.
+		if !insights.VisionDisabled(serviceConfig) {
+			deps.ImageTranscriber = KnowledgeImageTranscriber(provider, func(promptTokens, completionTokens uint32) {
+				RecordAIAgentVisionTokens(ctx, insightsCfg, store, cacheRoomId, customProvider, summarizeModel, promptTokens, completionTokens, log)
+			})
+		}
 		deps.TextDigester = KnowledgeTextDigester(provider, record)
 	}
 

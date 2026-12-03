@@ -12,6 +12,7 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/genai"
 )
 
 // visionRequest is the part of the generate request the image transcription sets.
@@ -32,7 +33,10 @@ type visionRequest struct {
 func newVisionTestProvider(t *testing.T, serviceOptions map[string]interface{}, answer string, requests *[]visionRequest) *GoogleProvider {
 	t.Helper()
 
-	wantModel := resolveVisionModel(&insights.ServiceConfig{Options: serviceOptions})
+	wantModel, err := resolveVisionModel(&insights.ServiceConfig{Options: serviceOptions})
+	if err != nil {
+		t.Fatalf("resolveVisionModel() error = %v", err)
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(r.URL.Path, "/models/"+wantModel+":generateContent") {
 			t.Errorf("request path = %q, want the model %q", r.URL.Path, wantModel)
@@ -147,19 +151,99 @@ func TestResolveVisionModel(t *testing.T) {
 		name    string
 		service *insights.ServiceConfig
 		want    string
+		wantErr bool
 	}{
-		{"defaults without a service", nil, defaultVisionModel},
-		{"defaults without options", &insights.ServiceConfig{}, defaultVisionModel},
-		{"uses the summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "custom-vision"}}, "custom-vision"},
-		{"ignores a blank summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "  "}}, defaultVisionModel},
+		{"defaults without a service", nil, defaultVisionModel, false},
+		{"defaults without options", &insights.ServiceConfig{}, defaultVisionModel, false},
+		{"prefers the vision model", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": "custom-vision", "summarize_model": "custom-summarize"}}, "custom-vision", false},
+		{"falls back to the summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "custom-vision"}}, "custom-vision", false},
+		{"ignores a blank summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "  "}}, defaultVisionModel, false},
+		{"none disables image reading", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": " NONE ", "summarize_model": "custom-vision"}}, "", true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := resolveVisionModel(tc.service); got != tc.want {
+			got, err := resolveVisionModel(tc.service)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveVisionModel() error = nil, want a disabled service to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveVisionModel() error = %v", err)
+			}
+			if got != tc.want {
 				t.Errorf("resolveVisionModel() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestResolveSpeechEvalModel(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *insights.ServiceConfig
+		want    string
+		wantErr bool
+	}{
+		{"defaults without a service", nil, defaultSpeechEvalModel, false},
+		{"defaults without options", &insights.ServiceConfig{}, defaultSpeechEvalModel, false},
+		{"uses the speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "custom-audio", "summarize_model": "custom-summarize"}}, "custom-audio", false},
+		{"ignores a blank speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "  "}}, defaultSpeechEvalModel, false},
+		{"none disables speech evaluation", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "None"}}, "", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveSpeechEvalModel(tc.service)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveSpeechEvalModel() error = nil, want a disabled service to fail")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveSpeechEvalModel() error = %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("resolveSpeechEvalModel() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSpeechEvalUsageSplitsTheAudioModality(t *testing.T) {
+	usage := speechEvalUsage(&genai.GenerateContentResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+		PromptTokenCount:        100,
+		CachedContentTokenCount: 40,
+		CandidatesTokenCount:    20,
+		ThoughtsTokenCount:      5,
+		PromptTokensDetails: []*genai.ModalityTokenCount{
+			{Modality: genai.MediaModalityAudio, TokenCount: 70},
+			{Modality: genai.MediaModalityText, TokenCount: 30},
+		},
+		CacheTokensDetails: []*genai.ModalityTokenCount{
+			{Modality: genai.MediaModalityAudio, TokenCount: 40},
+		},
+	}})
+
+	want := insights.SpeechEvalUsage{
+		PromptTokens:             100,
+		AudioPromptTokens:        70,
+		CachedPromptTokens:       40,
+		CachedAudioPromptTokens:  40,
+		CompletionTokens:         25,
+		ThinkingCompletionTokens: 5,
+	}
+	if usage != want {
+		t.Errorf("speechEvalUsage() = %+v, want %+v", usage, want)
+	}
+	if usage.Total() != 125 {
+		t.Errorf("Total() = %d, want 125", usage.Total())
+	}
+	if got := speechEvalUsage(nil); got.Total() != 0 {
+		t.Errorf("speechEvalUsage(nil) = %+v, want no usage", got)
 	}
 }
 

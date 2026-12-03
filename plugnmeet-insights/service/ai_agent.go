@@ -200,6 +200,18 @@ type aiAgentRuntimeState struct {
 	// The rolling summaries are billed apart from the session tokens.
 	summaryInputTokens  uint64
 	summaryOutputTokens uint64
+	// The speech evaluations and the image reading are roles of their own, with
+	// their own token counters and model rates.
+	speechEvalInputTokens            uint64
+	speechEvalOutputTokens           uint64
+	speechEvalAudioInputTokens       uint64
+	speechEvalCachedInputTokens      uint64
+	speechEvalCachedAudioInputTokens uint64
+	speechEvalCacheWriteInputTokens  uint64
+	speechEvalThinkingOutputTokens   uint64
+	visionInputTokens                uint64
+	visionOutputTokens               uint64
+	speechEvaluations                []insightsstore.AISpeechEvaluationRecord
 }
 
 // aiAgentLoop ties one provider session to its event stream so a redial can
@@ -528,23 +540,49 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	// The agent is constructed below, so the knowledge tools report the tokens
 	// they spend through a pointer that is only read once it exists.
 	var agentRef atomic.Pointer[AIAgent]
-	recordKnowledgeTokens := func(promptTokens, completionTokens uint32) {
+	recordSummaryTokens := func(promptTokens, completionTokens uint32) {
 		if a := agentRef.Load(); a != nil {
 			a.recordSummaryTokens(promptTokens, completionTokens)
 		}
 	}
+	recordVisionTokens := func(promptTokens, completionTokens uint32) {
+		if a := agentRef.Load(); a != nil {
+			a.recordVisionTokens(promptTokens, completionTokens)
+		}
+	}
 
 	deps := args.Deps
-	deps.ImageTranscriber = KnowledgeImageTranscriber(provider, recordKnowledgeTokens)
-	deps.TextDigester = KnowledgeTextDigester(provider, recordKnowledgeTokens)
+	// "vision_model: none" leaves the knowledge tools with the embedded text
+	// only, so no image is ever sent to a model that was turned off.
+	if !insights.VisionDisabled(args.ServiceConfig) {
+		deps.ImageTranscriber = KnowledgeImageTranscriber(provider, recordVisionTokens)
+	}
+	deps.TextDigester = KnowledgeTextDigester(provider, recordSummaryTokens)
 	// The speech evaluation tool reads the audio the agent is already buffering,
 	// so it is wired to the instance that only exists after the registry.
-	deps.SpeechEvaluator = AgentSpeechEvaluator(provider, recordKnowledgeTokens)
-	deps.LatestUserSpeechWAV = func() ([]byte, error) {
-		if a := agentRef.Load(); a != nil {
-			return a.LatestUserSpeechWAV()
+	if !insights.SpeechEvalDisabled(args.ServiceConfig) {
+		deps.SpeechEvaluator = AgentSpeechEvaluator(provider,
+			func(usage insights.SpeechEvalUsage) {
+				if a := agentRef.Load(); a != nil {
+					a.recordSpeechEvalUsage(usage)
+				}
+			},
+			func(req insights.SpeechEvalRequest, answer string) {
+				if a := agentRef.Load(); a != nil {
+					a.recordSpeechEvaluation(req, answer)
+				}
+			})
+		deps.LatestUserSpeechWAV = func() ([]byte, string, error) {
+			if a := agentRef.Load(); a != nil {
+				return a.LatestUserSpeechWAV()
+			}
+			return nil, "", errors.New("ai agent: the session is not running")
 		}
-		return nil, errors.New("ai agent: the session is not running")
+	}
+	// The instruction must never tell the agent to call a tool the provider
+	// cannot serve.
+	if deps.SpeechEvaluator == nil {
+		boundary.DisableSpeechEvaluation = true
 	}
 	registry := mcp.BuildRoomToolRegistry(args.Features, deps)
 

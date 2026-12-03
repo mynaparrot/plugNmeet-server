@@ -26,7 +26,7 @@ func digestText(ctx context.Context, client sdk.Client, service *insights.Servic
 	}
 
 	resp, err := client.Chat.Completions.New(ctx, sdk.ChatCompletionNewParams{
-		Model: resolveVisionModel(service),
+		Model: resolveDigestModel(service),
 		Messages: []sdk.ChatCompletionMessageParamUnion{
 			sdk.SystemMessage(insights.TextDigestInstruction),
 			sdk.UserMessage(text),

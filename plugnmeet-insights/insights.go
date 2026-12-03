@@ -319,6 +319,26 @@ type SpeechEvalRequest struct {
 	WAVAudio     []byte
 	Language     string
 	ExpectedText string
+	// SpeakerUserID is the participant the clip was captured from. It travels
+	// with the request for the telemetry only, never into the prompt.
+	SpeakerUserID string
+}
+
+// SpeechEvalUsage is the token usage of one speech evaluation call, split into
+// the modalities the provider bills apart.
+type SpeechEvalUsage struct {
+	PromptTokens             uint32
+	AudioPromptTokens        uint32
+	CachedPromptTokens       uint32
+	CachedAudioPromptTokens  uint32
+	CacheWritePromptTokens   uint32
+	CompletionTokens         uint32
+	ThinkingCompletionTokens uint32
+}
+
+// Total reports the tokens the call spent altogether.
+func (u SpeechEvalUsage) Total() uint64 {
+	return uint64(u.PromptTokens) + uint64(u.CompletionTokens)
 }
 
 // SpeechEvaluatorProvider is implemented by the providers that can judge how a
@@ -326,18 +346,24 @@ type SpeechEvalRequest struct {
 // must not implement it; the speech evaluation tool is then not registered.
 type SpeechEvaluatorProvider interface {
 	// EvaluateSpeech answers with the model's raw JSON evaluation, together with
-	// the tokens the call spent.
-	EvaluateSpeech(ctx context.Context, req SpeechEvalRequest) (answer string, promptTokens uint32, completionTokens uint32, err error)
+	// the usage the call spent, which is reported even when the answer is unusable.
+	EvaluateSpeech(ctx context.Context, req SpeechEvalRequest) (answer string, usage SpeechEvalUsage, err error)
 }
 
 // BuildSpeechEvalPrompt is the shared examiner prompt of every provider, so each
 // of them judges the raw audio instead of guessing from the transcript.
 func BuildSpeechEvalPrompt(language, expectedText string) (systemPrompt, userPrompt string) {
-	if language = strings.TrimSpace(language); language == "" {
-		language = "the requested"
+	// The language comes from the model, so it is collapsed to one capped line
+	// and quoted: it must never be able to add instructions to the system prompt.
+	language = strings.Join(strings.Fields(language), " ")
+	if r := []rune(language); len(r) > 64 {
+		language = string(r[:64])
+	}
+	if language == "" {
+		language = "the requested language"
 	}
 
-	systemPrompt = fmt.Sprintf("You are an objective native %s pronunciation and grammar examiner listening to one raw audio clip. "+
+	systemPrompt = fmt.Sprintf("You are an objective native %q pronunciation and grammar examiner listening to one raw audio clip. "+
 		"Report only the sounds actually produced: vowel purity, consonants (trilled or tapped R, th, aspiration, final consonants), "+
 		"stress, omitted or added syllables, and grammar. Never charitably auto-correct the learner from the expected text: "+
 		"a charitable reading is a failed evaluation. Judge as a strict native listener, not as a teacher who wants to encourage.", language)
@@ -346,8 +372,8 @@ func BuildSpeechEvalPrompt(language, expectedText string) (systemPrompt, userPro
 	if expectedText = strings.TrimSpace(expectedText); expectedText != "" {
 		userPrompt += fmt.Sprintf("The learner is practising %q: compare the acoustics against it, but still report what you really heard. ", expectedText)
 	}
-	userPrompt += `Return only this compact JSON object: {"detected_language":"...","phonetic_heard":"...","intended_text":"...","pronunciation_score":0,"verdict":"native_like|acceptable|needs_practice","pronunciation_issues":[{"segment":"...","heard":"...","expected":"...","tip":"..."}],"grammar_issues":["..."]}. ` +
-		`"phonetic_heard" is what the audio actually sounds like, "intended_text" the text it most likely was meant to be, ` +
+	userPrompt += `Return only this compact JSON object: {"language":"...","phonetic_heard":"...","intended_text":"...","pronunciation_score":0,"verdict":"native_like|acceptable|needs_practice","pronunciation_issues":[{"segment":"...","heard":"...","expected":"...","tip":"..."}],"grammar_issues":["..."]}. ` +
+		`"language" is the language you heard, "phonetic_heard" is what the audio actually sounds like, "intended_text" the text it most likely was meant to be, ` +
 		`"pronunciation_score" is 0-100 and "verdict" is one of native_like, acceptable, needs_practice. ` +
 		`Return no prose and no markdown fences.`
 

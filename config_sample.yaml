@@ -464,16 +464,20 @@ insights:
       options:
         # Model used for the bidirectional realtime session (audio in and out).
         realtime_model: "gemini-3.8-live"
-        # Text model used for rolling conversation summarization and at room end
-        # to refine the AI_AGENT_SESSION_SUMMARY artifact. Leave it unset to use
-        # the deterministic local summary without LLM synthesis.
+        # Text model used for rolling conversation summarization and at room end to refine the AI_AGENT_SESSION_SUMMARY artifact.
+        # Leave it unset to use the deterministic local summary without LLM synthesis.
         summarize_model: "gemini-3.1-flash-lite"
+        # Audio model of the pronunciation examiner behind the evaluate_speech tool.
+        # "none" disables speech evaluation: the tool is not registered and the session instruction drops its rule.
+        speech_eval_model: "gemini-3.8-flash"
+        # Multimodal model that reads the scanned pages and knowledge images of a source. Leave it unset to reuse summarize_model,
+        # or set "none" to ingest documents with their embedded text only.
+        # vision_model: "gemini-3.1-flash-lite"
         # Optional: Gemini Live (BidiGenerateContent) currently requires "v1beta".
         # Leave unset to use the genai SDK default.
         api_version: "v1beta"
         # Optional realtime avatar: the agent's voice drives a lip-synced video.
-        # A room can override both values; the key comes from the avatar account
-        # below unless the room brings its own.
+        # A room can override both values; the key comes from the avatar account below unless the room brings its own.
         # avatar_provider: "beyond_presence" # beyond_presence, anam, simli, tavus, heygen, livekit_datastream or websocket
         # avatar_id: "your-avatar-id"
         # avatar_account_id: "default-avatar" # account to take the key from
@@ -487,6 +491,15 @@ insights:
         summarize_model:
           input_price_per_million_tokens: 0.25
           output_price_per_million_tokens: 1.50
+        # The pronunciation examiner, priced as its own audio model.
+        speech_eval_model:
+          input_price_per_million_tokens: 0.75
+          output_price_per_million_tokens: 3.75
+        # Image reading. Without a vision_model entry these tokens fall back to
+        # the summarize_model price above.
+        # vision_model:
+        #   input_price_per_million_tokens: 0.25
+        #   output_price_per_million_tokens: 1.50
         # The avatar stream is billed per minute of generated video.
         # avatar_model:
         #   price_per_minute: 0.10
@@ -509,6 +522,12 @@ insights:
     #     # delegation_model: "gpt-6-luna"
     #     # Text model used once at room end to refine AI_AGENT_SESSION_SUMMARY.
     #     # summarize_model: "gpt-5.4-mini"
+    #     # Audio model of the pronunciation examiner; "none" disables speech evaluation.
+    #     # speech_eval_model: "gpt-audio-1.5"
+    #     # Multimodal model that reads scanned pages and knowledge images; it
+    #     # falls back to summarize_model, and "none" disables image reading.
+    #     # OpenAI-compatible servers usually name their own vision model here.
+    #     # vision_model: "gpt-5.4-mini"
     #     # default_voice: "marin"
     #     # Realtime only: self-hosted servers usually need their own turn
     #     # detection and may not support input transcription.
@@ -540,6 +559,16 @@ insights:
     #     summarize_model:
     #       input_price_per_million_tokens: 0.25
     #       output_price_per_million_tokens: 2.00
+    #     # Token-priced: the pronunciation examiner, with its audio input rate.
+    #     speech_eval_model:
+    #       input_price_per_million_tokens: 2.50
+    #       audio_input_price_per_million_tokens: 32.00
+    #       output_price_per_million_tokens: 10.00
+    #     # Token-priced: image reading. Without this entry those tokens fall
+    #     # back to the summarize_model price above.
+    #     # vision_model:
+    #     #   input_price_per_million_tokens: 0.25
+    #     #   output_price_per_million_tokens: 2.00
     #     # A token-priced realtime_model entry works the same way for the
     #     # Realtime SDK; concrete model names and "default" are the fallbacks.
 

@@ -23,7 +23,7 @@ func digestText(ctx context.Context, client *genai.Client, service *insights.Ser
 		return "", 0, 0, fmt.Errorf("the text is empty")
 	}
 
-	resp, err := client.Models.GenerateContent(ctx, resolveVisionModel(service),
+	resp, err := client.Models.GenerateContent(ctx, resolveDigestModel(service),
 		[]*genai.Content{genai.NewContentFromText(text, genai.RoleUser)},
 		&genai.GenerateContentConfig{
 			SystemInstruction: &genai.Content{Parts: []*genai.Part{genai.NewPartFromText(insights.TextDigestInstruction)}},

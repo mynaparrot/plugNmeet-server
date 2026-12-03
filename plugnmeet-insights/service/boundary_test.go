@@ -1563,3 +1563,31 @@ func TestSanitizeUntrustedToolText(t *testing.T) {
 		t.Errorf("long text was not truncated: %q", long)
 	}
 }
+
+// A service that turned its examiner model off has no evaluate_speech tool, so
+// the instruction must not ask the agent to call one.
+func TestBuildLockedSystemInstructionDropsTheSpeechEvaluationRule(t *testing.T) {
+	cfg := testBoundaryConfig("teacher")
+	withRule := BuildLockedSystemInstruction(cfg)
+	if !strings.Contains(withRule, "Speech Evaluation:") {
+		t.Fatalf("the speech evaluation rule is missing by default:\n%s", withRule)
+	}
+
+	cfg.DisableSpeechEvaluation = true
+	without := BuildLockedSystemInstruction(cfg)
+	if strings.Contains(without, "Speech Evaluation:") || strings.Contains(without, "evaluate_speech") {
+		t.Errorf("instruction asks for a tool that is not registered:\n%s", without)
+	}
+	// Only the session scope changes: the static prefix above it must stay
+	// byte-for-byte identical, so the prompt cache still hits.
+	prefix := func(instruction string) string {
+		idx := strings.Index(instruction, "[SESSION SCOPE]")
+		if idx < 0 {
+			t.Fatalf("instruction lost the session scope header:\n%s", instruction)
+		}
+		return instruction[:idx]
+	}
+	if prefix(withRule) != prefix(without) {
+		t.Error("the static instruction prefix must not depend on the speech evaluation rule")
+	}
+}

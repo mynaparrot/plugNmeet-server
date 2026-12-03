@@ -35,7 +35,7 @@ type digestRequest struct {
 func newDigestTestProvider(t *testing.T, serviceOptions map[string]interface{}, answer string, requests *[]digestRequest) *GoogleProvider {
 	t.Helper()
 
-	wantModel := resolveVisionModel(&insights.ServiceConfig{Options: serviceOptions})
+	wantModel := resolveDigestModel(&insights.ServiceConfig{Options: serviceOptions})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.Contains(r.URL.Path, "/models/"+wantModel+":generateContent") {
 			t.Errorf("request path = %q, want the model %q", r.URL.Path, wantModel)

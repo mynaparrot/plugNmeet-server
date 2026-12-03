@@ -1924,17 +1924,17 @@ func TestEvaluateSpeechTool(t *testing.T) {
 
 	// The captured audio alone is not enough: the model that judges it is missing.
 	audioOnly := testDeps()
-	audioOnly.LatestUserSpeechWAV = func() ([]byte, error) { return []byte("RIFF"), nil }
+	audioOnly.LatestUserSpeechWAV = func() ([]byte, string, error) { return []byte("RIFF"), "", nil }
 	if hasTool(BuildRoomToolRegistry(fullFeatures(), audioOnly), ToolEvaluateSpeech) {
 		t.Error("evaluate_speech needs the evaluator too")
 	}
 
 	var got insights.SpeechEvalRequest
 	deps := testDeps()
-	deps.LatestUserSpeechWAV = func() ([]byte, error) { return []byte("RIFF-wav"), nil }
+	deps.LatestUserSpeechWAV = func() ([]byte, string, error) { return []byte("RIFF-wav"), "u1", nil }
 	deps.SpeechEvaluator = func(_ context.Context, req insights.SpeechEvalRequest) (string, error) {
 		got = req
-		return `{"detected_language":"es","verdict":"needs_practice"}`, nil
+		return `{"language":"es","verdict":"needs_practice"}`, nil
 	}
 	exec := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), deps)})
 
@@ -1948,7 +1948,7 @@ func TestEvaluateSpeechTool(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("evaluate_speech failed: %s", res.OutputJSON)
 	}
-	if string(got.WAVAudio) != "RIFF-wav" || got.Language != "es-MX" || got.ExpectedText != "perro" {
+	if string(got.WAVAudio) != "RIFF-wav" || got.Language != "es-MX" || got.ExpectedText != "perro" || got.SpeakerUserID != "u1" {
 		t.Errorf("evaluator request = %+v", got)
 	}
 	if !strings.Contains(res.OutputJSON, `"verdict":"needs_practice"`) {
@@ -1967,8 +1967,8 @@ func TestEvaluateSpeechTool(t *testing.T) {
 	}
 
 	noAudioDeps := testDeps()
-	noAudioDeps.LatestUserSpeechWAV = func() ([]byte, error) {
-		return nil, errors.New("only a fraction of a second of participant speech was captured")
+	noAudioDeps.LatestUserSpeechWAV = func() ([]byte, string, error) {
+		return nil, "", errors.New("only a fraction of a second of participant speech was captured")
 	}
 	noAudioDeps.SpeechEvaluator = func(context.Context, insights.SpeechEvalRequest) (string, error) {
 		t.Error("the evaluator must not run without audio")

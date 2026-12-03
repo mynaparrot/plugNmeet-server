@@ -13,6 +13,11 @@ const (
 
 	// speechEvalToolTimeout leaves room for one audio-model round trip.
 	speechEvalToolTimeout = 30 * time.Second
+
+	// The schema advertises the same caps; they are enforced here because a
+	// model can send anything.
+	speechEvalLanguageMaxRunes     = 64
+	speechEvalExpectedTextMaxRunes = 500
 )
 
 // registerSpeechEvalTools declares the pronunciation examiner. It needs both
@@ -32,8 +37,8 @@ func registerSpeechEvalTools(reg *Registry, deps ToolDependencies) {
 				"Call it before you praise or correct how the participant pronounced or spoke a word or phrase in any language, instead of guessing from the transcript. " +
 				"It judges the audio of the most recent participant turn, so it can only be called after they spoke.",
 			InputSchema: objectSchema(map[string]any{
-				"language":      stringProp("BCP-47 tag or language name to judge as a native speaker of, e.g. \"es\", \"es-MX\", \"en-US\", \"Japanese\".", 64),
-				"expected_text": stringProp("The word or phrase the participant is practising, when the exercise targets a specific utterance.", 500),
+				"language":      stringProp("BCP-47 tag or language name to judge as a native speaker of, e.g. \"es\", \"es-MX\", \"en-US\", \"Japanese\".", speechEvalLanguageMaxRunes),
+				"expected_text": stringProp("The word or phrase the participant is practising, when the exercise targets a specific utterance.", speechEvalExpectedTextMaxRunes),
 			}, "language"),
 		},
 		Handler: func(ctx context.Context, call ToolCall) (ToolResult, error) {
@@ -44,20 +49,21 @@ func registerSpeechEvalTools(reg *Registry, deps ToolDependencies) {
 			if err := decodeArgs(call, &args); err != nil {
 				return errorResult(call, "%s", err.Error()), nil
 			}
-			language := strings.TrimSpace(args.Language)
+			language := truncateRunes(strings.Join(strings.Fields(args.Language), " "), speechEvalLanguageMaxRunes)
 			if language == "" {
 				return errorResult(call, "language is required: pass the language to judge as a native speaker of, e.g. \"es\" or \"en-US\"."), nil
 			}
 
-			audio, err := deps.LatestUserSpeechWAV()
+			audio, speakerUserID, err := deps.LatestUserSpeechWAV()
 			if err != nil {
 				return errorResult(call, "there is no participant speech to evaluate: %s", err.Error()), nil
 			}
 
 			answer, err := deps.SpeechEvaluator(ctx, insights.SpeechEvalRequest{
-				WAVAudio:     audio,
-				Language:     language,
-				ExpectedText: strings.TrimSpace(args.ExpectedText),
+				WAVAudio:      audio,
+				Language:      language,
+				ExpectedText:  truncateRunes(strings.Join(strings.Fields(args.ExpectedText), " "), speechEvalExpectedTextMaxRunes),
+				SpeakerUserID: speakerUserID,
 			})
 			if err != nil {
 				return errorResult(call, "the speech evaluation failed: %s", err.Error()), nil

@@ -95,6 +95,9 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 	}
 
 	boundary := insightsservice.BoundaryConfigFromFeatures(features)
+	// A service without an examiner model has no evaluate_speech tool, so the
+	// instruction must not ask for one.
+	boundary.DisableSpeechEvaluation = insights.SpeechEvalDisabled(serviceConfig)
 	if req.GetSystemPrompt() != "" {
 		boundary.HostSystemPrompt = req.GetSystemPrompt()
 	}

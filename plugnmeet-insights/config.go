@@ -96,6 +96,20 @@ func (sc *ServiceConfig) GetOptionsString(key, defaultValue string) string {
 	return defaultValue
 }
 
+// SpeechEvalDisabled reports whether the service turned the speech evaluation model off with the explicit "none" value.
+func SpeechEvalDisabled(service *ServiceConfig) bool {
+	return service != nil && optionIsNone(service.GetOptionsString("speech_eval_model", ""))
+}
+
+// VisionDisabled reports whether the service turned image reading off with the explicit "none" value.
+func VisionDisabled(service *ServiceConfig) bool {
+	return service != nil && optionIsNone(service.GetOptionsString("vision_model", ""))
+}
+
+func optionIsNone(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "none")
+}
+
 func (sc *ServiceConfig) GetIntOption(key string, fallback int) int {
 	if sc.Options == nil {
 		return fallback

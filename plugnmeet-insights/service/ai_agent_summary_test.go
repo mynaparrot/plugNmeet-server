@@ -427,3 +427,156 @@ func TestMarshalAIAgentSessionSummary(t *testing.T) {
 		t.Errorf("anonymous summary must keep the empty tool map:\n%s", anonymous)
 	}
 }
+
+// speechEvalTelemetry is a short language session the examiner judged three times.
+func speechEvalTelemetry() *insightsstore.AIAgentSessionTelemetry {
+	return &insightsstore.AIAgentSessionTelemetry{
+		SessionID:  "session-1",
+		UserID:     "learner-1",
+		AgentName:  "Ms. Ava",
+		Topic:      "Spanish pronunciation",
+		StartedAt:  1700000000000,
+		EndedAt:    1700000600000,
+		TurnsCount: 6,
+		SpeechEvaluations: []insightsstore.AISpeechEvaluationRecord{
+			{
+				UserID:             "u1",
+				Language:           "es",
+				Verdict:            "needs_practice",
+				PronunciationScore: 40,
+				PronunciationIssues: []insightsstore.AIPronunciationIssue{
+					{Segment: "rr", Expected: "perro", Heard: "pero", Tip: "trill the r"},
+					{Segment: "vowels", Expected: "perro"},
+				},
+				GrammarIssues: []string{"missing article"},
+			},
+			{
+				UserID:             "u1",
+				Language:           "es",
+				Verdict:            "acceptable",
+				PronunciationScore: 70,
+				ExpectedText:       "perro",
+				PronunciationIssues: []insightsstore.AIPronunciationIssue{
+					{Segment: "RR", Expected: "perro", Heard: "pero"},
+				},
+			},
+			{
+				UserID:             "u2",
+				Language:           "en-US",
+				Verdict:            "native_like",
+				PronunciationScore: 95,
+			},
+		},
+	}
+}
+
+func TestBuildDeterministicSessionSummarySpeechEvaluation(t *testing.T) {
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", speechEvalTelemetry(), nil, nil)
+
+	speech := summary.GetSpeechEvaluation()
+	if speech == nil {
+		t.Fatal("speech evaluation is missing")
+	}
+	if speech.GetTotalEvaluations() != 3 || len(speech.GetAttempts()) != 3 {
+		t.Errorf("evaluations = %d, attempts = %d, want 3", speech.GetTotalEvaluations(), len(speech.GetAttempts()))
+	}
+	if speech.GetAveragePronunciationScore() != 68 || speech.GetOverallVerdict() != "acceptable" {
+		t.Errorf("average = %d (%s), want the rounded 68 as acceptable", speech.GetAveragePronunciationScore(), speech.GetOverallVerdict())
+	}
+	if got := strings.Join(speech.GetLanguages(), ","); got != "en-US,es" {
+		t.Errorf("languages = %q, want the deduplicated sorted tags", got)
+	}
+	for verdict, want := range map[string]int32{"native_like": 1, "acceptable": 1, "needs_practice": 1} {
+		if got := speech.GetVerdictCounts()[verdict]; got != want {
+			t.Errorf("verdict %q = %d, want %d", verdict, got, want)
+		}
+	}
+
+	// The same issue reported twice is one recurring issue, most frequent first.
+	issues := speech.GetRecurringIssues()
+	if len(issues) != 2 {
+		t.Fatalf("recurring issues = %d, want 2: %+v", len(issues), issues)
+	}
+	if issues[0].GetSegment() != "rr" || issues[0].GetOccurrences() != 2 {
+		t.Errorf("first issue = %+v, want the twice-reported rr", issues[0])
+	}
+
+	// The per-participant rollup of a class keeps every speaker apart.
+	participants := speech.GetParticipants()
+	if len(participants) != 2 {
+		t.Fatalf("participants = %d, want 2", len(participants))
+	}
+	if participants[0].GetUserId() != "u1" || participants[0].GetEvaluationsCount() != 2 ||
+		participants[0].GetAveragePronunciationScore() != 55 || participants[0].GetOverallVerdict() != "needs_practice" {
+		t.Errorf("participant = %+v, want u1 averaged at 55", participants[0])
+	}
+
+	// A session without quizzes or progress entries is scored by the examiner.
+	if summary.Evaluation.GetOverallScore() != 68 || summary.Evaluation.GetMasteryLevel() != "developing" {
+		t.Errorf("evaluation = %+v, want the 68 average pronunciation score as developing", summary.Evaluation)
+	}
+
+	// A repeatedly mispronounced segment is a real weakness of the session.
+	if got := strings.Join(summary.Evaluation.GetStruggledWith(), ","); !strings.Contains(got, "Pronunciation: rr") {
+		t.Errorf("struggled with = %q, want the recurring segment", got)
+	}
+	if notes := summary.Evaluation.GetRubricNotes(); !strings.Contains(notes, "3 speech evaluations averaged 68/100 (acceptable).") {
+		t.Errorf("rubric notes = %q, want the speech evaluation summary", notes)
+	}
+}
+
+func TestMarshalAIAgentSessionSummarySpeechEvaluation(t *testing.T) {
+	content, err := MarshalAIAgentSessionSummary(BuildDeterministicSessionSummary("room-1", "sid-1", speechEvalTelemetry(), nil, nil))
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	raw := string(content)
+	for _, want := range []string{
+		`"speech_evaluation"`,
+		`"total_evaluations"`,
+		`"average_pronunciation_score"`,
+		`"overall_verdict"`,
+		`"verdict_counts"`,
+		`"recurring_issues"`,
+		`"participants"`,
+		`"attempts"`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("summary JSON does not contain %s:\n%s", want, raw)
+		}
+	}
+	// The artifact round trips, so a client reads the same scorecard back.
+	decoded := new(plugnmeet.AIAgentSessionSummary)
+	if err := protojson.Unmarshal(content, decoded); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if got := decoded.GetSpeechEvaluation(); got.GetTotalEvaluations() != 3 || got.GetOverallVerdict() != "acceptable" {
+		t.Errorf("decoded speech evaluation = %+v, want 3 evaluations as acceptable", got)
+	}
+
+	// A non-language session must not carry an empty scorecard at all.
+	plain, err := MarshalAIAgentSessionSummary(BuildDeterministicSessionSummary("room-2", "sid-2",
+		&insightsstore.AIAgentSessionTelemetry{Topic: "Fractions", TurnsCount: 3}, nil, nil))
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if strings.Contains(string(plain), "speech_evaluation") {
+		t.Errorf("a session without verdicts must omit speech_evaluation:\n%s", plain)
+	}
+}
+
+func TestMergeAIAgentSummaryOverlayKeepsTheSpeechEvaluation(t *testing.T) {
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", speechEvalTelemetry(), nil, nil)
+	MergeAIAgentSummaryOverlay(summary, &plugnmeet.AIAgentSessionSummary{
+		Evaluation:       &plugnmeet.AIAgentSummaryEvaluation{RubricNotes: "the model's notes"},
+		NarrativeSummary: "the model's story",
+	})
+
+	speech := summary.GetSpeechEvaluation()
+	if speech == nil || speech.GetTotalEvaluations() != 3 {
+		t.Fatalf("speech evaluation = %+v, want the deterministic scorecard intact", speech)
+	}
+	if summary.Evaluation.GetRubricNotes() != "the model's notes" || summary.NarrativeSummary != "the model's story" {
+		t.Errorf("summary = %+v, want the overlay applied around the scorecard", summary)
+	}
+}

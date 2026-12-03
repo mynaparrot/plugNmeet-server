@@ -88,7 +88,7 @@ func TestParticipantAudioIsGatedUntilTheOpeningGreetingFires(t *testing.T) {
 	if env.agent.canAcceptParticipantAudio() {
 		t.Fatal("participant audio accepted before the opening greeting")
 	}
-	env.agent.pushAudio(media.PCM16Sample{1000, -1000})
+	env.agent.pushAudio("u1", media.PCM16Sample{1000, -1000})
 	if chunks := env.session.AudioChunks(); len(chunks) != 0 {
 		t.Fatalf("audio reached the provider before the greeting: %d chunks", len(chunks))
 	}
@@ -101,7 +101,7 @@ func TestParticipantAudioIsGatedUntilTheOpeningGreetingFires(t *testing.T) {
 	if contexts := env.session.Contexts(); len(contexts) != 1 {
 		t.Fatalf("opening greeting prompt contexts = %d, want 1", len(contexts))
 	}
-	env.agent.pushAudio(media.PCM16Sample{1000, -1000})
+	env.agent.pushAudio("u1", media.PCM16Sample{1000, -1000})
 	waitFor(t, func() bool {
 		return len(env.session.AudioChunks()) == 1
 	}, "participant audio forwarded after the greeting")

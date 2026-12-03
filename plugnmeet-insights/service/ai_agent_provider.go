@@ -37,17 +37,27 @@ func KnowledgeImageTranscriber(provider insights.Provider, record ...KnowledgeTo
 
 // AgentSpeechEvaluator adapts a provider's audio model to the speech evaluation tool.
 // It returns nil when the provider cannot judge audio, so the tool is not
-// registered and the agent cannot guess a pronunciation it never heard.
-func AgentSpeechEvaluator(provider insights.Provider, record ...KnowledgeTokenRecorder) mcp.SpeechEvaluator {
+// registered and the agent cannot guess a pronunciation it never heard. onUsage
+// books the tokens the call spent, onResult the verdict it returned.
+func AgentSpeechEvaluator(provider insights.Provider, onUsage func(insights.SpeechEvalUsage), onResult func(req insights.SpeechEvalRequest, answer string)) mcp.SpeechEvaluator {
 	evaluator, ok := provider.(insights.SpeechEvaluatorProvider)
 	if !ok {
 		return nil
 	}
 
 	return func(ctx context.Context, req insights.SpeechEvalRequest) (string, error) {
-		answer, promptTokens, completionTokens, err := evaluator.EvaluateSpeech(ctx, req)
-		reportKnowledgeTokens(record, promptTokens, completionTokens)
-		return answer, err
+		answer, usage, err := evaluator.EvaluateSpeech(ctx, req)
+		// The provider bills the call even when the verdict is unusable.
+		if onUsage != nil && usage.Total() > 0 {
+			onUsage(usage)
+		}
+		if err != nil {
+			return "", err
+		}
+		if onResult != nil {
+			onResult(req, answer)
+		}
+		return answer, nil
 	}
 }
 

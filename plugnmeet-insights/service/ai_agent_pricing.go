@@ -41,6 +41,8 @@ const (
 	aiAgentUsageKeySession    = "session"
 	aiAgentUsageKeyDelegation = "delegation"
 	aiAgentUsageKeySummary    = "summary"
+	aiAgentUsageKeySpeechEval = "speech_eval"
+	aiAgentUsageKeyVision     = "vision"
 	// aiAgentUsageKeyCustomProviderPrefix marks a session that ran on the host's
 	// own provider and therefore carries no platform cost. The provider name is
 	// appended, so billing can tell which provider served the session.
@@ -101,7 +103,7 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 	custom := aiAgentUsesCustomProvider(telemetry)
 
 	realtimeModel := aiAgentRealtimeModel(insightsCfg, log)
-	usages := make(map[string]*plugnmeet.RoomArtifactTokenUsage, 3)
+	usages := make(map[string]*plugnmeet.RoomArtifactTokenUsage, 5)
 
 	switch {
 	case session.input > 0 || session.output > 0:
@@ -184,6 +186,47 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 		}
 	}
 
+	speechEval := newAIAgentSpeechEvalTokens(telemetry)
+	if speechEval.input > 0 || speechEval.output > 0 {
+		var promptCost, completionCost float64
+		if !custom {
+			promptCost, completionCost = estimateModalitiesTokenCost(insightsCfg, speechEval.modalities(), log,
+				aiAgentSpeechEvalPricingKey, aiAgentSpeechEvalModel(insightsCfg, log))
+		}
+
+		usages[aiAgentUsageKeySpeechEval] = &plugnmeet.RoomArtifactTokenUsage{
+			PromptTokens:                  clampToUint32(speechEval.input),
+			CompletionTokens:              clampToUint32(speechEval.output),
+			TotalTokens:                   clampToUint32(speechEval.input + speechEval.output),
+			Breakdown:                     speechEval.breakdown(aiAgentUsageKeySpeechEval),
+			PromptTokensEstimatedCost:     costPointer(promptCost, custom),
+			CompletionTokensEstimatedCost: costPointer(completionCost, custom),
+			TotalTokensEstimatedCost:      costPointer(promptCost+completionCost, custom),
+		}
+	}
+
+	vision := newAIAgentVisionTokens(telemetry)
+	if vision.input > 0 || vision.output > 0 {
+		var promptCost, completionCost float64
+		if !custom {
+			promptCost, completionCost = estimateModalitiesTokenCost(insightsCfg, vision.modalities(), log,
+				aiAgentVisionPricingKeys(insightsCfg, summarizeModel, log)...)
+		}
+
+		usages[aiAgentUsageKeyVision] = &plugnmeet.RoomArtifactTokenUsage{
+			PromptTokens:     clampToUint32(vision.input),
+			CompletionTokens: clampToUint32(vision.output),
+			TotalTokens:      clampToUint32(vision.input + vision.output),
+			Breakdown: map[string]int64{
+				"vision_prompt_tokens":     int64(vision.input),
+				"vision_completion_tokens": int64(vision.output),
+			},
+			PromptTokensEstimatedCost:     costPointer(promptCost, custom),
+			CompletionTokensEstimatedCost: costPointer(completionCost, custom),
+			TotalTokensEstimatedCost:      costPointer(promptCost+completionCost, custom),
+		}
+	}
+
 	// The realtime avatar is not a token or speech-LLM role: it is billed per
 	// minute of generated video and is recorded as its own duration usage (see
 	// BuildAIAgentAvatarDurationUsage), so this map stays strictly token-bound.
@@ -222,6 +265,12 @@ const (
 	aiAgentRealtimePricingKey   = "realtime_model"
 	aiAgentDelegationPricingKey = "delegation_model"
 	aiAgentSummarizePricingKey  = "summarize_model"
+	// aiAgentSpeechEvalPricingKey prices the pronunciation examiner, a role of its
+	// own with its own audio-input rate.
+	aiAgentSpeechEvalPricingKey = "speech_eval_model"
+	// aiAgentVisionPricingKey prices the image reading; a deployment that priced
+	// only the summarize model it falls back to is billed the same way.
+	aiAgentVisionPricingKey = "vision_model"
 	// aiAgentAvatarPricingKey prices the avatar per minute of generated video.
 	aiAgentAvatarPricingKey = "avatar_model"
 )
@@ -257,6 +306,41 @@ func aiAgentDelegationModel(insightsCfg *insights.InsightsConfig, log *logrus.En
 	return "default"
 }
 
+// aiAgentSpeechEvalModel names the model the examiner tokens are priced at: the
+// configured one, else the default audio model of the provider, which a
+// deployment prices by its concrete name instead of repeating the option.
+// The names mirror the provider defaults of the speech evaluators.
+func aiAgentSpeechEvalModel(insightsCfg *insights.InsightsConfig, log *logrus.Entry) string {
+	_, service, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent)
+	if err != nil {
+		log.WithError(err).Debug("could not get the ai_agent service config for pricing")
+		return "default"
+	}
+	if model := strings.TrimSpace(service.GetOptionsString(aiAgentSpeechEvalPricingKey, "")); model != "" && !strings.EqualFold(model, "none") {
+		return model
+	}
+	switch service.Provider {
+	case insights.ProviderGoogle:
+		return "gemini-3.8-flash"
+	case insights.ProviderOpenAI:
+		return "gpt-audio-1.5"
+	}
+	return "default"
+}
+
+// aiAgentVisionPricingKeys prices the image reading: the vision model first, then
+// the summary model it falls back to, so a deployment that priced only the
+// summarize model is still billed.
+func aiAgentVisionPricingKeys(insightsCfg *insights.InsightsConfig, summarizeModel string, log *logrus.Entry) []string {
+	return []string{
+		aiAgentVisionPricingKey,
+		aiAgentServiceOption(insightsCfg, aiAgentVisionPricingKey, log),
+		aiAgentSummarizePricingKey,
+		aiAgentSummaryModel(insightsCfg, summarizeModel, log),
+		"default",
+	}
+}
+
 // BuildAIAgentUsageMetadata combines the session usage, the delegated model
 // usage and the extra tokens the summary synthesis spent into one total, each
 // part priced at its own model rate.
@@ -274,17 +358,23 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 	// The rolling summaries of the session count towards the same summary role as
 	// the end-of-session synthesis.
 	summaryPrompt, summaryCompletion := summaryTokensIncludingRolling(telemetry, summaryPromptTokens, summaryCompletionTokens)
-	totalPrompt := session.input + delegation.input + summaryPrompt
-	totalCompletion := session.output + delegation.output + summaryCompletion
+	speechEval := newAIAgentSpeechEvalTokens(telemetry)
+	vision := newAIAgentVisionTokens(telemetry)
+	totalPrompt := session.input + delegation.input + summaryPrompt + speechEval.input + vision.input
+	totalCompletion := session.output + delegation.output + summaryCompletion + speechEval.output + vision.output
 
 	var promptCost, completionCost, totalCost float64
 	if !custom {
 		summaryModel := aiAgentSummaryModel(insightsCfg, summarizeModel, log)
 		sessionPromptCost, sessionCompletionCost := estimateModalitiesTokenCost(insightsCfg, session.modalities(), log, aiAgentRealtimePricingKey, realtimeModel)
 		delegationPromptCost, delegationCompletionCost := estimateModalitiesTokenCost(insightsCfg, delegation.modalities(), log, aiAgentDelegationPricingKey, delegationModel)
-		promptCost = sessionPromptCost + delegationPromptCost +
+		speechEvalPromptCost, speechEvalCompletionCost := estimateModalitiesTokenCost(insightsCfg, speechEval.modalities(), log,
+			aiAgentSpeechEvalPricingKey, aiAgentSpeechEvalModel(insightsCfg, log))
+		visionPromptCost, visionCompletionCost := estimateModalitiesTokenCost(insightsCfg, vision.modalities(), log,
+			aiAgentVisionPricingKeys(insightsCfg, summarizeModel, log)...)
+		promptCost = sessionPromptCost + delegationPromptCost + speechEvalPromptCost + visionPromptCost +
 			estimateTokensCost(insightsCfg, insights.ServiceTypeAIAgent, summaryPrompt, true, log, aiAgentSummarizePricingKey, summaryModel)
-		completionCost = sessionCompletionCost + delegationCompletionCost +
+		completionCost = sessionCompletionCost + delegationCompletionCost + speechEvalCompletionCost + visionCompletionCost +
 			estimateTokensCost(insightsCfg, insights.ServiceTypeAIAgent, summaryCompletion, false, log, aiAgentSummarizePricingKey, summaryModel)
 
 		var audioCost float64
@@ -303,6 +393,17 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 	}
 	for key, value := range delegation.breakdown(aiAgentUsageKeyDelegation) {
 		breakdown[key] = value
+	}
+	for key, value := range speechEval.breakdown(aiAgentUsageKeySpeechEval) {
+		breakdown[key] = value
+	}
+	for key, value := range map[string]uint64{
+		"vision_prompt_tokens":     vision.input,
+		"vision_completion_tokens": vision.output,
+	} {
+		if value > 0 {
+			breakdown[key] = int64(value)
+		}
 	}
 	for key, value := range map[string]uint64{
 		"audio_millis":              audioMillis,
@@ -413,10 +514,30 @@ func EstimateAIAgentLiveCost(insightsCfg *insights.InsightsConfig, telemetry *in
 // because the OCR pages of a knowledge prefetch run concurrently.
 var knowledgeTelemetryMu sync.Mutex
 
-// RecordAIAgentKnowledgeTokens books the tokens the knowledge vision and digest
-// calls of a room spent before any session existed, and refreshes its live cost.
-// A room that brought its own provider records the tokens without a platform cost.
+// RecordAIAgentKnowledgeTokens books the tokens the knowledge digest calls of a
+// room spent before any session existed, and refreshes its live cost. A room that
+// brought its own provider records the tokens without a platform cost.
 func RecordAIAgentKnowledgeTokens(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, customProvider, summarizeModel string, promptTokens, completionTokens uint32, log *logrus.Entry) {
+	recordAIAgentPrefetchTokens(ctx, insightsCfg, store, roomId, customProvider, summarizeModel, promptTokens, completionTokens, log,
+		func(t *insightsstore.AIAgentSessionTelemetry, prompt, completion uint64) {
+			t.SummaryInputTokens += prompt
+			t.SummaryOutputTokens += completion
+		})
+}
+
+// RecordAIAgentVisionTokens books the tokens the knowledge image reading of a
+// room spent before any session existed, priced apart from its text digest.
+func RecordAIAgentVisionTokens(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, customProvider, summarizeModel string, promptTokens, completionTokens uint32, log *logrus.Entry) {
+	recordAIAgentPrefetchTokens(ctx, insightsCfg, store, roomId, customProvider, summarizeModel, promptTokens, completionTokens, log,
+		func(t *insightsstore.AIAgentSessionTelemetry, prompt, completion uint64) {
+			t.VisionInputTokens += prompt
+			t.VisionOutputTokens += completion
+		})
+}
+
+// recordAIAgentPrefetchTokens adds the tokens of one prefetch role to the room
+// telemetry and refreshes its live cost.
+func recordAIAgentPrefetchTokens(ctx context.Context, insightsCfg *insights.InsightsConfig, store *insightsstore.Store, roomId, customProvider, summarizeModel string, promptTokens, completionTokens uint32, log *logrus.Entry, book func(*insightsstore.AIAgentSessionTelemetry, uint64, uint64)) {
 	if store == nil || roomId == "" || (promptTokens == 0 && completionTokens == 0) {
 		return
 	}
@@ -434,12 +555,11 @@ func RecordAIAgentKnowledgeTokens(ctx context.Context, insightsCfg *insights.Ins
 	if telemetry == nil {
 		telemetry = &insightsstore.AIAgentSessionTelemetry{CustomProvider: customProvider}
 	}
-	telemetry.SummaryInputTokens += uint64(promptTokens)
-	telemetry.SummaryOutputTokens += uint64(completionTokens)
+	book(telemetry, uint64(promptTokens), uint64(completionTokens))
 
-	// The summarize model is priced at its own rate, exactly like the usage
-	// artifact will price these tokens later. Without a config there is no
-	// pricing to read, so only the tokens are booked.
+	// Every role is priced at its own rate, exactly like the usage artifact will
+	// price these tokens later. Without a config there is no pricing to read, so
+	// only the tokens are booked.
 	if insightsCfg != nil {
 		if metadata := BuildAIAgentUsageMetadata(insightsCfg, telemetry, 0, 0, summarizeModel, nil, log); metadata != nil {
 			telemetry.EstimatedTokenCost = metadata.GetTokenUsage().GetTotalTokensEstimatedCost()
@@ -516,6 +636,29 @@ func newAIAgentSessionTokens(telemetry *insightsstore.AIAgentSessionTelemetry) a
 		}.clamped(),
 		audioMillis: telemetry.AudioMillis,
 	}
+}
+
+// newAIAgentSpeechEvalTokens reads the tokens of the pronunciation examiner,
+// which is priced apart from every other role.
+func newAIAgentSpeechEvalTokens(telemetry *insightsstore.AIAgentSessionTelemetry) aiAgentTokenCounts {
+	if telemetry == nil {
+		return aiAgentTokenCounts{}
+	}
+	return aiAgentTokenCounts{
+		input: telemetry.SpeechEvalInputTokens, output: telemetry.SpeechEvalOutputTokens,
+		cachedInput: telemetry.SpeechEvalCachedInputTokens, cacheWriteInput: telemetry.SpeechEvalCacheWriteInputTokens,
+		audioInput: telemetry.SpeechEvalAudioInputTokens, cachedAudioInput: telemetry.SpeechEvalCachedAudioInputTokens,
+		thinkingOutput: telemetry.SpeechEvalThinkingOutputTokens,
+	}.clamped()
+}
+
+// newAIAgentVisionTokens reads the tokens of the image reading, which is priced
+// apart from the text digest of the same knowledge prefetch.
+func newAIAgentVisionTokens(telemetry *insightsstore.AIAgentSessionTelemetry) aiAgentTokenCounts {
+	if telemetry == nil {
+		return aiAgentTokenCounts{}
+	}
+	return aiAgentTokenCounts{input: telemetry.VisionInputTokens, output: telemetry.VisionOutputTokens}.clamped()
 }
 
 // newAIAgentDelegationTokens reads the tokens of the delegated text model, which

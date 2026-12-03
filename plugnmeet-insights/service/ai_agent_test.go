@@ -677,7 +677,7 @@ func TestAIAgentAudioInputIsForwardedToProvider(t *testing.T) {
 	if err := env.agent.ctx.Err(); err != nil {
 		t.Fatalf("agent context already done: %v", err)
 	}
-	env.agent.pushAudio(media.PCM16Sample{1000, -1000})
+	env.agent.pushAudio("u1", media.PCM16Sample{1000, -1000})
 
 	waitFor(t, func() bool {
 		return len(env.session.AudioChunks()) == 1
@@ -2215,9 +2215,9 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 	t.Run("pre-roll keeps the onset", func(t *testing.T) {
 		var buffer learnerSpeechBuffer
 		for i := 0; i < 3; i++ {
-			buffer.add(silenceFrame)
+			buffer.add("u1", silenceFrame)
 		}
-		buffer.add(speechFrame)
+		buffer.add("u1", speechFrame)
 
 		// The 300 ms before the first speech frame is kept, so the first
 		// consonants are not clipped.
@@ -2229,10 +2229,10 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 	t.Run("turn complete starts a new clip", func(t *testing.T) {
 		var buffer learnerSpeechBuffer
 		for i := 0; i < 10; i++ {
-			buffer.add(speechFrame)
+			buffer.add("u1", speechFrame)
 		}
 		buffer.onTurnComplete()
-		buffer.add(speechFrame)
+		buffer.add("u1", speechFrame)
 
 		if got, want := len(buffer.utterance), learnerSpeechPreRollSamples+frameSize; got != want {
 			t.Fatalf("utterance = %d samples, want a fresh clip of %d", got, want)
@@ -2242,13 +2242,13 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 	t.Run("trailing silence is dropped", func(t *testing.T) {
 		var buffer learnerSpeechBuffer
 		for i := 0; i < 3; i++ {
-			buffer.add(speechFrame)
+			buffer.add("u1", speechFrame)
 		}
 		for i := 0; i < 6; i++ {
-			buffer.add(silenceFrame)
+			buffer.add("u1", silenceFrame)
 		}
 
-		wav, err := buffer.wav()
+		wav, _, err := buffer.wav()
 		if err != nil {
 			t.Fatalf("wav: %v", err)
 		}
@@ -2260,17 +2260,17 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 	t.Run("pause between words keeps its pacing", func(t *testing.T) {
 		var buffer learnerSpeechBuffer
 		for i := 0; i < 3; i++ {
-			buffer.add(speechFrame)
+			buffer.add("u1", speechFrame)
 		}
 		// A full second of silence inside the turn, longer than the clip keeps.
 		for i := 0; i < 10; i++ {
-			buffer.add(silenceFrame)
+			buffer.add("u1", silenceFrame)
 		}
 		for i := 0; i < 3; i++ {
-			buffer.add(speechFrame)
+			buffer.add("u1", speechFrame)
 		}
 
-		wav, err := buffer.wav()
+		wav, _, err := buffer.wav()
 		if err != nil {
 			t.Fatalf("wav: %v", err)
 		}
@@ -2296,7 +2296,7 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 	t.Run("clip is capped at 15 seconds", func(t *testing.T) {
 		var buffer learnerSpeechBuffer
 		for i := 0; i < 200; i++ {
-			buffer.add(speechFrame)
+			buffer.add("u1", speechFrame)
 		}
 
 		if got := len(buffer.utterance); got != learnerSpeechMaxSamples {
@@ -2305,9 +2305,9 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 
 		// Trailing silence must still be trimmed once the clip rolled over.
 		for i := 0; i < 4; i++ {
-			buffer.add(silenceFrame)
+			buffer.add("u1", silenceFrame)
 		}
-		wav, err := buffer.wav()
+		wav, _, err := buffer.wav()
 		if err != nil {
 			t.Fatalf("wav: %v", err)
 		}
@@ -2320,9 +2320,9 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 	t.Run("encodes a mono 16 kHz WAV", func(t *testing.T) {
 		var buffer learnerSpeechBuffer
 		for i := 0; i < 4; i++ {
-			buffer.add(speechFrame)
+			buffer.add("u1", speechFrame)
 		}
-		wav, err := buffer.wav()
+		wav, _, err := buffer.wav()
 		if err != nil {
 			t.Fatalf("wav: %v", err)
 		}
@@ -2351,12 +2351,153 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 		}
 	})
 
+	t.Run("a single speaker is attributed", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		for i := 0; i < 3; i++ {
+			buffer.add("u1", speechFrame)
+		}
+
+		_, speakerID, err := buffer.wav()
+		if err != nil {
+			t.Fatalf("wav: %v", err)
+		}
+		if speakerID != "u1" {
+			t.Fatalf("speaker = %q, want u1", speakerID)
+		}
+	})
+
+	t.Run("a new clip is attributed again", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		buffer.add("u1", speechFrame)
+		buffer.add("u2", speechFrame)
+		buffer.onTurnComplete()
+		buffer.add("u2", speechFrame)
+
+		_, speakerID, err := buffer.wav()
+		if err != nil {
+			t.Fatalf("wav: %v", err)
+		}
+		if speakerID != "u2" {
+			t.Fatalf("speaker = %q, want u2", speakerID)
+		}
+	})
+
+	t.Run("an unknown speaker stays unattributed", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		buffer.add("", speechFrame)
+
+		_, speakerID, err := buffer.wav()
+		if err != nil {
+			t.Fatalf("wav: %v", err)
+		}
+		if speakerID != "" {
+			t.Fatalf("speaker = %q, want no attribution", speakerID)
+		}
+	})
+
 	t.Run("clip too short to judge is refused", func(t *testing.T) {
 		var buffer learnerSpeechBuffer
-		buffer.add(speechFrame[:800])
+		buffer.add("u1", speechFrame[:800])
 
-		if _, err := buffer.wav(); err == nil {
+		if _, _, err := buffer.wav(); err == nil {
 			t.Fatal("a 50 ms clip must not be evaluated")
 		}
 	})
+}
+
+// The examiner answer is untrusted model text: it is parsed, clamped and kept
+// for the room summary.
+func TestRecordSpeechEvaluation(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	env.agent.SetLearner(LearnerIdentity{UserID: "u1", UserName: "Sam"})
+
+	env.agent.recordSpeechEvaluation(
+		insights.SpeechEvalRequest{Language: "es", ExpectedText: "perro", SpeakerUserID: "u2"},
+		"```json\n{\"language\":\"es-MX\",\"phonetic_heard\":\"pero\",\"intended_text\":\"perro\","+
+			"\"pronunciation_score\":140,\"verdict\":\"score_high\",\"pronunciation_issues\":[{\"segment\":\"rr\",\"heard\":\"r\","+
+			"\"expected\":\"rr\",\"tip\":\"trill it\"}],\"grammar_issues\":[\"missing article\"]}\n```")
+	// An unidentified clip of a single-learner session belongs to that learner.
+	env.agent.recordSpeechEvaluation(insights.SpeechEvalRequest{Language: "es"}, `{"pronunciation_score":70,"verdict":"acceptable"}`)
+	// Anything but a JSON verdict is ignored instead of stored half parsed.
+	env.agent.recordSpeechEvaluation(insights.SpeechEvalRequest{Language: "es"}, "not a verdict")
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if len(snapshot.SpeechEvaluations) != 2 {
+		t.Fatalf("records = %d, want 2: %+v", len(snapshot.SpeechEvaluations), snapshot.SpeechEvaluations)
+	}
+
+	spoken := snapshot.SpeechEvaluations[0]
+	if spoken.UserID != "u2" || spoken.Language != "es-MX" || spoken.ExpectedText != "perro" {
+		t.Errorf("record = %+v, want the clip attributed to u2 in es-MX", spoken)
+	}
+	if spoken.PronunciationScore != 100 || spoken.Verdict != "native_like" {
+		t.Errorf("score = %d (%s), want the clamped 100 as native_like", spoken.PronunciationScore, spoken.Verdict)
+	}
+	if len(spoken.PronunciationIssues) != 1 || spoken.PronunciationIssues[0].Segment != "rr" ||
+		spoken.PronunciationIssues[0].Tip != "trill it" || len(spoken.GrammarIssues) != 1 {
+		t.Errorf("issues = %+v, want the reported pronunciation and grammar issues", spoken)
+	}
+
+	fallback := snapshot.SpeechEvaluations[1]
+	if fallback.UserID != "u1" || fallback.UserName != "Sam" || fallback.Verdict != "acceptable" {
+		t.Errorf("record = %+v, want the clip attributed to the learner", fallback)
+	}
+	// The verdict is missing here, so it is derived from the score.
+	if fallback.PronunciationScore != 70 {
+		t.Errorf("score = %d, want the reported 70", fallback.PronunciationScore)
+	}
+}
+
+// A clip nobody can be attributed to stays unattributed, so a group session never
+// scores one participant for another one's speech.
+func TestRecordSpeechEvaluationWithoutAttribution(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	env.agent.recordSpeechEvaluation(insights.SpeechEvalRequest{Language: "es"}, `{"pronunciation_score":20,"verdict":"needs_practice"}`)
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if len(snapshot.SpeechEvaluations) != 1 {
+		t.Fatalf("records = %d, want 1", len(snapshot.SpeechEvaluations))
+	}
+	if got := snapshot.SpeechEvaluations[0].UserID; got != "" {
+		t.Errorf("user id = %q, want no attribution", got)
+	}
+}
+
+// A snapshot taken while the retention ring trims must see a stable slice: go
+// test -race guards the copy and the fresh-slice trim.
+func TestRecordSpeechEvaluationConcurrentSnapshot(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	env.agent.SetLearner(LearnerIdentity{UserID: "u1"})
+	answer := `{"language":"es","phonetic_heard":"pero","intended_text":"perro","pronunciation_score":70,"verdict":"acceptable","pronunciation_issues":[{"segment":"rr","heard":"r","expected":"rr","tip":"trill it"}],"grammar_issues":["missing article"]}`
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < aiAgentMaxSpeechEvaluations+20; i++ {
+			env.agent.recordSpeechEvaluation(insights.SpeechEvalRequest{Language: "es", ExpectedText: "perro"}, answer)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < aiAgentMaxSpeechEvaluations+20; i++ {
+			snapshot := env.agent.TelemetrySnapshot("")
+			if len(snapshot.SpeechEvaluations) > aiAgentMaxSpeechEvaluations {
+				t.Errorf("records = %d, want at most %d", len(snapshot.SpeechEvaluations), aiAgentMaxSpeechEvaluations)
+				return
+			}
+			for _, record := range snapshot.SpeechEvaluations {
+				if record.Verdict != "acceptable" || record.ExpectedText != "perro" {
+					t.Errorf("record = %+v, want an intact verdict", record)
+					return
+				}
+			}
+		}
+	}()
+	wg.Wait()
+
+	if kept := len(env.agent.TelemetrySnapshot("").SpeechEvaluations); kept != aiAgentMaxSpeechEvaluations {
+		t.Errorf("records = %d, want the ring capped at %d", kept, aiAgentMaxSpeechEvaluations)
+	}
 }

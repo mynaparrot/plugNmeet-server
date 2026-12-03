@@ -1,12 +1,16 @@
 package insightsservice
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
+
+	"github.com/mynaparrot/plugnmeet-insights"
 )
 
 func ptrTo[T any](v T) *T { return &v }
@@ -139,3 +143,61 @@ func TestAIAgentCustomProviderTTL(t *testing.T) {
 		t.Errorf("ttl = %s, want the cap of %s", got, aiAgentCustomProviderKeyTTL)
 	}
 }
+
+// fakeSpeechEvaluatorProvider answers EvaluateSpeech from fixed values, so the
+// adapter can be tested without a model.
+type fakeSpeechEvaluatorProvider struct {
+	fakeSummaryProvider
+	answer string
+	usage  insights.SpeechEvalUsage
+	err    error
+}
+
+func (f *fakeSpeechEvaluatorProvider) EvaluateSpeech(context.Context, insights.SpeechEvalRequest) (string, insights.SpeechEvalUsage, error) {
+	return f.answer, f.usage, f.err
+}
+
+func TestAgentSpeechEvaluatorBooksTheUsageAndTheVerdict(t *testing.T) {
+	provider := &fakeSpeechEvaluatorProvider{
+		answer: "{}",
+		usage:  insights.SpeechEvalUsage{PromptTokens: 100, AudioPromptTokens: 100, CompletionTokens: 10},
+	}
+
+	var usages []insights.SpeechEvalUsage
+	var answers []string
+	evaluate := AgentSpeechEvaluator(provider,
+		func(usage insights.SpeechEvalUsage) { usages = append(usages, usage) },
+		func(_ insights.SpeechEvalRequest, answer string) { answers = append(answers, answer) })
+
+	if _, err := evaluate(context.Background(), insights.SpeechEvalRequest{WAVAudio: []byte("RIFF"), SpeakerUserID: "u1"}); err != nil {
+		t.Fatalf("EvaluateSpeech() error = %v", err)
+	}
+	if len(usages) != 1 || usages[0].AudioPromptTokens != 100 {
+		t.Errorf("usages = %+v, want the reported audio tokens", usages)
+	}
+	if len(answers) != 1 || answers[0] != "{}" {
+		t.Errorf("answers = %+v, want the verdict", answers)
+	}
+
+	// A failed call is still billed, but it never records a verdict.
+	provider.err = errors.New("no verdict")
+	usages, answers = nil, nil
+	if _, err := evaluate(context.Background(), insights.SpeechEvalRequest{WAVAudio: []byte("RIFF")}); err == nil {
+		t.Fatal("a failed evaluation must be reported")
+	}
+	if len(usages) != 1 {
+		t.Errorf("usages = %+v, want the billed call booked on the error path", usages)
+	}
+	if len(answers) != 0 {
+		t.Errorf("answers = %+v, want no verdict from a failed call", answers)
+	}
+}
+
+func TestAgentSpeechEvaluatorNeedsAnAudioProvider(t *testing.T) {
+	if AgentSpeechEvaluator(&fakeProviderWithoutAudio{}, nil, nil) != nil {
+		t.Error("a provider without audio input must not offer the speech evaluator")
+	}
+}
+
+// fakeProviderWithoutAudio implements insights.Provider only.
+type fakeProviderWithoutAudio struct{ fakeSummaryProvider }

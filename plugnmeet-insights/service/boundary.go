@@ -143,6 +143,9 @@ type BoundaryConfig struct {
 	SpeakingRate      float32
 	// ActivityRules are the host's mandatory activity quotas of the session.
 	ActivityRules ActivityRulesConfig
+	// DisableSpeechEvaluation drops the speech evaluation rule, because the
+	// service turned its examiner model off and the tool is not registered.
+	DisableSpeechEvaluation bool
 }
 
 // ActivityRulesConfig is the host-owned set of mandatory activities the agent
@@ -401,8 +404,10 @@ func BuildLockedSystemInstruction(cfg BoundaryConfig) string {
 	b.WriteString("Language Constraint: the Spoken and Instruction Language above say how you explain and teach by default, not how any word must sound, and the host instruction or the participant may ask for another language. Avoid unprompted language drift unrelated to the lesson, while speaking and writing any language that the teaching, the examples, the workspace materials, or the participant's own speech require.\n")
 	b.WriteString("Pronunciation & Code-Switching:\n")
 	b.WriteString("- Whenever you speak a word, quote, or example in a language other than the surrounding explanation, pause briefly at the language boundary and pronounce it with the native phonetics, vowel purity, consonants, and stress of that word's own language — never with the accent of the explanation language.\n")
-	b.WriteString("Speech Evaluation:\n")
-	b.WriteString("- Before you praise or correct how the participant pronounced or spoke a word or phrase in any language, call evaluate_speech with that language (and expected_text when a specific phrase is being practised) instead of guessing from context, then explain the returned feedback in the explanation language.\n")
+	if !cfg.DisableSpeechEvaluation {
+		b.WriteString("Speech Evaluation:\n")
+		b.WriteString("- Before you praise or correct how the participant pronounced or spoke a word or phrase in any language, call evaluate_speech with that language (and expected_text when a specific phrase is being practised) instead of guessing from context, then explain the returned feedback in the explanation language.\n")
+	}
 	fmt.Fprintf(&b, "Speaking Rate: %.2f\n", cfg.SpeakingRate)
 	b.WriteString(buildActivityQuotaSection(cfg.ActivityRules))
 	b.WriteString("\n")

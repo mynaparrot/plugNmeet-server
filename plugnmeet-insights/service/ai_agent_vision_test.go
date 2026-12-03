@@ -143,3 +143,33 @@ func TestRecordAIAgentKnowledgeTokens(t *testing.T) {
 		t.Errorf("telemetry = %+v, want none without tokens", telemetry)
 	}
 }
+
+// The image reading of a prefetch is priced apart from its text digest, at the
+// summarize rate until a vision_model price is configured.
+func TestRecordAIAgentVisionTokens(t *testing.T) {
+	store := newLiveCostStore(t)
+	ctx := context.Background()
+	cfg := newPricedInsightsConfig()
+	log := testLogger()
+
+	roomId := "room-vision"
+	RecordAIAgentVisionTokens(ctx, cfg, store, roomId, "", "summarize_model", 1000, 500, log)
+
+	telemetry, err := store.GetAIAgentSessionTelemetry(ctx, roomId)
+	if err != nil || telemetry == nil {
+		t.Fatalf("telemetry = %+v (err %v), want the recorded tokens", telemetry, err)
+	}
+	if telemetry.VisionInputTokens != 1000 || telemetry.VisionOutputTokens != 500 {
+		t.Errorf("vision tokens = (%d, %d), want (1000, 500)", telemetry.VisionInputTokens, telemetry.VisionOutputTokens)
+	}
+	if telemetry.SummaryInputTokens != 0 || telemetry.SummaryOutputTokens != 0 {
+		t.Errorf("summary tokens = (%d, %d), want the digest role to stay untouched",
+			telemetry.SummaryInputTokens, telemetry.SummaryOutputTokens)
+	}
+	// summarize_model prices 1 per million input and 3 per million output tokens.
+	if costs, err := store.GetInsightsLiveCost(ctx, roomId); err != nil {
+		t.Fatal(err)
+	} else if !floatEquals(costs[insightsstore.LiveCostFieldAIAgent], 0.0025) {
+		t.Errorf("live ai_agent cost = %v, want 0.0025", costs[insightsstore.LiveCostFieldAIAgent])
+	}
+}
