@@ -165,7 +165,7 @@ func TestBuildRealtimeSessionConfigDefaults(t *testing.T) {
 	}
 
 	vad := input.TurnDetection.OfSemanticVad
-	if vad == nil || vad.Eagerness != "low" {
+	if vad == nil || vad.Eagerness != "auto" {
 		t.Fatalf("semantic vad not configured: %+v", vad)
 	}
 	if !vad.CreateResponse.Or(false) || !vad.InterruptResponse.Or(false) {
@@ -234,7 +234,7 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 	if got := serverVad.PrefixPaddingMs.Or(0); got != 300 {
 		t.Fatalf("unexpected server vad prefix padding: %v", got)
 	}
-	if got := serverVad.SilenceDurationMs.Or(0); got != 600 {
+	if got := serverVad.SilenceDurationMs.Or(0); got != 500 {
 		t.Fatalf("unexpected server vad silence duration: %v", got)
 	}
 	if got := cfg.Audio.Output.Speed.Or(0); got != maxRealtimeSpeakingRate {

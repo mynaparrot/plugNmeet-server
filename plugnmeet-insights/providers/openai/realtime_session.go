@@ -135,20 +135,23 @@ func realtimePCMFormat() realtime.RealtimeAudioFormatsUnionParam {
 func realtimeTurnDetection(mode string) realtime.RealtimeAudioInputTurnDetectionUnionParam {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case transcriptionTurnDetectionServerVAD:
-		// The louder threshold and longer silence window keep short clicks and
-		// taps from ending the user turn before real speech arrives.
+		// The louder threshold keeps short clicks and taps from ending the user
+		// turn before real speech arrives, and the 500ms silence window matches
+		// the provider default so a short answer still ends the turn quickly.
 		return realtime.RealtimeAudioInputTurnDetectionUnionParam{OfServerVad: &realtime.RealtimeAudioInputTurnDetectionServerVadParam{
 			Threshold:         param.NewOpt(0.65),
 			PrefixPaddingMs:   param.NewOpt[int64](300),
-			SilenceDurationMs: param.NewOpt[int64](600),
+			SilenceDurationMs: param.NewOpt[int64](500),
 			CreateResponse:    param.NewOpt(true),
 			InterruptResponse: param.NewOpt(true),
 		}}
 	case "", transcriptionTurnDetectionSemanticVAD:
-		// "low" waits longer for the user to keep speaking, so transient noise
-		// does not interrupt the agent mid-sentence.
+		// "auto" is the balanced default: it answers as soon as the participant
+		// stops, while NearField noise reduction still keeps far-field background
+		// noise out of the VAD. "low" waits up to 8s for the user to keep talking,
+		// which stalls every short answer.
 		return realtime.RealtimeAudioInputTurnDetectionUnionParam{OfSemanticVad: &realtime.RealtimeAudioInputTurnDetectionSemanticVadParam{
-			Eagerness:         "low",
+			Eagerness:         "auto",
 			CreateResponse:    param.NewOpt(true),
 			InterruptResponse: param.NewOpt(true),
 		}}

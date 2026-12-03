@@ -64,15 +64,17 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 		ResponseModalities:       []genai.Modality{genai.ModalityAudio},
 		InputAudioTranscription:  &genai.AudioTranscriptionConfig{},
 		OutputAudioTranscription: &genai.AudioTranscriptionConfig{},
-		// Low sensitivities plus the padding and silence delays keep a keyboard
-		// click, a cough, or a brief pause from chopping the model's own audio or
-		// ending the learner's turn early.
+		// Start-of-speech stays at Gemini's default: a low sensitivity misses
+		// short one-word answers ("yes", "B", a repeated vocabulary word). The low
+		// end sensitivity, the padding and the shortened silence window keep a
+		// keyboard click, a cough, or a brief pause from chopping the model's own
+		// audio or ending the learner's turn early, while replying soon after they
+		// really stopped.
 		RealtimeInputConfig: &genai.RealtimeInputConfig{
 			AutomaticActivityDetection: &genai.AutomaticActivityDetection{
-				StartOfSpeechSensitivity: genai.StartSensitivityLow,
-				EndOfSpeechSensitivity:   genai.EndSensitivityLow,
-				PrefixPaddingMs:          genai.Ptr(int32(300)),
-				SilenceDurationMs:        genai.Ptr(int32(650)),
+				EndOfSpeechSensitivity: genai.EndSensitivityLow,
+				PrefixPaddingMs:        genai.Ptr(int32(300)),
+				SilenceDurationMs:      genai.Ptr(int32(500)),
 			},
 			// Keep non-activity frames (room hum, background media) out of the user's turn input.
 			TurnCoverage: genai.TurnCoverageTurnIncludesOnlyActivity,
@@ -363,7 +365,82 @@ func (s *liveSession) translateMessage(msg *genai.LiveServerMessage) []insights.
 
 	events := translateServerMessageWithState(msg, &s.transcripts)
 	s.trackNarration(events)
+	s.trackTurnActivity(msg)
 	return events
+}
+
+// trackTurnActivity follows whether the model owns the turn and releases the
+// passive context held back during it. A SendClientContent that arrives while
+// the model speaks interrupts its own reply, so such context waits for the end
+// of the turn; the flush happens before the read loop reports that end.
+//
+// The write must stay outside toolMu: toolMu is pure in-memory state, while the
+// send serialises on sendMu.
+func (s *liveSession) trackTurnActivity(msg *genai.LiveServerMessage) {
+	if msg == nil {
+		return
+	}
+
+	s.toolMu.Lock()
+	if msg.ToolCall != nil {
+		s.turnActive = true
+	}
+	turnEnded := false
+	if sc := msg.ServerContent; sc != nil {
+		if (sc.InputTranscription != nil && sc.InputTranscription.Text != "") ||
+			sc.ModelTurn != nil ||
+			(sc.OutputTranscription != nil && sc.OutputTranscription.Text != "") {
+			s.turnActive = true
+		}
+		if sc.Interrupted || sc.WaitingForInput || sc.TurnComplete {
+			s.turnActive = false
+			turnEnded = true
+		}
+	}
+	var deferred []genai.LiveClientContentInput
+	if turnEnded && len(s.pendingCalls) == 0 && len(s.deferredContents) > 0 {
+		deferred = s.deferredContents
+		s.deferredContents = nil
+	}
+	s.toolMu.Unlock()
+
+	s.sendDeferredContents(deferred)
+}
+
+// clearTurnActive drops the turn reservation taken for a tool result whose write
+// failed: the follow-up turn never started, so the answer that will not come must
+// not hold the passive context back.
+func (s *liveSession) clearTurnActive() {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	s.turnActive = false
+}
+
+// popDeferredContents returns the passive context held back while the model was
+// busy, or nil when it still has to wait.
+func (s *liveSession) popDeferredContents() []genai.LiveClientContentInput {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	if s.turnActive || len(s.pendingCalls) > 0 || len(s.deferredContents) == 0 {
+		return nil
+	}
+	deferred := s.deferredContents
+	s.deferredContents = nil
+	return deferred
+}
+
+// sendDeferredContents releases the context held back during the turn. It must
+// be called without toolMu, so the write never runs under the state lock.
+func (s *liveSession) sendDeferredContents(deferred []genai.LiveClientContentInput) {
+	for _, content := range deferred {
+		if err := s.send(func() error {
+			return s.conn.SendClientContent(content)
+		}); err != nil {
+			s.logger.WithError(err).Debug("gemini live: could not flush the context deferred during the turn")
+		}
+	}
 }
 
 // translateUsageMetadata turns one usage report into the provider-agnostic
@@ -476,6 +553,12 @@ type liveSession struct {
 	// model announced, so that retry resumes the explanation instead of
 	// stopping at "let's try that again".
 	retryPending bool
+	// turnActive reports whether the model still owns the turn, so passive
+	// context waits instead of cutting into its own reply.
+	turnActive bool
+	// deferredContents holds the passive context that arrived during a turn or
+	// a tool call; it goes out once no turn and no call is running any more.
+	deferredContents []genai.LiveClientContentInput
 }
 
 func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
@@ -508,6 +591,8 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 			if ev.CallID == "" {
 				continue
 			}
+			// The model owns the turn until the call has been answered.
+			s.turnActive = true
 			s.pendingCalls[ev.CallID] = struct{}{}
 			s.turnCalls[ev.CallID] = struct{}{}
 			if isBookkeepingTool(ev.ToolName) {
@@ -564,10 +649,10 @@ func (s *liveSession) markNarrated() {
 	}
 }
 
-// forgetToolCalls drops calls the provider cancelled before a result.
+// forgetToolCalls drops calls the provider cancelled before a result. A
+// cancelled call can no longer hold the passive context back.
 func (s *liveSession) forgetToolCalls(ids []string) {
 	s.toolMu.Lock()
-	defer s.toolMu.Unlock()
 
 	for _, id := range ids {
 		delete(s.pendingCalls, id)
@@ -575,10 +660,18 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 		delete(s.unnarrated, id)
 		delete(s.soloProgress, id)
 	}
+	var deferred []genai.LiveClientContentInput
+	if len(s.pendingCalls) == 0 && !s.turnActive && len(s.deferredContents) > 0 {
+		deferred = s.deferredContents
+		s.deferredContents = nil
+	}
+	s.toolMu.Unlock()
+
+	s.sendDeferredContents(deferred)
 }
 
-// settleToolCall forgets one answered call and reports whether its turn already
-// explained it and whether every sibling call has settled too.
+// settleToolCall forgets one answered call and reports how its result has to be
+// scheduled and whether every sibling call has settled too.
 //
 // A bookkeeping call that stayed its turn's only call counts as unexplained even
 // when the turn spoke: the model praised the work, then saved progress, and the
@@ -588,7 +681,13 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 // turn and retries the same tool, so the retry's result has to resume generation.
 // Otherwise the model stops at "let's try that again" and never delivers the
 // explanation or the question it postponed.
-func (s *liveSession) settleToolCall(callID string, isError bool) (narrated, settled bool) {
+//
+// The scheduling and the turn it implies are decided here, under toolMu, so the
+// result that resumes generation claims the turn in the same critical section
+// that drops its call. Deciding it later would leave a window in which the call
+// is gone and no turn is active, and a passive SendClientContent arriving there
+// would go out as the model starts generating the tool answer.
+func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (scheduling genai.FunctionResponseScheduling, settled bool) {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
 
@@ -601,16 +700,24 @@ func (s *liveSession) settleToolCall(callID string, isError bool) (narrated, set
 	_, soloProgress := s.soloProgress[callID]
 	delete(s.soloProgress, callID)
 
-	if isError {
+	narrated := !unnarrated && !soloProgress
+	switch {
+	case isError:
 		s.retryPending = true
-		return !unnarrated && !soloProgress, settled
-	}
-	if settled && s.retryPending {
+	case settled && s.retryPending:
 		// The retry worked: resume so the model finishes what it postponed.
 		s.retryPending = false
-		return false, settled
+		narrated = false
 	}
-	return !unnarrated && !soloProgress, settled
+
+	scheduling = toolResponseScheduling(toolName, isError, narrated, settled)
+	if scheduling == genai.FunctionResponseSchedulingWhenIdle {
+		// The model composes a turn from this result, so the status moves on
+		// from the tool to the answer that follows it. The deferred context
+		// waits for that turn's TurnComplete.
+		s.turnActive = true
+	}
+	return scheduling, settled
 }
 
 func (s *liveSession) Events() <-chan insights.RealtimeEvent {
@@ -652,6 +759,9 @@ func (s *liveSession) SendImage(mimeType string, data []byte, caption string) er
 // answer goes out as realtime input, on the same timeline as the microphone
 // audio: as a clientContent turn it would stay in the history as a user turn that
 // the model answers a second time on the next voice turn.
+//
+// A passive context would interrupt the reply the model is composing, so it
+// waits while a turn or a tool call is active and goes out once that turn ends.
 func (s *liveSession) SendContextText(role, text string, triggerResponse bool) error {
 	if text == "" {
 		return nil
@@ -664,11 +774,24 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 	if role == "" {
 		role = genai.RoleUser
 	}
+
+	content := genai.LiveClientContentInput{
+		Turns:        []*genai.Content{{Role: role, Parts: []*genai.Part{{Text: text}}}},
+		TurnComplete: genai.Ptr(false),
+	}
+
+	s.toolMu.Lock()
+	if s.turnActive || len(s.pendingCalls) > 0 {
+		// The model is still answering or waiting on a tool: sending now would
+		// make it interrupt its own reply.
+		s.deferredContents = append(s.deferredContents, content)
+		s.toolMu.Unlock()
+		return nil
+	}
+	s.toolMu.Unlock()
+
 	return s.send(func() error {
-		return s.conn.SendClientContent(genai.LiveClientContentInput{
-			Turns:        []*genai.Content{{Role: role, Parts: []*genai.Part{{Text: text}}}},
-			TurnComplete: genai.Ptr(false),
-		})
+		return s.conn.SendClientContent(content)
 	})
 }
 
@@ -739,13 +862,11 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		return errors.New("google: tool result requires a tool name")
 	}
 
-	narrated, settled := s.settleToolCall(callID, isError)
-	scheduling := toolResponseScheduling(toolName, isError, narrated, settled)
+	scheduling, settled := s.settleToolCall(callID, toolName, isError)
 	s.logger.WithFields(logrus.Fields{
 		"callId":     callID,
 		"tool":       toolName,
 		"isError":    isError,
-		"narrated":   narrated,
 		"settled":    settled,
 		"scheduling": scheduling,
 	}).Debug("gemini live: sending tool result")
@@ -761,12 +882,20 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		})
 	})
 	if err != nil {
+		if scheduling == genai.FunctionResponseSchedulingWhenIdle {
+			// The turn reserved for this result never started, so it must not
+			// keep holding the passive context back.
+			s.clearTurnActive()
+		}
 		return err
 	}
 	if scheduling == genai.FunctionResponseSchedulingWhenIdle {
-		// The model composes a turn from this result, so the status moves on
-		// from the tool to the answer that follows it.
 		s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
+	}
+	if scheduling == genai.FunctionResponseSchedulingSilent && settled {
+		// A silent result starts no follow-up turn, so the context held back
+		// during the call must not be stranded behind it.
+		s.sendDeferredContents(s.popDeferredContents())
 	}
 	return nil
 }

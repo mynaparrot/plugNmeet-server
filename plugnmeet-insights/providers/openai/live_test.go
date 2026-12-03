@@ -1099,6 +1099,48 @@ func TestLiveSessionContextWaitsForDelegatedResponse(t *testing.T) {
 	}
 }
 
+// Passive context that arrives while the agent speaks is held back: a
+// mid-utterance append would bend or cancel the spoken turn. It goes out once
+// that turn ends, while a triggered context still speaks immediately.
+func TestLiveSessionPassiveContextWaitsForSpokenTurn(t *testing.T) {
+	restoreLiveSpeakingIdle(t, time.Hour)
+
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	s.markSpeaking()
+	if err = s.SendContextText("user", "the poll is closed", false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("passive context must wait for the spoken turn: %+v", sent)
+	}
+
+	s.endIdleTurn()
+
+	sent := conn.sentEvents()
+	if len(sent) != 1 || sent[0].OfSessionThinkingAppend == nil {
+		t.Fatalf("the finished turn must flush the deferred context: %+v", sent)
+	}
+	if content := sent[0].OfSessionThinkingAppend.Content; content != "the poll is closed" {
+		t.Fatalf("unexpected deferred context: %q", content)
+	}
+	events := drainRealtimeEvents(t, s.Events())
+	if len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the spoken turn must complete: %+v", events)
+	}
+
+	if err = s.SendContextText("user", "say this now", true); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if sent = conn.sentEvents(); len(sent) != 2 || sent[1].OfSessionCommentaryAppend == nil {
+		t.Fatalf("triggered context must not wait: %+v", sent)
+	}
+}
+
 // The spoken promise that accompanies a delegation must not close the turn while
 // the tools still run, otherwise the answer is reported after the turn ended.
 func TestLiveSessionFillerTranscriptWaitsForDelegation(t *testing.T) {

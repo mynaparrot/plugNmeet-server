@@ -365,6 +365,11 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 		})
 	}
 
+	if !triggerResponse {
+		// Passive context must not cut into a spoken turn, so it waits until
+		// that turn ends, like the other two providers.
+		return s.dispatchPassive(events...)
+	}
 	return s.dispatch(events...)
 }
 
@@ -485,6 +490,42 @@ func (s *liveSession) dispatch(events ...live.ClientEventUnionParam) error {
 		return nil
 	}
 	return s.send(events...)
+}
+
+// dispatchPassive sends context that must never interrupt the model, so it waits
+// while the agent speaks as well: a mid-utterance append would bend or cancel
+// the spoken turn. isSpeaking is checked before toolMu is taken, so stateMu and
+// toolMu are never held together.
+func (s *liveSession) dispatchPassive(events ...live.ClientEventUnionParam) error {
+	if s.isSpeaking() {
+		s.deferEvents(events...)
+		return nil
+	}
+	return s.dispatch(events...)
+}
+
+// deferEvents holds events back until the work that owns the turn settles.
+func (s *liveSession) deferEvents(events ...live.ClientEventUnionParam) {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	s.deferredEvents = append(s.deferredEvents, events...)
+}
+
+// flushDeferredPassive releases the context held back during a spoken turn once
+// that turn ended. Its callers run after endTurn released stateMu, so the two
+// state locks are never held together.
+func (s *liveSession) flushDeferredPassive() {
+	s.toolMu.Lock()
+	if s.hasPendingWorkLocked() || len(s.deferredEvents) == 0 {
+		s.toolMu.Unlock()
+		return
+	}
+	deferred := s.deferredEvents
+	s.deferredEvents = nil
+	s.toolMu.Unlock()
+
+	s.flushDeferredEvents(deferred)
 }
 
 // hasPendingWork reports whether a delegated turn still owns the answer, so a
@@ -684,10 +725,14 @@ func (s *liveSession) onTranscriptUpdate(u live.TranscriptUpdate) {
 			s.beginTurn()
 		}
 		s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptAgent, Text: u.Segment.Text, Final: final})
-		if final && s.endTurn() && !s.hasPendingWork() {
+		if final && s.endTurn() {
 			// A filler promise ("on it…") is not the end of the turn while the
 			// delegation still runs: its settled response closes the turn.
-			s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
+			if !s.hasPendingWork() {
+				s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
+			}
+			// The spoken turn is over, so the context held back during it can go.
+			s.flushDeferredPassive()
 		}
 	}
 }
@@ -758,6 +803,8 @@ func (s *liveSession) endIdleTurn() {
 		return
 	}
 	s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
+	// The spoken turn is over, so the context held back during it can go.
+	s.flushDeferredPassive()
 }
 
 // endTurn closes the current agent turn and reports whether this call owns it,

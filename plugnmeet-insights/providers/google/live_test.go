@@ -30,6 +30,9 @@ type fakeConn struct {
 	block     chan struct{}
 	closed    bool
 	writeFail error
+	// onToolResponse runs while a tool response is being written, so a test can
+	// inspect the session state the write sees.
+	onToolResponse func()
 }
 
 func (c *fakeConn) SendRealtimeInput(in genai.LiveRealtimeInput) error {
@@ -54,11 +57,17 @@ func (c *fakeConn) SendClientContent(in genai.LiveClientContentInput) error {
 
 func (c *fakeConn) SendToolResponse(in genai.LiveToolResponseInput) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.writeFail != nil {
+		c.mu.Unlock()
 		return c.writeFail
 	}
 	c.tools = append(c.tools, in)
+	hook := c.onToolResponse
+	c.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
 	return nil
 }
 
@@ -120,8 +129,10 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 		t.Fatalf("automatic activity detection not configured: %+v", cfg.RealtimeInputConfig)
 	}
 	activity := cfg.RealtimeInputConfig.AutomaticActivityDetection
-	if activity.StartOfSpeechSensitivity != genai.StartSensitivityLow {
-		t.Fatalf("unexpected start sensitivity: %s", activity.StartOfSpeechSensitivity)
+	// The responsive default start detection: a low sensitivity misses short
+	// one-word answers ("yes", "B").
+	if activity.StartOfSpeechSensitivity != "" {
+		t.Fatalf("start sensitivity must stay at the provider default, got %s", activity.StartOfSpeechSensitivity)
 	}
 	if activity.EndOfSpeechSensitivity != genai.EndSensitivityLow {
 		t.Fatalf("unexpected end sensitivity: %s", activity.EndOfSpeechSensitivity)
@@ -129,7 +140,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if activity.PrefixPaddingMs == nil || *activity.PrefixPaddingMs != 300 {
 		t.Fatalf("unexpected prefix padding: %v", activity.PrefixPaddingMs)
 	}
-	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 650 {
+	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 500 {
 		t.Fatalf("unexpected silence duration: %v", activity.SilenceDurationMs)
 	}
 	if cfg.RealtimeInputConfig.TurnCoverage != genai.TurnCoverageTurnIncludesOnlyActivity {
@@ -533,6 +544,130 @@ func TestLiveSessionSendError(t *testing.T) {
 
 	if err := s.SendAudio([]byte{1}); err == nil {
 		t.Fatal("send errors must be reported")
+	}
+}
+
+// A passive context that arrives while the model speaks would make Gemini
+// interrupt its own reply, so it waits for the turn to complete and goes out
+// before the read loop reports that end.
+func TestLiveSessionPassiveContextWaitsForTurnEnd(t *testing.T) {
+	activeMessages := map[string]*genai.LiveServerMessage{
+		"input transcription": {ServerContent: &genai.LiveServerContent{
+			InputTranscription: &genai.Transcription{Text: "what is a fraction"},
+		}},
+		"model turn": {ServerContent: &genai.LiveServerContent{
+			ModelTurn: &genai.Content{Parts: []*genai.Part{
+				{InlineData: &genai.Blob{MIMEType: "audio/pcm;rate=24000", Data: []byte{1, 2}}},
+			}},
+		}},
+	}
+
+	for name, active := range activeMessages {
+		t.Run(name, func(t *testing.T) {
+			conn := &fakeConn{}
+			s := newTestLiveSession(conn)
+
+			s.translateMessage(active)
+			if err := s.SendContextText("user", "the poll is closed", false); err != nil {
+				t.Fatalf("SendContextText: %v", err)
+			}
+			if len(conn.contents) != 0 {
+				t.Fatalf("passive context must not interrupt the running turn: %+v", conn.contents)
+			}
+
+			s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+			if len(conn.contents) != 1 || conn.contents[0].Turns[0].Parts[0].Text != "the poll is closed" {
+				t.Fatalf("the finished turn must flush the deferred context: %+v", conn.contents)
+			}
+			if conn.contents[0].TurnComplete == nil || *conn.contents[0].TurnComplete {
+				t.Fatal("the flushed context must not complete the turn")
+			}
+		})
+	}
+}
+
+// A silent write tool starts no follow-up turn, so the passive context held
+// during it goes out once the call settles. A WHEN_IDLE call generates a turn
+// instead, so the context waits for that turn's TurnComplete.
+func TestLiveSessionDeferredContextSurvivesToolCalls(t *testing.T) {
+	t.Run("silent write tool flushes on settle", func(t *testing.T) {
+		conn := &fakeConn{}
+		s := newTestLiveSession(conn)
+
+		s.translateMessage(spokenEvent())
+		s.translateMessage(toolCallEvent("notepad_write"))
+		if err := s.SendContextText("user", "the board is locked", false); err != nil {
+			t.Fatalf("SendContextText: %v", err)
+		}
+		// The turn ended, but its call still waits for the result.
+		s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+		if len(conn.contents) != 0 {
+			t.Fatalf("a pending tool call must hold the context back: %+v", conn.contents)
+		}
+
+		if err := s.SendToolResult("call-notepad_write", "notepad_write", `{"ok":true}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+			t.Fatalf("a narrated write must stay silent, got %s", got)
+		}
+		if len(conn.contents) != 1 || conn.contents[0].Turns[0].Parts[0].Text != "the board is locked" {
+			t.Fatalf("a silent write must flush the deferred context: %+v", conn.contents)
+		}
+	})
+
+	t.Run("when idle tool keeps the context for its turn", func(t *testing.T) {
+		conn := &fakeConn{}
+		s := newTestLiveSession(conn)
+
+		s.translateMessage(toolCallEvent("notepad_write"))
+		if err := s.SendContextText("user", "the board is locked", false); err != nil {
+			t.Fatalf("SendContextText: %v", err)
+		}
+
+		if err := s.SendToolResult("call-notepad_write", "notepad_write", `{"ok":true}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+			t.Fatalf("an unnarrated write must resume generation, got %s", got)
+		}
+		if len(conn.contents) != 0 {
+			t.Fatalf("the follow-up turn must hold the context back: %+v", conn.contents)
+		}
+
+		s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+		if len(conn.contents) != 1 || conn.contents[0].Turns[0].Parts[0].Text != "the board is locked" {
+			t.Fatalf("the follow-up turn must flush the deferred context: %+v", conn.contents)
+		}
+	})
+}
+
+// A turn can complete before its tool call is answered. The WHEN_IDLE result then
+// starts a new turn, which the session has to own before the write: otherwise the
+// window it leaves (no pending call, no active turn) lets a passive context slip
+// out as the model begins generating the tool answer.
+func TestLiveSessionWhenIdleResultClaimsTurnBeforeWrite(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent("notepad_write"))
+	s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+
+	activeDuringWrite := false
+	conn.onToolResponse = func() {
+		s.toolMu.Lock()
+		defer s.toolMu.Unlock()
+		activeDuringWrite = s.turnActive
+	}
+
+	if err := s.SendToolResult("call-notepad_write", "notepad_write", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("an unnarrated write must resume generation, got %s", got)
+	}
+	if !activeDuringWrite {
+		t.Fatal("the result must claim the turn before it reaches the socket")
 	}
 }
 

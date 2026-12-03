@@ -530,9 +530,9 @@ func (a *AIAgent) onWaitClockUserSpeech() {
 			remaining = 0
 		}
 		note = fmt.Sprintf("Active wait clock: reason=%q, expected_user_wait_seconds=%d (%ds remaining, "+
-			"workspace_unlocked=%t, participant_edited=%t). Decide whether to keep waiting, call "+
-			"manage_user_wait_clock to set/extend the wait time, or call manage_user_wait_clock(action=\"cancel\") "+
-			"if the task is complete.",
+			"workspace_unlocked=%t, participant_edited=%t). Respond to the participant immediately as normal, "+
+			"and in your reply call manage_user_wait_clock to set/extend the next wait time or "+
+			"manage_user_wait_clock(action=\"cancel\") if the task is complete.",
 			SanitizeUntrustedToolText(wc.reason, 60), int(wc.armedDuration.Seconds()), remaining,
 			wc.workspaceUnlocked, wc.participantEdited)
 		if wc.activeTaskText != "" {
