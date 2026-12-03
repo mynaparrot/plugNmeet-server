@@ -641,6 +641,9 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	// Step 4: wire the runtime and start the loops.
 	agent.roomAgent = roomAgent
 	agent.publisher = publisher
+	// Published before the knowledge warmup so a participant_ready that arrives
+	// while it runs still finds the agent in this process.
+	registerActiveAIAgent(agent)
 	agent.prepareKnowledge()
 	agent.Start()
 
@@ -1117,6 +1120,7 @@ func (a *AIAgent) Stop(reason string) {
 
 // close releases resources when construction failed after the core was built.
 func (a *AIAgent) close() {
+	unregisterActiveAIAgent(a)
 	a.cancel()
 	if session := a.currentSession(); session != nil {
 		_ = session.Close()

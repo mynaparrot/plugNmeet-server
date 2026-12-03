@@ -590,7 +590,9 @@ func (a *AIAgent) NotifyParticipantReady() {
 // maybeScheduleOpeningGreeting makes the agent speak first once the session is really in the room with a known,
 // ready participant. An agent built without a room (as the low-level tests do) never greets on its own.
 func (a *AIAgent) maybeScheduleOpeningGreeting() {
-	if a.roomAgent == nil || a.Learner().UserID == "" {
+	// A participant_ready that arrives during the knowledge warmup only records itself;
+	// Start schedules the greeting once the agent is listening.
+	if !a.started.Load() || a.roomAgent == nil || a.Learner().UserID == "" {
 		return
 	}
 

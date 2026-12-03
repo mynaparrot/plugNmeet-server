@@ -431,6 +431,47 @@ func TestClusterParticipantReadyReachesTheHostingNode(t *testing.T) {
 	}
 }
 
+// A room without any agent must not wait for an answer that never comes: the
+// session control handlers return as soon as the shared state says so.
+func TestSendContextParticipantReadyWithoutAnAgentReturnsImmediately(t *testing.T) {
+	node := newAIAgentTestModel(newAIAgentTestRedis(t))
+	node.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) { return nil, false }
+	bus := newClusterTestBus(t, node)
+
+	start := time.Now()
+	err := node.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Source: proto.String(string(aiAgentContextSourceParticipantReady))})
+	if err != config.ErrAIAgentNotRunning {
+		t.Fatalf("SendContext() = %v, want %v", err, config.ErrAIAgentNotRunning)
+	}
+	if waited := time.Since(start); waited >= bus.timeout {
+		t.Errorf("SendContext() waited %v, want less than the relay timeout %v", waited, bus.timeout)
+	}
+	if len(bus.requests) != 0 {
+		t.Fatalf("requested tasks = %v, want none without an agent", bus.requests)
+	}
+}
+
+// The leader lock of Start exists before the hosting node stores the session
+// state, so a participant_ready that arrives during the start up is still relayed.
+func TestClusterParticipantReadyReachesANodeThatStillStarts(t *testing.T) {
+	rc := newAIAgentTestRedis(t)
+	host, _ := hostingNodeOn(t, rc)
+	if err := rc.Set(context.Background(), aiAgentLockKey(clusterTestRoomId), "starting", aiAgentLockTTL).Err(); err != nil {
+		t.Fatalf("store the leadership lock: %v", err)
+	}
+	caller := newAIAgentTestModel(rc)
+	caller.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) { return nil, false }
+	caller.stopTimers = make(map[string]*time.Timer)
+	bus := newClusterTestBus(t, caller, host)
+
+	if err := caller.SendContext(context.Background(), clusterTestRoomId, &plugnmeet.AIAgentSendContextReq{Source: proto.String(string(aiAgentContextSourceParticipantReady))}); err != nil {
+		t.Fatalf("SendContext() = %v, want nil while the hosting node still starts the agent", err)
+	}
+	if len(bus.requests) != 1 || bus.requests[0].Source != aiAgentContextSourceParticipantReady {
+		t.Fatalf("requested tasks = %v, want one participant_ready task", bus.requests)
+	}
+}
+
 func TestClusterParticipantChatReachesTheHostingNode(t *testing.T) {
 	host, agent := hostingNode(t)
 	caller := relayingNode(t)

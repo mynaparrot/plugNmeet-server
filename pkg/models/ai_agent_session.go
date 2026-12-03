@@ -323,15 +323,21 @@ func (m *AIAgentModel) SendContext(ctx context.Context, roomId string, req *plug
 		}
 		return agent.SendContext(text, source)
 	}
-	if !m.IsAgentActive(ctx, roomId) {
-		return config.ErrAIAgentNotRunning
-	}
+	// A participant_ready can arrive while the hosting node still prepares the
+	// agent, before it stores the room state, so a missing state alone does not
+	// refuse it; the leadership lock covers that start up window.
 	if isReady {
+		if !m.agentIsUp(ctx, roomId) {
+			return config.ErrAIAgentNotRunning
+		}
 		return m.requestClusterTask(&aiAgentClusterTaskPayload{
 			Task:   aiAgentClusterTaskSendContext,
 			RoomId: roomId,
 			Source: aiAgentContextSourceParticipantReady,
 		}, aiAgentClusterRequestTimeout)
+	}
+	if !m.IsAgentActive(ctx, roomId) {
+		return config.ErrAIAgentNotRunning
 	}
 	return m.requestClusterTask(&aiAgentClusterTaskPayload{
 		Task:      aiAgentClusterTaskSendContext,
@@ -678,6 +684,24 @@ func (m *AIAgentModel) IsAgentActive(ctx context.Context, roomId string) bool {
 	state, err := m.readState(ctx, roomId)
 
 	return err == nil && state != nil
+}
+
+// agentIsUp reports whether an agent runs in the room or is still starting there,
+// either here or on another node. Start holds the room's leadership lock from its
+// first step, before the agent is built and the room state is stored, so the lock
+// also covers the start up itself: a relayed task would be answered by that node
+// instead of waiting for an agent that never comes.
+func (m *AIAgentModel) agentIsUp(ctx context.Context, roomId string) bool {
+	if m.IsAgentActive(ctx, roomId) {
+		return true
+	}
+	exists, err := m.rds.Exists(ctx, aiAgentLockKey(roomId)).Result()
+	if err != nil {
+		// an unreadable store must not swallow the event, the relay reports the failure
+		m.logger.WithError(err).WithField("roomId", roomId).Debug("could not read the ai agent leadership lock")
+		return true
+	}
+	return exists > 0
 }
 
 // readState returns the room's stored agent session state, or nil when none exists.

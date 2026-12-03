@@ -177,6 +177,17 @@ type agentTestEnv struct {
 func newAgentTestEnv(t *testing.T, registry *mcp.Registry, modify func(*aiAgentCoreArgs)) *agentTestEnv {
 	t.Helper()
 
+	env := newUnstartedAgentTestEnv(t, registry, modify)
+	env.agent.Start()
+
+	return env
+}
+
+// newUnstartedAgentTestEnv builds the agent without starting it, as the real
+// path does while the knowledge warmup still runs.
+func newUnstartedAgentTestEnv(t *testing.T, registry *mcp.Registry, modify func(*aiAgentCoreArgs)) *agentTestEnv {
+	t.Helper()
+
 	session := fake.NewSession()
 	transport := &recordingTransport{}
 	publisher := &recordingPublisher{}
@@ -207,7 +218,6 @@ func newAgentTestEnv(t *testing.T, registry *mcp.Registry, modify func(*aiAgentC
 		t.Fatalf("newAIAgent: %v", err)
 	}
 	agent.publisher = publisher
-	agent.Start()
 	t.Cleanup(func() { agent.Stop("test_done") })
 
 	return &agentTestEnv{agent: agent, session: session, publisher: publisher, transport: transport}
