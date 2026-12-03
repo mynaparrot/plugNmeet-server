@@ -215,8 +215,10 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 	if cfg.Instructions.Or("") != "You are a tutor." {
 		t.Fatalf("instructions not mapped: %v", cfg.Instructions)
 	}
-	if lang := cfg.Audio.Input.Transcription.Language.Or(""); lang != "en" {
-		t.Fatalf("locale must normalize to ISO-639-1, got %q", lang)
+	// The participant may answer in any language each turn, so the spoken
+	// language must never be pinned on the transcription model.
+	if cfg.Audio.Input.Transcription.Language.Valid() {
+		t.Fatalf("the transcription language must stay auto-detected, got %q", cfg.Audio.Input.Transcription.Language.Or(""))
 	}
 	if cfg.Audio.Input.Transcription.Model != realtime.AudioTranscriptionModel("whisper-1") {
 		t.Fatalf("unexpected transcription model: %s", cfg.Audio.Input.Transcription.Model)

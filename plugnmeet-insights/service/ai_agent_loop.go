@@ -18,6 +18,7 @@ func (a *AIAgent) pushAudio(sample mediasdk.PCM16Sample) {
 	if !a.canAcceptParticipantAudio() {
 		return
 	}
+	a.speech.add(sample)
 	select {
 	case a.inAudio <- sample:
 		return
@@ -114,6 +115,8 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		if a.publisher != nil {
 			a.publisher.EndSegment()
 		}
+		// The participant speaks next, so the captured clip starts over.
+		a.speech.onTurnComplete()
 		// The check-in clock starts once the agent's own turn is over, so a queued playout is still heard as speech.
 		a.markWaitClockTurnCompleted()
 		// A turn that ends while paused must not flip the paused state back.

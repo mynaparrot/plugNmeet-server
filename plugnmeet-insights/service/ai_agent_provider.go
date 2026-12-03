@@ -35,6 +35,22 @@ func KnowledgeImageTranscriber(provider insights.Provider, record ...KnowledgeTo
 	}
 }
 
+// AgentSpeechEvaluator adapts a provider's audio model to the speech evaluation tool.
+// It returns nil when the provider cannot judge audio, so the tool is not
+// registered and the agent cannot guess a pronunciation it never heard.
+func AgentSpeechEvaluator(provider insights.Provider, record ...KnowledgeTokenRecorder) mcp.SpeechEvaluator {
+	evaluator, ok := provider.(insights.SpeechEvaluatorProvider)
+	if !ok {
+		return nil
+	}
+
+	return func(ctx context.Context, req insights.SpeechEvalRequest) (string, error) {
+		answer, promptTokens, completionTokens, err := evaluator.EvaluateSpeech(ctx, req)
+		reportKnowledgeTokens(record, promptTokens, completionTokens)
+		return answer, err
+	}
+}
+
 // KnowledgeTextDigester adapts a provider's text model to the knowledge tools.
 // It returns nil when the provider cannot summarize text, so those tools keep
 // serving the document text without a navigation guide.

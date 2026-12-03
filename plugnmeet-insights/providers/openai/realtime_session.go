@@ -103,13 +103,13 @@ func buildRealtimeSessionConfig(model string, opts *insights.RealtimeSessionOpti
 	}
 
 	if realtimeTranscriptionEnabled(transcriptionModel) {
-		transcription := realtime.AudioTranscriptionParam{
+		// No language is pinned: the participant may answer in the target
+		// language, in the explanation language, or switch between them, so the
+		// model has to auto-detect every turn instead of transcribing the whole
+		// session as one language.
+		cfg.Audio.Input.Transcription = realtime.AudioTranscriptionParam{
 			Model: realtime.AudioTranscriptionModel(transcriptionModel),
 		}
-		if lang := normalizeiso6391(opts.SpokenLang); lang != "" {
-			transcription.Language = param.NewOpt(lang)
-		}
-		cfg.Audio.Input.Transcription = transcription
 	}
 
 	if voice != "" {
@@ -200,16 +200,6 @@ func buildRealtimeTools(tools []*insights.MCPToolSpec) []realtime.RealtimeToolsC
 		params = append(params, realtime.RealtimeToolsConfigUnionParam{OfFunction: &function})
 	}
 	return params
-}
-
-// normalizeiso6391 turns a locale such as "en-US" into the ISO-639-1 code the
-// transcription models expect.
-func normalizeiso6391(tag string) string {
-	tag = strings.ToLower(strings.TrimSpace(tag))
-	if i := strings.IndexAny(tag, "-_"); i > 0 {
-		return tag[:i]
-	}
-	return tag
 }
 
 // formatToolOutputJSON normalizes a tool result into the JSON string providers

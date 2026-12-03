@@ -290,6 +290,9 @@ type AIAgent struct {
 	emotionMu     sync.Mutex
 
 	inAudio chan mediasdk.PCM16Sample
+	// speech buffers the participant's current utterance, so the speech
+	// evaluation tool can judge the audio of the turn just ended.
+	speech learnerSpeechBuffer
 
 	sessionMu  sync.RWMutex
 	session    insights.RealtimeSession
@@ -534,6 +537,15 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	deps := args.Deps
 	deps.ImageTranscriber = KnowledgeImageTranscriber(provider, recordKnowledgeTokens)
 	deps.TextDigester = KnowledgeTextDigester(provider, recordKnowledgeTokens)
+	// The speech evaluation tool reads the audio the agent is already buffering,
+	// so it is wired to the instance that only exists after the registry.
+	deps.SpeechEvaluator = AgentSpeechEvaluator(provider, recordKnowledgeTokens)
+	deps.LatestUserSpeechWAV = func() ([]byte, error) {
+		if a := agentRef.Load(); a != nil {
+			return a.LatestUserSpeechWAV()
+		}
+		return nil, errors.New("ai agent: the session is not running")
+	}
 	registry := mcp.BuildRoomToolRegistry(args.Features, deps)
 
 	// Only the small cached guides are read here: no source is fetched. The

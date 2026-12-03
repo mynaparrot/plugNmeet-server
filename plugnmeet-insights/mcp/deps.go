@@ -114,6 +114,10 @@ type ImageTranscriber func(ctx context.Context, image []byte, mimeType string) (
 // raw JSON answer.
 type TextDigester func(ctx context.Context, text string) (string, error)
 
+// SpeechEvaluator judges one participant utterance with an audio-capable model.
+// It receives the audio, the language to judge and the expected utterance.
+type SpeechEvaluator func(ctx context.Context, req insights.SpeechEvalRequest) (string, error)
+
 // CacheStore caches fetched knowledge documents and their small navigation
 // guides.
 type CacheStore interface {
@@ -283,6 +287,13 @@ type ToolDependencies struct {
 	// TextDigester builds the navigation guide of an ingested source with the
 	// provider's text model; nil ingests the documents without a guide.
 	TextDigester TextDigester
+	// SpeechEvaluator judges the participant's spoken utterance with the
+	// provider's audio model; nil (together with LatestUserSpeechWAV) leaves the
+	// agent unable to verify pronunciation.
+	SpeechEvaluator SpeechEvaluator
+	// LatestUserSpeechWAV returns the WAV of the participant's latest utterance;
+	// nil disables the speech evaluation tool.
+	LatestUserSpeechWAV func() ([]byte, error)
 	// Breakout, Insights, RoomOps and Participants are the room-administration
 	// backends. They stay nil outside the tool wiring (e.g. in unit tests), so
 	// the tools that need them are only registered when they are present.

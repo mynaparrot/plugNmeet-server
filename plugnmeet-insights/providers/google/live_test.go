@@ -149,8 +149,10 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if cfg.SystemInstruction == nil || len(cfg.SystemInstruction.Parts) != 1 || cfg.SystemInstruction.Parts[0].Text != "You are a tutor." {
 		t.Fatalf("system instruction not mapped: %+v", cfg.SystemInstruction)
 	}
-	if cfg.SpeechConfig == nil || cfg.SpeechConfig.LanguageCode != "en-US" {
-		t.Fatalf("speech config language not mapped: %+v", cfg.SpeechConfig)
+	// SpokenLang describes the explanation flow, so it must never lock the
+	// phonology of the voice.
+	if cfg.SpeechConfig == nil || cfg.SpeechConfig.LanguageCode != "" {
+		t.Fatalf("the voice must not lock the spoken language: %+v", cfg.SpeechConfig)
 	}
 	if cfg.SpeechConfig.VoiceConfig == nil || cfg.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig == nil {
 		t.Fatalf("voice not mapped: %+v", cfg.SpeechConfig)
@@ -182,6 +184,12 @@ func TestBuildLiveConnectConfigMinimal(t *testing.T) {
 	}
 	if len(cfg.Tools) != 0 {
 		t.Fatal("empty options must not declare tools")
+	}
+
+	// A spoken language without a voice still has no Live API counterpart.
+	spoken := buildLiveConnectConfig(&insights.RealtimeSessionOptions{SpokenLang: "es-MX"})
+	if spoken.SpeechConfig != nil {
+		t.Fatalf("a spoken language alone must not set a speech config: %+v", spoken.SpeechConfig)
 	}
 }
 
@@ -215,6 +223,7 @@ func TestBuildLiveFunctionDeclarations(t *testing.T) {
 		{Name: "create_poll"},
 		{Name: "get_poll_results"},
 		{Name: "ext_lookup_school_calendar"},
+		{Name: "evaluate_speech"},
 	})
 
 	want := map[string]genai.Behavior{
@@ -222,6 +231,7 @@ func TestBuildLiveFunctionDeclarations(t *testing.T) {
 		"create_poll":                genai.BehaviorNonBlocking,
 		"get_poll_results":           "",
 		"ext_lookup_school_calendar": "",
+		"evaluate_speech":            "",
 	}
 	for _, decl := range decls {
 		behavior, ok := want[decl.Name]
@@ -242,6 +252,7 @@ func TestIsReadOnlyTool(t *testing.T) {
 		"get_room_info",
 		"fetch_external_knowledge",
 		"ext_lookup_school_calendar",
+		"evaluate_speech",
 	}
 	for _, name := range readOnly {
 		if !isReadOnlyTool(name) {
@@ -766,6 +777,7 @@ func TestToolResponseScheduling(t *testing.T) {
 		"get_room_info",
 		"fetch_external_knowledge",
 		"ext_lookup_school_calendar",
+		"evaluate_speech",
 	} {
 		if got := toolResponseScheduling(name, false, false, true); got != whenIdle {
 			t.Errorf("%s: scheduling = %s, want %s", name, got, whenIdle)

@@ -2,6 +2,7 @@ package insightsservice
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2201,4 +2202,161 @@ func TestAIAgentSpeechWhileWaitingInjectsClockContext(t *testing.T) {
 		return
 	}
 	t.Fatal("no wait clock context was injected")
+}
+
+func TestLearnerSpeechBuffer(t *testing.T) {
+	const frameSize = 1600 // 100 ms at 16 kHz
+	speechFrame := make(media.PCM16Sample, frameSize)
+	for i := range speechFrame {
+		speechFrame[i] = 2000
+	}
+	silenceFrame := make(media.PCM16Sample, frameSize)
+
+	t.Run("pre-roll keeps the onset", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		for i := 0; i < 3; i++ {
+			buffer.add(silenceFrame)
+		}
+		buffer.add(speechFrame)
+
+		// The 300 ms before the first speech frame is kept, so the first
+		// consonants are not clipped.
+		if got, want := len(buffer.utterance), learnerSpeechPreRollSamples+frameSize; got != want {
+			t.Fatalf("utterance = %d samples, want %d", got, want)
+		}
+	})
+
+	t.Run("turn complete starts a new clip", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		for i := 0; i < 10; i++ {
+			buffer.add(speechFrame)
+		}
+		buffer.onTurnComplete()
+		buffer.add(speechFrame)
+
+		if got, want := len(buffer.utterance), learnerSpeechPreRollSamples+frameSize; got != want {
+			t.Fatalf("utterance = %d samples, want a fresh clip of %d", got, want)
+		}
+	})
+
+	t.Run("trailing silence is dropped", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		for i := 0; i < 3; i++ {
+			buffer.add(speechFrame)
+		}
+		for i := 0; i < 6; i++ {
+			buffer.add(silenceFrame)
+		}
+
+		wav, err := buffer.wav()
+		if err != nil {
+			t.Fatalf("wav: %v", err)
+		}
+		if got, want := len(wav), 44+3*frameSize*2; got != want {
+			t.Fatalf("wav = %d bytes, want %d without the dead microphone tail", got, want)
+		}
+	})
+
+	t.Run("pause between words keeps its pacing", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		for i := 0; i < 3; i++ {
+			buffer.add(speechFrame)
+		}
+		// A full second of silence inside the turn, longer than the clip keeps.
+		for i := 0; i < 10; i++ {
+			buffer.add(silenceFrame)
+		}
+		for i := 0; i < 3; i++ {
+			buffer.add(speechFrame)
+		}
+
+		wav, err := buffer.wav()
+		if err != nil {
+			t.Fatalf("wav: %v", err)
+		}
+
+		const burst = 3 * frameSize
+		wantSamples := burst + learnerSpeechTrailingSilenceSamples + burst
+		if got, want := len(wav), 44+wantSamples*2; got != want {
+			t.Fatalf("wav = %d bytes, want %d: the two bursts must not be concatenated", got, want)
+		}
+
+		sample := func(i int) int16 { return int16(binary.LittleEndian.Uint16(wav[44+i*2:])) }
+		if got := sample(burst); got != 0 {
+			t.Fatalf("sample at the start of the pause = %d, want silence", got)
+		}
+		if got := sample(burst + learnerSpeechTrailingSilenceSamples - 1); got != 0 {
+			t.Fatalf("sample at the end of the pause = %d, want silence", got)
+		}
+		if got := sample(burst + learnerSpeechTrailingSilenceSamples); got != speechFrame[0] {
+			t.Fatalf("sample after the pause = %d, want the second burst (%d)", got, speechFrame[0])
+		}
+	})
+
+	t.Run("clip is capped at 15 seconds", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		for i := 0; i < 200; i++ {
+			buffer.add(speechFrame)
+		}
+
+		if got := len(buffer.utterance); got != learnerSpeechMaxSamples {
+			t.Fatalf("utterance = %d samples, want %d", got, learnerSpeechMaxSamples)
+		}
+
+		// Trailing silence must still be trimmed once the clip rolled over.
+		for i := 0; i < 4; i++ {
+			buffer.add(silenceFrame)
+		}
+		wav, err := buffer.wav()
+		if err != nil {
+			t.Fatalf("wav: %v", err)
+		}
+		wantSamples := learnerSpeechMaxSamples - learnerSpeechTrailingSilenceSamples
+		if got, want := len(wav), 44+wantSamples*2; got != want {
+			t.Fatalf("wav = %d bytes, want %d after rollover", got, want)
+		}
+	})
+
+	t.Run("encodes a mono 16 kHz WAV", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		for i := 0; i < 4; i++ {
+			buffer.add(speechFrame)
+		}
+		wav, err := buffer.wav()
+		if err != nil {
+			t.Fatalf("wav: %v", err)
+		}
+
+		dataSize := 4 * frameSize * 2
+		if got, want := len(wav), 44+dataSize; got != want {
+			t.Fatalf("wav = %d bytes, want %d", got, want)
+		}
+		if string(wav[0:4]) != "RIFF" || string(wav[8:12]) != "WAVE" || string(wav[36:40]) != "data" {
+			t.Fatalf("unexpected wav header: %q", wav[:44])
+		}
+		if got := binary.LittleEndian.Uint32(wav[24:]); got != learnerSpeechSampleRate {
+			t.Fatalf("sample rate = %d, want %d", got, learnerSpeechSampleRate)
+		}
+		if got := binary.LittleEndian.Uint16(wav[22:]); got != 1 {
+			t.Fatalf("channels = %d, want mono", got)
+		}
+		if got := binary.LittleEndian.Uint16(wav[34:]); got != 16 {
+			t.Fatalf("bits per sample = %d, want 16", got)
+		}
+		if got := int(binary.LittleEndian.Uint32(wav[40:])); got != dataSize {
+			t.Fatalf("data size = %d, want %d", got, dataSize)
+		}
+		if got := int16(binary.LittleEndian.Uint16(wav[44:])); got != speechFrame[0] {
+			t.Fatalf("first sample = %d, want %d", got, speechFrame[0])
+		}
+	})
+
+	t.Run("clip too short to judge is refused", func(t *testing.T) {
+		var buffer learnerSpeechBuffer
+		buffer.add(speechFrame[:800])
+
+		if _, err := buffer.wav(); err == nil {
+			t.Fatal("a 50 ms clip must not be evaluated")
+		}
+	})
 }

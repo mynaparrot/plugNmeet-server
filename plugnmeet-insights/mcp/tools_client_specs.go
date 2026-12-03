@@ -73,6 +73,7 @@ func BuildRoomToolRegistry(features *plugnmeet.InsightsAIAgentFeatures, deps Too
 	if features.AllowWhiteboardWrite || features.AllowNotepadWrite {
 		registerWorkspaceLockTool(reg, deps)
 	}
+	registerSpeechEvalTools(reg, deps)
 	registerExternalMCPTools(reg, deps)
 	// Room-administration tools. Their backends are nil outside the real wiring,
 	// so every existing registry keeps exactly the tools it had before.

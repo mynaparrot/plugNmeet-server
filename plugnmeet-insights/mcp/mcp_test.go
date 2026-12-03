@@ -1916,3 +1916,73 @@ func TestNoDirectRedisImports(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateSpeechTool(t *testing.T) {
+	if hasTool(BuildRoomToolRegistry(fullFeatures(), testDeps()), ToolEvaluateSpeech) {
+		t.Fatal("evaluate_speech must stay off without a speech backend")
+	}
+
+	// The captured audio alone is not enough: the model that judges it is missing.
+	audioOnly := testDeps()
+	audioOnly.LatestUserSpeechWAV = func() ([]byte, error) { return []byte("RIFF"), nil }
+	if hasTool(BuildRoomToolRegistry(fullFeatures(), audioOnly), ToolEvaluateSpeech) {
+		t.Error("evaluate_speech needs the evaluator too")
+	}
+
+	var got insights.SpeechEvalRequest
+	deps := testDeps()
+	deps.LatestUserSpeechWAV = func() ([]byte, error) { return []byte("RIFF-wav"), nil }
+	deps.SpeechEvaluator = func(_ context.Context, req insights.SpeechEvalRequest) (string, error) {
+		got = req
+		return `{"detected_language":"es","verdict":"needs_practice"}`, nil
+	}
+	exec := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), deps)})
+
+	res := exec.Execute(context.Background(), ToolCall{
+		CallID:    "call-1",
+		RoomID:    "room-1",
+		SessionID: "s1",
+		ToolName:  ToolEvaluateSpeech,
+		ArgsJSON:  `{"language":"es-MX","expected_text":"perro"}`,
+	})
+	if res.IsError {
+		t.Fatalf("evaluate_speech failed: %s", res.OutputJSON)
+	}
+	if string(got.WAVAudio) != "RIFF-wav" || got.Language != "es-MX" || got.ExpectedText != "perro" {
+		t.Errorf("evaluator request = %+v", got)
+	}
+	if !strings.Contains(res.OutputJSON, `"verdict":"needs_practice"`) {
+		t.Errorf("the examiner JSON must reach the model: %s", res.OutputJSON)
+	}
+
+	missingLanguage := exec.Execute(context.Background(), ToolCall{
+		CallID:    "call-2",
+		RoomID:    "room-1",
+		SessionID: "s1",
+		ToolName:  ToolEvaluateSpeech,
+		ArgsJSON:  `{"expected_text":"perro"}`,
+	})
+	if !missingLanguage.IsError || !strings.Contains(missingLanguage.OutputJSON, "language") {
+		t.Fatalf("a missing language must be rejected: %s", missingLanguage.OutputJSON)
+	}
+
+	noAudioDeps := testDeps()
+	noAudioDeps.LatestUserSpeechWAV = func() ([]byte, error) {
+		return nil, errors.New("only a fraction of a second of participant speech was captured")
+	}
+	noAudioDeps.SpeechEvaluator = func(context.Context, insights.SpeechEvalRequest) (string, error) {
+		t.Error("the evaluator must not run without audio")
+		return "", nil
+	}
+	noAudio := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), noAudioDeps)}).Execute(
+		context.Background(), ToolCall{
+			CallID:    "call-3",
+			RoomID:    "room-1",
+			SessionID: "s1",
+			ToolName:  ToolEvaluateSpeech,
+			ArgsJSON:  `{"language":"es"}`,
+		})
+	if !noAudio.IsError || !strings.Contains(noAudio.OutputJSON, "no participant speech") {
+		t.Fatalf("missing audio must be reported: %s", noAudio.OutputJSON)
+	}
+}

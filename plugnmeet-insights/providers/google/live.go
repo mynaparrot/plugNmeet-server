@@ -57,8 +57,10 @@ func (p *GoogleProvider) CreateRealtimeSession(ctx context.Context, model string
 }
 
 // buildLiveConnectConfig maps provider-agnostic options onto the Live setup.
-// SpeakingRate/TargetLang/InstructionLang have no Live API counterpart: the
-// caller folds them into SystemInstruction instead.
+// SpeakingRate/SpokenLang/TargetLang/InstructionLang have no Live API
+// counterpart: the caller folds them into SystemInstruction instead.
+// SpokenLang in particular must never reach SpeechConfig, because it describes
+// the explanation flow, not the pronunciation of the words being taught.
 func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveConnectConfig {
 	cfg := &genai.LiveConnectConfig{
 		ResponseModalities:       []genai.Modality{genai.ModalityAudio},
@@ -87,14 +89,16 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 		}
 	}
 
-	if opts.Voice != "" || opts.SpokenLang != "" {
-		speech := &genai.SpeechConfig{LanguageCode: opts.SpokenLang}
-		if opts.Voice != "" {
-			speech.VoiceConfig = &genai.VoiceConfig{
+	// The language fields of the session govern the teaching flow, never the
+	// phonology of the output: locking SpeechConfig.LanguageCode would make the
+	// model read every word with that language's accent, while leaving it unset
+	// lets Gemini switch pronunciation per word and phrase.
+	if opts.Voice != "" {
+		cfg.SpeechConfig = &genai.SpeechConfig{
+			VoiceConfig: &genai.VoiceConfig{
 				PrebuiltVoiceConfig: &genai.PrebuiltVoiceConfig{VoiceName: opts.Voice},
-			}
+			},
 		}
-		cfg.SpeechConfig = speech
 	}
 
 	if decls := buildLiveFunctionDeclarations(opts.Tools); len(decls) > 0 {
@@ -802,6 +806,7 @@ var readOnlyTools = map[string]struct{}{
 	"get_poll_results":            {},
 	"get_room_info":               {},
 	"fetch_external_knowledge":    {},
+	"evaluate_speech":             {},
 }
 
 // isReadOnlyTool reports whether a tool only reads state, so the model must wait
