@@ -12,15 +12,15 @@ require (
 	github.com/livekit/media-sdk v0.1.1
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261129105303-f049b125ab46
 	github.com/nats-io/nats.go v1.56.0
-	github.com/openai/openai-go/v3 v3.108.0
+	github.com/openai/openai-go/v3 v3.111.0
 	github.com/pion/webrtc/v4 v4.2.26
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sirupsen/logrus v1.10.2
 	golang.org/x/sync v0.25.0
-	google.golang.org/genai v1.79.1
+	google.golang.org/genai v1.80.0
 	google.golang.org/protobuf v1.36.12
 )
 
@@ -94,9 +94,9 @@ require (
 	github.com/puzpuzpuz/xsync/v4 v4.5.0 // indirect
 	github.com/segmentio/asm v1.1.3 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
-	github.com/tidwall/gjson v1.20.1 // indirect
+	github.com/tidwall/gjson v1.20.6 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
-	github.com/tidwall/pretty v1.2.1 // indirect
+	github.com/tidwall/pretty v1.3.0 // indirect
 	github.com/tidwall/sjson v1.2.5 // indirect
 	github.com/tinylib/msgp v1.6.5 // indirect
 	github.com/twitchtv/twirp v8.1.3+incompatible // indirect
