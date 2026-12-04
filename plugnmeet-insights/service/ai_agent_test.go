@@ -1654,13 +1654,51 @@ func TestAIAgentDefersToolThinkingUntilPlayoutDrains(t *testing.T) {
 	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING, "speaking state")
 
 	env.agent.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_DRAWING, "get_poll_results")
-	// The provider reports the follow-up turn before the result is handed back.
-	env.agent.markThinking()
+	// The result is handed back first, then the provider reports the turn it
+	// resumed: a THINKING that arrives earlier belongs to the running tool.
 	env.agent.finishToolCall("get_poll_results")
+	env.agent.markThinking()
 
 	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "thinking after the finished tool drained")
 	if msg := env.transport.lastStateMsg(); msg.GetToolInProgress() != "" {
 		t.Fatalf("a finished tool must not stay in progress, got %s", msg.GetToolInProgress())
+	}
+}
+
+// A THINKING report that arrives while a tool still runs belongs to the tool:
+// the silence fallback that drains the queued playout must not take it as a
+// deferred turn and clear the label, only finishToolCall gives way.
+func TestAIAgentThinkingWhileToolRunsKeepsTheToolThroughPlayout(t *testing.T) {
+	previous := aiAgentSpeakingIdle
+	aiAgentSpeakingIdle = 50 * time.Millisecond
+	t.Cleanup(func() { aiAgentSpeakingIdle = previous })
+
+	env := newAgentTestEnv(t, nil, nil)
+
+	env.publisher.setPlayout(300 * time.Millisecond)
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventAudioDelta, AudioPCM24k: []byte{1, 2, 3, 4}})
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING, "speaking state")
+
+	env.agent.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "evaluate_speech")
+	if rem := env.publisher.RemainingDuration(); rem <= 0 {
+		t.Fatalf("the test needs queued playout, got %s", rem)
+	}
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
+	// The queued playout drains through the existing silence fallback, which is
+	// the branch that used to clear the tool of the deferred turn.
+	waitFor(t, func() bool {
+		return !env.transport.lastStateMsg().GetIsSpeaking()
+	}, "speaking cleared after the playout drained")
+
+	msg := env.transport.lastStateMsg()
+	if msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING || msg.GetToolInProgress() != "evaluate_speech" {
+		t.Fatalf("the running tool must survive the drained playout, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
+	}
+
+	env.agent.finishToolCall("evaluate_speech")
+	if msg := env.transport.lastStateMsg(); msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING || msg.GetToolInProgress() != "" {
+		t.Fatalf("the finished call must move on to LISTENING, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
 	}
 }
 
@@ -1737,6 +1775,123 @@ func TestAIAgentInterruptedFlushesPlayout(t *testing.T) {
 	if rem := env.publisher.RemainingDuration(); rem != 0 {
 		t.Fatalf("barge-in must drop the remaining playout, got %s", rem)
 	}
+}
+
+// A tool turns its own turn silent, so the turn-complete of that turn must keep
+// the THINKING label and the tool name until the call finished.
+func TestAIAgentToolTurnCompleteKeepsTheRunningTool(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	env.agent.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "evaluate_speech")
+	segments := env.publisher.segmentCount()
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
+	waitFor(t, func() bool {
+		return env.publisher.segmentCount() > segments
+	}, "the turn-complete reached the publisher")
+
+	msg := env.transport.lastStateMsg()
+	if msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING || msg.GetToolInProgress() != "evaluate_speech" {
+		t.Fatalf("a turn-complete must keep a running tool, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
+	}
+
+	env.agent.finishToolCall("evaluate_speech")
+	msg = env.transport.lastStateMsg()
+	if msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING || msg.GetToolInProgress() != "" {
+		t.Fatalf("the finished call must move on to LISTENING, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
+	}
+}
+
+// Filler audio that trails a tool call marks the speech, but the THINKING label
+// and the tool name stay until the call is finished.
+func TestAIAgentTrailingAudioKeepsTheRunningTool(t *testing.T) {
+	previous := aiAgentSpeakingIdle
+	aiAgentSpeakingIdle = 100 * time.Millisecond
+	t.Cleanup(func() { aiAgentSpeakingIdle = previous })
+
+	env := newAgentTestEnv(t, nil, nil)
+
+	env.agent.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "evaluate_speech")
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventAudioDelta, AudioPCM24k: []byte{1, 2, 3, 4}})
+	waitFor(t, func() bool {
+		return env.transport.lastStateMsg().GetIsSpeaking()
+	}, "speaking for the trailing audio")
+
+	msg := env.transport.lastStateMsg()
+	if msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING || msg.GetToolInProgress() != "evaluate_speech" {
+		t.Fatalf("trailing audio must keep a running tool, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
+	}
+
+	// The silence fallback clears the speech flag, never the tool label.
+	waitFor(t, func() bool {
+		return !env.transport.lastStateMsg().GetIsSpeaking()
+	}, "speaking cleared after the trailing audio stopped")
+	msg = env.transport.lastStateMsg()
+	if msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING || msg.GetToolInProgress() != "evaluate_speech" {
+		t.Fatalf("the silence fallback must keep a running tool, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
+	}
+}
+
+// Barge-in always cuts the speech, but only a turn without a running tool falls
+// back to LISTENING: a tool keeps its label because its execution continues.
+func TestAIAgentInterruptedKeepsOnlyARunningTool(t *testing.T) {
+	t.Run("running tool", func(t *testing.T) {
+		env := newAgentTestEnv(t, nil, nil)
+
+		env.publisher.setPlayout(2 * time.Second)
+		env.agent.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "evaluate_speech")
+
+		env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventInterrupted})
+		waitFor(t, func() bool {
+			return !env.transport.lastStateMsg().GetIsSpeaking()
+		}, "the barge-in cut the speech")
+
+		if _, flushes := env.publisher.snapshot(); flushes != 1 {
+			t.Fatalf("barge-in must flush the queued audio, got %d flushes", flushes)
+		}
+		msg := env.transport.lastStateMsg()
+		if msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING || msg.GetToolInProgress() != "evaluate_speech" {
+			t.Fatalf("barge-in must keep a running tool, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
+		}
+
+		env.agent.finishToolCall("evaluate_speech")
+		if msg := env.transport.lastStateMsg(); msg.GetState() != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING || msg.GetToolInProgress() != "" {
+			t.Fatalf("the finished call must move on to LISTENING, got state=%s tool=%q", msg.GetState(), msg.GetToolInProgress())
+		}
+	})
+
+	t.Run("no tool", func(t *testing.T) {
+		env := newAgentTestEnv(t, nil, nil)
+
+		env.publisher.setPlayout(2 * time.Second)
+		env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventAudioDelta, AudioPCM24k: []byte{1, 2, 3, 4}})
+		waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING, "speaking state")
+
+		env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventInterrupted})
+		waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "listening right after barge-in")
+	})
+}
+
+// A cleared tool label must not stick: the transitions of the turn it resumed
+// keep working.
+func TestAIAgentFinishedToolCallIsNotStuck(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	env.agent.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_DRAWING, "whiteboard_write_content")
+	env.agent.finishToolCall("whiteboard_write_content")
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "thinking of the follow-up turn")
+	if msg := env.transport.lastStateMsg(); msg.GetToolInProgress() != "" {
+		t.Fatalf("a finished tool must not stay in progress, got %s", msg.GetToolInProgress())
+	}
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventAudioDelta, AudioPCM24k: []byte{1, 2, 3, 4}})
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING, "speaking of the answer")
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "listening after the answer")
 }
 
 func TestAIAgentThinkingTransitions(t *testing.T) {

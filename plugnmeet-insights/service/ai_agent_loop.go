@@ -95,7 +95,11 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		if a.publisher != nil {
 			a.publisher.Flush()
 		}
-		a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+		// A running tool keeps its label: the execution continues, so only the
+		// speech is cut.
+		if !a.dropSpeakingForRunningTool() {
+			a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+		}
 
 	case insights.RealtimeEventTranscriptUser:
 		a.recordUserTranscript(ev)

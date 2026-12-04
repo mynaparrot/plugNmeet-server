@@ -1235,10 +1235,14 @@ func (a *AIAgent) AvatarProvider() string { return a.avatarProvider }
 
 func (a *AIAgent) markSpeaking() {
 	a.stateMu.Lock()
-	changed := !a.state.speaking || a.state.state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING
+	// A running tool owns the label, so trailing audio only flags the playout:
+	// finishToolCall is what gives way to the next state.
+	toolRunning := a.state.tool != ""
+	changed := !a.state.speaking || (!toolRunning && a.state.state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING)
 	a.state.speaking = true
-	a.state.state = plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING
-	a.state.tool = ""
+	if !toolRunning {
+		a.state.state = plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING
+	}
 	a.pendingThinking = false
 	// Every audio chunk postpones the fallback, including the queued playout, so
 	// the fallback never fires mid-sentence.
@@ -1318,6 +1322,22 @@ func (a *AIAgent) finishSpeakingOrListen() {
 	a.stateMu.Lock()
 	// The turn is over, so nothing from it is left to think about.
 	a.pendingThinking = false
+	if a.state.tool != "" {
+		// A running tool keeps its label and only settles the speech: the turn
+		// that called it is over, but the execution goes on.
+		wasSpeaking := a.state.speaking
+		a.state.speaking = false
+		if rem := a.remainingPlayout(); rem > 0 {
+			a.state.speaking = true
+			a.rearmSpeakingTimerLocked(rem + aiAgentPlayoutGrace)
+		}
+		snapshot := a.state
+		a.stateMu.Unlock()
+		if wasSpeaking != snapshot.speaking {
+			a.broadcast(snapshot)
+		}
+		return
+	}
 	switch a.state.state {
 	case plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING:
 		if rem := a.remainingPlayout(); rem > 0 {
@@ -1333,6 +1353,27 @@ func (a *AIAgent) finishSpeakingOrListen() {
 	a.stateMu.Unlock()
 
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+}
+
+// dropSpeakingForRunningTool cuts the speech of a barge-in while a tool is
+// running: the execution goes on, so only finishToolCall clears its label. It
+// reports whether a tool owned the status.
+func (a *AIAgent) dropSpeakingForRunningTool() bool {
+	a.stateMu.Lock()
+	if a.state.tool == "" {
+		a.stateMu.Unlock()
+		return false
+	}
+	a.pendingThinking = false
+	wasSpeaking := a.state.speaking
+	a.state.speaking = false
+	snapshot := a.state
+	a.stateMu.Unlock()
+
+	if wasSpeaking {
+		a.broadcast(snapshot)
+	}
+	return true
 }
 
 // markThinking reports that the model is composing a turn.
@@ -1388,6 +1429,15 @@ func (a *AIAgent) enterThinking() {
 	}
 
 	a.stateMu.Lock()
+	// A running tool owns the status: only finishToolCall gives way to the
+	// answer. It is checked before the playout deferral, otherwise a THINKING
+	// report that arrives while the audio of the tool's turn still plays out
+	// would set pendingThinking and endIdleSpeaking would clear the tool once
+	// the playout drained.
+	if a.state.tool != "" {
+		a.stateMu.Unlock()
+		return
+	}
 	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING || a.remainingPlayout() > 0 {
 		// Queued audio is still heard as speech, so the transition waits until
 		// it drained (see endIdleSpeaking).
@@ -1395,9 +1445,8 @@ func (a *AIAgent) enterThinking() {
 		a.stateMu.Unlock()
 		return
 	}
-	// A running tool, or the drawing it started, owns the status: only
-	// finishToolCall gives way to the answer.
-	if a.state.tool != "" || a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_DRAWING {
+	// The drawing a tool started owns the status as well.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_DRAWING {
 		a.stateMu.Unlock()
 		return
 	}
