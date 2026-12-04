@@ -187,21 +187,29 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 	}
 
 	speechEval := newAIAgentSpeechEvalTokens(telemetry)
-	if speechEval.input > 0 || speechEval.output > 0 {
-		var promptCost, completionCost float64
+	speechEvalAudioMillis := aiAgentSpeechEvalAudioMillis(telemetry)
+	if speechEval.input > 0 || speechEval.output > 0 || speechEvalAudioMillis > 0 {
+		var promptCost, completionCost, audioCost float64
 		if !custom {
 			promptCost, completionCost = estimateModalitiesTokenCost(insightsCfg, speechEval.modalities(), log,
 				aiAgentSpeechEvalPricingKey, aiAgentSpeechEvalModel(insightsCfg, log))
+			audioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, speechEvalAudioMillis, log,
+				aiAgentSpeechEvalPricingKey, aiAgentSpeechEvalModel(insightsCfg, log))
+		}
+
+		breakdown := speechEval.breakdown(aiAgentUsageKeySpeechEval)
+		if speechEvalAudioMillis > 0 {
+			breakdown["speech_eval_audio_millis"] = int64(speechEvalAudioMillis)
 		}
 
 		usages[aiAgentUsageKeySpeechEval] = &plugnmeet.RoomArtifactTokenUsage{
 			PromptTokens:                  clampToUint32(speechEval.input),
 			CompletionTokens:              clampToUint32(speechEval.output),
 			TotalTokens:                   clampToUint32(speechEval.input + speechEval.output),
-			Breakdown:                     speechEval.breakdown(aiAgentUsageKeySpeechEval),
+			Breakdown:                     breakdown,
 			PromptTokensEstimatedCost:     costPointer(promptCost, custom),
 			CompletionTokensEstimatedCost: costPointer(completionCost, custom),
-			TotalTokensEstimatedCost:      costPointer(promptCost+completionCost, custom),
+			TotalTokensEstimatedCost:      costPointer(promptCost+completionCost+audioCost, custom),
 		}
 	}
 
@@ -306,15 +314,30 @@ func aiAgentDelegationModel(insightsCfg *insights.InsightsConfig, log *logrus.En
 	return "default"
 }
 
-// aiAgentSpeechEvalModel names the model the examiner tokens are priced at: the
-// configured one, else the default audio model of the provider, which a
-// deployment prices by its concrete name instead of repeating the option.
-// The names mirror the provider defaults of the speech evaluators.
+// speechEvalProvider returns the provider the examiner is explicitly configured
+// to run on, "" when the option is unset so the realtime provider keeps it.
+func speechEvalProvider(service *insights.ServiceConfig) insights.ProviderType {
+	if service == nil {
+		return ""
+	}
+	return insights.ProviderType(strings.ToLower(strings.TrimSpace(service.GetOptionsString("speech_eval_provider", ""))))
+}
+
+// aiAgentSpeechEvalModel names the model the examiner is priced at: the stable
+// "azure" key when speech_eval_provider runs the examiner on the platform Azure
+// account, else the configured model, else the default audio model of the
+// provider, which a deployment prices by its concrete name instead of repeating
+// the option. The names mirror the provider defaults of the speech evaluators.
 func aiAgentSpeechEvalModel(insightsCfg *insights.InsightsConfig, log *logrus.Entry) string {
 	_, service, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent)
 	if err != nil {
 		log.WithError(err).Debug("could not get the ai_agent service config for pricing")
 		return "default"
+	}
+	// Azure prices the duration of its own account, so the examiner must not be
+	// priced at the realtime model's name, which the session keeps on Google.
+	if speechEvalProvider(service) == insights.ProviderAzure {
+		return string(insights.ProviderAzure)
 	}
 	if model := strings.TrimSpace(service.GetOptionsString(aiAgentSpeechEvalPricingKey, "")); model != "" && !strings.EqualFold(model, "none") {
 		return model
@@ -359,6 +382,7 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 	// the end-of-session synthesis.
 	summaryPrompt, summaryCompletion := summaryTokensIncludingRolling(telemetry, summaryPromptTokens, summaryCompletionTokens)
 	speechEval := newAIAgentSpeechEvalTokens(telemetry)
+	speechEvalAudioMillis := aiAgentSpeechEvalAudioMillis(telemetry)
 	vision := newAIAgentVisionTokens(telemetry)
 	totalPrompt := session.input + delegation.input + summaryPrompt + speechEval.input + vision.input
 	totalCompletion := session.output + delegation.output + summaryCompletion + speechEval.output + vision.output
@@ -377,16 +401,20 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 		completionCost = sessionCompletionCost + delegationCompletionCost + speechEvalCompletionCost + visionCompletionCost +
 			estimateTokensCost(insightsCfg, insights.ServiceTypeAIAgent, summaryCompletion, false, log, aiAgentSummarizePricingKey, summaryModel)
 
-		var audioCost float64
+		var audioCost, speechEvalAudioCost float64
 		if session.input == 0 && session.output == 0 && audioMillis > 0 {
 			audioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, audioMillis, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
 		}
-		totalCost = promptCost + completionCost + audioCost
+		if speechEvalAudioMillis > 0 {
+			speechEvalAudioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, speechEvalAudioMillis, log,
+				aiAgentSpeechEvalPricingKey, aiAgentSpeechEvalModel(insightsCfg, log))
+		}
+		totalCost = promptCost + completionCost + audioCost + speechEvalAudioCost
 	}
 
-	// Only the token roles reach this breakdown: the avatar is a per-minute
-	// duration usage of its own (see BuildAIAgentAvatarDurationUsage), so it is
-	// never mixed into the tokens or the total cost.
+	// Only the token roles and the duration of a duration-priced examiner reach
+	// this breakdown: the avatar is a per-minute usage of its own (see
+	// BuildAIAgentAvatarDurationUsage), so it is never mixed into this total.
 	breakdown := make(map[string]int64, 32)
 	for key, value := range session.breakdown(aiAgentUsageKeySession) {
 		breakdown[key] = value
@@ -396,6 +424,9 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 	}
 	for key, value := range speechEval.breakdown(aiAgentUsageKeySpeechEval) {
 		breakdown[key] = value
+	}
+	if speechEvalAudioMillis > 0 {
+		breakdown["speech_eval_audio_millis"] = int64(speechEvalAudioMillis)
 	}
 	for key, value := range map[string]uint64{
 		"vision_prompt_tokens":     vision.input,
@@ -636,6 +667,15 @@ func newAIAgentSessionTokens(telemetry *insightsstore.AIAgentSessionTelemetry) a
 		}.clamped(),
 		audioMillis: telemetry.AudioMillis,
 	}
+}
+
+// aiAgentSpeechEvalAudioMillis reads the audio duration of a duration-priced
+// pronunciation examiner.
+func aiAgentSpeechEvalAudioMillis(telemetry *insightsstore.AIAgentSessionTelemetry) uint64 {
+	if telemetry == nil {
+		return 0
+	}
+	return telemetry.SpeechEvalAudioMillis
 }
 
 // newAIAgentSpeechEvalTokens reads the tokens of the pronunciation examiner,

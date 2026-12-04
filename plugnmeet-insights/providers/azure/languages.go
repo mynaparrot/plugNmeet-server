@@ -1,6 +1,8 @@
 package azure
 
 import (
+	"strings"
+
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 )
@@ -25,6 +27,105 @@ func GetLocaleFromCode(code string) string {
 	}
 	// Fallback to returning the code itself if not found.
 	return code
+}
+
+// speechEvalLocale resolves the language of an evaluation clip to the canonical
+// Azure locale. The MCP contract allows bare codes, locale codes and language
+// names, while the short-audio endpoint only accepts a locale, so the existing
+// language data is the single source of that mapping.
+func speechEvalLocale(language string) string {
+	value := strings.ReplaceAll(strings.Join(strings.Fields(language), " "), "_", "-")
+	if value == "" {
+		return ""
+	}
+	transcription := supportedLanguages[insights.ServiceTypeTranscription]
+	translation := supportedLanguages[insights.ServiceTypeTranslation]
+
+	// A full code, whether a locale or a script form, keeps its canonical spelling.
+	if strings.Contains(value, "-") {
+		for i := range transcription {
+			if strings.EqualFold(transcription[i].GetCode(), value) {
+				return transcription[i].GetCode()
+			}
+		}
+		// Script forms such as zh-Hans or sr-Cyrl are the transcription Locale
+		// aliases, not locales the short-audio endpoint accepts, so they resolve
+		// through that existing data before any plain pass-through.
+		if locale, ok := speechEvalLocaleCode(value); ok {
+			return locale
+		}
+		for i := range translation {
+			if strings.EqualFold(translation[i].GetCode(), value) {
+				return translation[i].GetCode()
+			}
+		}
+	}
+
+	for i := range transcription {
+		if strings.EqualFold(transcription[i].GetName(), value) {
+			return transcription[i].GetCode()
+		}
+	}
+	for i := range translation {
+		if strings.EqualFold(translation[i].GetName(), value) {
+			return speechEvalRegionalLocale(translation[i].GetCode())
+		}
+	}
+	// The transcription names carry a regional suffix, so a name without it
+	// still has to reach the language through the same entries.
+	for i := range transcription {
+		if name, _, ok := strings.Cut(transcription[i].GetName(), " ("); ok && strings.EqualFold(name, value) {
+			return speechEvalRegionalLocale(transcription[i].GetCode())
+		}
+	}
+
+	return speechEvalRegionalLocale(value)
+}
+
+// speechEvalRegionalLocale picks the locale Azure serves for a bare language
+// code: its own region when one exists, otherwise the first existing entry.
+// Full codes and unknown values pass through unchanged.
+func speechEvalRegionalLocale(code string) string {
+	primary := strings.ToLower(code)
+	if strings.Contains(primary, "-") {
+		// A script form that reaches here through a language name still has to
+		// become a locale; anything else keeps its spelling.
+		if locale, ok := speechEvalLocaleCode(code); ok {
+			return locale
+		}
+		return code
+	}
+
+	preferred := primary + "-" + strings.ToUpper(primary)
+	if primary == "en" {
+		preferred = "en-US"
+	}
+
+	langs := supportedLanguages[insights.ServiceTypeTranscription]
+	for i := range langs {
+		if strings.EqualFold(langs[i].GetCode(), preferred) {
+			return langs[i].GetCode()
+		}
+	}
+	for i := range langs {
+		if languageCode, _, _ := strings.Cut(langs[i].GetCode(), "-"); strings.EqualFold(languageCode, primary) {
+			return langs[i].GetCode()
+		}
+	}
+	return code
+}
+
+// speechEvalLocaleCode resolves a script-form locale alias, like the zh-Hans,
+// zh-Hant and sr-Cyrl values of the transcription data, to the first canonical
+// code carrying it. The alias data stays the single source of that mapping.
+func speechEvalLocaleCode(locale string) (string, bool) {
+	langs := supportedLanguages[insights.ServiceTypeTranscription]
+	for i := range langs {
+		if strings.EqualFold(langs[i].GetLocale(), locale) {
+			return langs[i].GetCode(), true
+		}
+	}
+	return "", false
 }
 
 // supportedLanguages holds the static list of languages for Azure services.

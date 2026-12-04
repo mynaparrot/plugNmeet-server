@@ -1481,8 +1481,14 @@ func newSpeechEvalPricingConfig() *insights.InsightsConfig {
 					"summarize_model":   "gemini-3.1-flash-lite",
 				},
 				Pricing: map[string]insights.ModelPricing{
-					"speech_eval_model": {InputPricePerMillionTokens: 1, AudioInputPricePerMillionTokens: 10, OutputPricePerMillionTokens: 4},
-					"summarize_model":   {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
+					"speech_eval_model": {
+						InputPricePerMillionTokens:      1,
+						AudioInputPricePerMillionTokens: 10,
+						OutputPricePerMillionTokens:     4,
+						PricePerMinute:                  0.06,
+						PricePerHour:                    3.6,
+					},
+					"summarize_model": {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
 				},
 			},
 		},
@@ -1536,6 +1542,65 @@ func TestBuildAIAgentSessionUsagesSpeechEvaluation(t *testing.T) {
 	}
 }
 
+// A duration-priced examiner is booked even without tokens: the duration is
+// priced at the speech_eval_model role and folded into the same room total.
+func TestBuildAIAgentSessionUsagesSpeechEvalDuration(t *testing.T) {
+	cfg := newSpeechEvalPricingConfig()
+	log := testLogger()
+	telemetry := &insightsstore.AIAgentSessionTelemetry{SpeechEvalAudioMillis: 90000}
+
+	usages := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)
+	speechEval, ok := usages[aiAgentUsageKeySpeechEval]
+	if !ok {
+		t.Fatalf("usages = %+v, want a duration-only speech_eval entry", usages)
+	}
+	if speechEval.GetPromptTokens() != 0 || speechEval.GetCompletionTokens() != 0 || speechEval.GetTotalTokens() != 0 {
+		t.Errorf("speech eval tokens = (%d, %d, %d), want zero", speechEval.GetPromptTokens(), speechEval.GetCompletionTokens(), speechEval.GetTotalTokens())
+	}
+	if got := speechEval.GetBreakdown()["speech_eval_audio_millis"]; got != 90000 {
+		t.Errorf("speech_eval_audio_millis = %d, want 90000", got)
+	}
+	// 90s at 0.06 per minute.
+	if got := speechEval.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.09) {
+		t.Errorf("speech eval duration cost = %v, want 0.09", got)
+	}
+
+	total := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+	if total.GetPromptTokens() != 0 || total.GetCompletionTokens() != 0 {
+		t.Errorf("room total tokens = (%d, %d), want zero", total.GetPromptTokens(), total.GetCompletionTokens())
+	}
+	if got := total.GetBreakdown()["speech_eval_audio_millis"]; got != 90000 {
+		t.Errorf("room breakdown = %+v, want the duration", total.GetBreakdown())
+	}
+	if got := total.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.09) {
+		t.Errorf("room total cost = %v, want 0.09", got)
+	}
+	if tokenCost, avatarCost := EstimateAIAgentLiveCost(cfg, telemetry, log); !floatEquals(tokenCost, 0.09) || avatarCost != 0 {
+		t.Errorf("live cost = (%v, %v), want the duration cost folded in", tokenCost, avatarCost)
+	}
+	if _, ok := usages[aiAgentUsageKeySession]; ok {
+		t.Error("a duration-only examiner must not create a session entry")
+	}
+
+	// The hourly fallback prices the same duration when no per-minute rate exists.
+	service := cfg.Services[insights.ServiceTypeAIAgent]
+	service.Pricing[aiAgentSpeechEvalPricingKey] = insights.ModelPricing{PricePerHour: 3.6}
+	if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); !floatEquals(got, 0.09) {
+		t.Errorf("hourly speech eval cost = %v, want 0.09", got)
+	}
+
+	// A room that brought its own provider keeps the duration but carries no
+	// platform cost.
+	telemetry.CustomProvider = "azure"
+	custom := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+	if custom.GetTotalTokensEstimatedCost() != 0 || custom.TotalTokensEstimatedCost != nil {
+		t.Errorf("custom provider total cost = %v (%v), want nil", custom.GetTotalTokensEstimatedCost(), custom.TotalTokensEstimatedCost)
+	}
+	if got := custom.GetBreakdown()["speech_eval_audio_millis"]; got != 90000 {
+		t.Errorf("custom provider breakdown = %+v, want the duration retained", custom.GetBreakdown())
+	}
+}
+
 // A deployment that prices the concrete default examiner model but omits the
 // speech_eval_model option is still billed at that model's rate.
 func TestBuildAIAgentSessionUsagesSpeechEvalDefaultModel(t *testing.T) {
@@ -1570,6 +1635,65 @@ func TestBuildAIAgentSessionUsagesSpeechEvalDefaultModel(t *testing.T) {
 	delete(service.Pricing, "gpt-audio-1.5")
 	if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); got != 0 {
 		t.Errorf("speech eval cost = %v, want no cost for a provider without a default model", got)
+	}
+}
+
+// An explicit speech_eval_provider=azure prices the examiner duration at the
+// concrete "azure" key, not at the realtime Google model the session keeps.
+func TestBuildAIAgentSessionUsagesSpeechEvalAzurePricingOverride(t *testing.T) {
+	log := testLogger()
+	telemetry := &insightsstore.AIAgentSessionTelemetry{SpeechEvalAudioMillis: 90000}
+
+	cfg := newSpeechEvalPricingConfig()
+	cfg.Providers[insights.ProviderAzure] = []insights.ProviderAccount{{ID: "azure-account"}}
+	service := cfg.Services[insights.ServiceTypeAIAgent]
+	service.Options["speech_eval_provider"] = "azure"
+	service.Options["speech_eval_account_id"] = "azure-account"
+	// Only concrete model names are priced, as a deployment without role-based
+	// pricing does.
+	delete(service.Pricing, aiAgentSpeechEvalPricingKey)
+	// The realtime model of the session prices tokens only, so it must never be
+	// asked for the Azure duration.
+	service.Pricing["gemini-3.8-flash"] = insights.ModelPricing{
+		InputPricePerMillionTokens:      1,
+		AudioInputPricePerMillionTokens: 10,
+		OutputPricePerMillionTokens:     4,
+	}
+	service.Pricing["azure"] = insights.ModelPricing{PricePerMinute: 2}
+
+	// 90s at 2.00 per minute.
+	speechEval, ok := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval]
+	if !ok {
+		t.Fatal("usages carry no speech_eval entry for the azure examiner")
+	}
+	if got := speechEval.GetBreakdown()["speech_eval_audio_millis"]; got != 90000 {
+		t.Errorf("speech_eval_audio_millis = %d, want 90000", got)
+	}
+	if got := speechEval.GetTotalTokensEstimatedCost(); !floatEquals(got, 3) {
+		t.Errorf("speech eval duration cost = %v, want the azure per-minute rate 3", got)
+	}
+	total := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+	if got := total.GetTotalTokensEstimatedCost(); !floatEquals(got, 3) {
+		t.Errorf("room total cost = %v, want the azure per-minute rate 3", got)
+	}
+	if got := total.GetBreakdown()["speech_eval_audio_millis"]; got != 90000 {
+		t.Errorf("room breakdown = %+v, want the duration", total.GetBreakdown())
+	}
+
+	// The hourly rate of the same key prices the duration too: 90s of 72.00/hour.
+	service.Pricing["azure"] = insights.ModelPricing{PricePerHour: 72}
+	if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); !floatEquals(got, 1.8) {
+		t.Errorf("azure hourly speech eval cost = %v, want 1.8", got)
+	}
+	if got := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage().GetTotalTokensEstimatedCost(); !floatEquals(got, 1.8) {
+		t.Errorf("azure hourly room total cost = %v, want 1.8", got)
+	}
+
+	// Without the override the configured model key stays in charge: the
+	// token-only Gemini block prices no duration.
+	delete(service.Options, "speech_eval_provider")
+	if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); got != 0 {
+		t.Errorf("speech eval cost without the override = %v, want the token-only model rate 0", got)
 	}
 }
 

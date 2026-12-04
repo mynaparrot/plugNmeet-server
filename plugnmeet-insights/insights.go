@@ -324,8 +324,8 @@ type SpeechEvalRequest struct {
 	SpeakerUserID string
 }
 
-// SpeechEvalUsage is the token usage of one speech evaluation call, split into
-// the modalities the provider bills apart.
+// SpeechEvalUsage is the usage of one speech evaluation call: token-based providers bill the modalities apart,
+// duration-based providers bill the audio.
 type SpeechEvalUsage struct {
 	PromptTokens             uint32
 	AudioPromptTokens        uint32
@@ -334,6 +334,8 @@ type SpeechEvalUsage struct {
 	CacheWritePromptTokens   uint32
 	CompletionTokens         uint32
 	ThinkingCompletionTokens uint32
+	// AudioMillis is the duration of the evaluated clip, for providers that bill the audio instead of tokens.
+	AudioMillis uint64
 }
 
 // Total reports the tokens the call spent altogether.

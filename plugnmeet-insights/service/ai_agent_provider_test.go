@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 )
 
 func ptrTo[T any](v T) *T { return &v }
@@ -193,9 +194,142 @@ func TestAgentSpeechEvaluatorBooksTheUsageAndTheVerdict(t *testing.T) {
 	}
 }
 
+func TestAgentSpeechEvaluatorBooksDurationOnlyUsage(t *testing.T) {
+	provider := &fakeSpeechEvaluatorProvider{
+		answer: "{}",
+		usage:  insights.SpeechEvalUsage{AudioMillis: 2500},
+	}
+
+	var usages []insights.SpeechEvalUsage
+	evaluate := AgentSpeechEvaluator(provider, func(usage insights.SpeechEvalUsage) {
+		usages = append(usages, usage)
+	}, nil)
+
+	if _, err := evaluate(context.Background(), insights.SpeechEvalRequest{WAVAudio: []byte("RIFF")}); err != nil {
+		t.Fatalf("EvaluateSpeech() error = %v", err)
+	}
+	if len(usages) != 1 || usages[0].AudioMillis != 2500 || usages[0].Total() != 0 {
+		t.Errorf("usages = %+v, want the duration-only usage booked", usages)
+	}
+}
+
 func TestAgentSpeechEvaluatorNeedsAnAudioProvider(t *testing.T) {
 	if AgentSpeechEvaluator(&fakeProviderWithoutAudio{}, nil, nil) != nil {
 		t.Error("a provider without audio input must not offer the speech evaluator")
+	}
+}
+
+func newSpeechEvalResolverConfig() (*insights.InsightsConfig, *insights.ServiceConfig) {
+	cfg := &insights.InsightsConfig{
+		Providers: map[insights.ProviderType][]insights.ProviderAccount{
+			insights.ProviderGoogle: {{ID: "google-main"}},
+			insights.ProviderAzure:  {{ID: "azure-first"}, {ID: "azure-named"}},
+		},
+		Services: map[insights.ServiceType]*insights.ServiceConfig{
+			insights.ServiceTypeAIAgent: {
+				Provider: insights.ProviderGoogle,
+				ID:       "google-main",
+				Options:  map[string]interface{}{},
+			},
+		},
+	}
+	return cfg, cfg.Services[insights.ServiceTypeAIAgent]
+}
+
+func TestResolveAIAgentSpeechEvalProvider(t *testing.T) {
+	cfg, service := newSpeechEvalResolverConfig()
+	account := &cfg.Providers[insights.ProviderGoogle][0]
+
+	t.Run("unset keeps the realtime provider", func(t *testing.T) {
+		provider, gotAccount, gotService, err := resolveAIAgentSpeechEvalProvider(cfg, insights.ProviderGoogle, account, service, false)
+		if err != nil || provider != insights.ProviderGoogle || gotAccount != account || gotService != service {
+			t.Fatalf("resolved = (%q, %+v, %+v, %v), want the realtime provider", provider, gotAccount, gotService, err)
+		}
+	})
+
+	t.Run("same provider keeps the realtime account", func(t *testing.T) {
+		service.Options["speech_eval_provider"] = "google"
+		service.Options["speech_eval_account_id"] = "missing"
+		defer delete(service.Options, "speech_eval_provider")
+		defer delete(service.Options, "speech_eval_account_id")
+
+		provider, gotAccount, _, err := resolveAIAgentSpeechEvalProvider(cfg, insights.ProviderGoogle, account, service, false)
+		if err != nil || provider != insights.ProviderGoogle || gotAccount != account {
+			t.Fatalf("resolved = (%q, %+v, %v), want the realtime account", provider, gotAccount, err)
+		}
+	})
+
+	t.Run("azure selects the first account", func(t *testing.T) {
+		service.Options["speech_eval_provider"] = " AZURE "
+		provider, gotAccount, gotService, err := resolveAIAgentSpeechEvalProvider(cfg, insights.ProviderGoogle, account, service, false)
+		if err != nil || provider != insights.ProviderAzure || gotAccount.ID != "azure-first" || gotService != service {
+			t.Fatalf("resolved = (%q, %+v, %+v, %v)", provider, gotAccount, gotService, err)
+		}
+	})
+
+	t.Run("azure selects the named account", func(t *testing.T) {
+		service.Options["speech_eval_provider"] = "azure"
+		service.Options["speech_eval_account_id"] = "azure-named"
+		provider, gotAccount, _, err := resolveAIAgentSpeechEvalProvider(cfg, insights.ProviderGoogle, account, service, false)
+		if err != nil || provider != insights.ProviderAzure || gotAccount.ID != "azure-named" {
+			t.Fatalf("resolved = (%q, %+v, %v)", provider, gotAccount, err)
+		}
+	})
+
+	t.Run("missing account fails clearly", func(t *testing.T) {
+		service.Options["speech_eval_provider"] = "azure"
+		service.Options["speech_eval_account_id"] = "missing"
+		if _, _, _, err := resolveAIAgentSpeechEvalProvider(cfg, insights.ProviderGoogle, account, service, false); err == nil || !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("error = %v, want the missing account", err)
+		}
+	})
+
+	t.Run("unsupported override fails clearly", func(t *testing.T) {
+		service.Options["speech_eval_provider"] = "openai"
+		if _, _, _, err := resolveAIAgentSpeechEvalProvider(cfg, insights.ProviderGoogle, account, service, false); err == nil || !strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("error = %v, want an unsupported override refusal", err)
+		}
+	})
+}
+
+func TestResolveAIAgentSpeechEvalProviderBypassesBYOP(t *testing.T) {
+	cfg, service := newSpeechEvalResolverConfig()
+	// The host runs the same provider as the server, so the copied service
+	// options carry the platform override.
+	service.Options["speech_eval_provider"] = "azure"
+	service.Options["speech_eval_account_id"] = "azure-named"
+
+	custom := &insightsstore.AIAgentCustomProviderConfig{Provider: "google", APIKey: "room-key"}
+	customAccount, customService := buildCustomProviderConfig(cfg, custom)
+	if customService.Options["speech_eval_provider"] != "azure" {
+		t.Fatalf("precondition: the copied options must carry the override: %+v", customService.Options)
+	}
+
+	provider, gotAccount, gotService, err := resolveAIAgentSpeechEvalProvider(cfg, customService.Provider, customAccount, customService, true)
+	if err != nil || provider != insights.ProviderGoogle || gotAccount != customAccount || gotService != customService {
+		t.Fatalf("resolved = (%q, %+v, %+v, %v), want the room provider", provider, gotAccount, gotService, err)
+	}
+	if gotAccount.ID == "azure-named" || gotAccount.Credentials.APIKey != "room-key" {
+		t.Errorf("account = %+v, the platform Azure account must never serve BYOP", gotAccount)
+	}
+}
+
+func TestNewAIAgentSpeechEvalProviderDisabledBypassesResolution(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	args := &AIAgentArgs{ServiceConfig: &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "none"}}}
+	if provider, err := newAIAgentSpeechEvalProvider(args, nil, log); err != nil || provider != nil {
+		t.Fatalf("disabled provider = (%v, %v), want no provider and no resolution", provider, err)
+	}
+
+	args.ServiceConfig.Options["speech_eval_model"] = "gpt-audio-1.5"
+	realtime := &fakeSpeechEvaluatorProvider{}
+	if provider, err := newAIAgentSpeechEvalProvider(args, realtime, log); err != nil || provider != realtime {
+		t.Fatalf("default provider = (%v, %v), want the realtime provider", provider, err)
+	}
+
+	args.ServiceConfig.Options["speech_eval_provider"] = "azure"
+	if _, err := newAIAgentSpeechEvalProvider(args, realtime, log); err == nil {
+		t.Fatal("a configured override without a usable account must fail instead of falling back silently")
 	}
 }
 

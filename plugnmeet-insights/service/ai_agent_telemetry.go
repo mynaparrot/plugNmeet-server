@@ -164,9 +164,10 @@ func (a *AIAgent) recordVisionTokens(promptTokens, completionTokens uint32) {
 	a.persistTelemetry("")
 }
 
-// recordSpeechEvalUsage books the tokens one speech evaluation spent.
+// recordSpeechEvalUsage books the usage one speech evaluation spent: tokens for
+// token-priced examiners, duration for duration-priced ones.
 func (a *AIAgent) recordSpeechEvalUsage(usage insights.SpeechEvalUsage) {
-	if usage.Total() == 0 {
+	if usage.Total() == 0 && usage.AudioMillis == 0 {
 		return
 	}
 	a.stateMu.Lock()
@@ -177,6 +178,7 @@ func (a *AIAgent) recordSpeechEvalUsage(usage insights.SpeechEvalUsage) {
 	a.state.speechEvalCachedAudioInputTokens += uint64(usage.CachedAudioPromptTokens)
 	a.state.speechEvalCacheWriteInputTokens += uint64(usage.CacheWritePromptTokens)
 	a.state.speechEvalThinkingOutputTokens += uint64(usage.ThinkingCompletionTokens)
+	a.state.speechEvalAudioMillis += usage.AudioMillis
 	a.stateMu.Unlock()
 
 	a.persistTelemetry("")
@@ -401,6 +403,7 @@ func (a *AIAgent) TelemetrySnapshot(endReason string) insightsstore.AIAgentSessi
 		SpeechEvalCachedAudioInputTokens: state.speechEvalCachedAudioInputTokens,
 		SpeechEvalCacheWriteInputTokens:  state.speechEvalCacheWriteInputTokens,
 		SpeechEvalThinkingOutputTokens:   state.speechEvalThinkingOutputTokens,
+		SpeechEvalAudioMillis:            state.speechEvalAudioMillis,
 		VisionInputTokens:                state.visionInputTokens,
 		VisionOutputTokens:               state.visionOutputTokens,
 		SpeechEvaluations:                speechEvaluations,
@@ -504,6 +507,7 @@ func (a *AIAgent) seedStateFromTelemetry(t *insightsstore.AIAgentSessionTelemetr
 	state.speechEvalCachedAudioInputTokens = t.SpeechEvalCachedAudioInputTokens
 	state.speechEvalCacheWriteInputTokens = t.SpeechEvalCacheWriteInputTokens
 	state.speechEvalThinkingOutputTokens = t.SpeechEvalThinkingOutputTokens
+	state.speechEvalAudioMillis = t.SpeechEvalAudioMillis
 	state.visionInputTokens = t.VisionInputTokens
 	state.visionOutputTokens = t.VisionOutputTokens
 	state.speechEvaluations = append([]insightsstore.AISpeechEvaluationRecord(nil), t.SpeechEvaluations...)

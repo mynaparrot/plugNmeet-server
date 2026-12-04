@@ -2672,6 +2672,34 @@ func TestLearnerSpeechBuffer(t *testing.T) {
 	})
 }
 
+// A duration-priced examiner reports no tokens, but its duration is still
+// booked and carried across a session restart.
+func TestRecordSpeechEvalDurationUsage(t *testing.T) {
+	newAgent := func() *AIAgent {
+		return &AIAgent{
+			guard: NewBoundaryGuard(BoundaryConfig{}),
+			state: aiAgentRuntimeState{toolsUsed: map[string]int{}},
+		}
+	}
+
+	agent := newAgent()
+	agent.recordSpeechEvalUsage(insights.SpeechEvalUsage{AudioMillis: 2500})
+	if got := agent.TelemetrySnapshot("").SpeechEvalAudioMillis; got != 2500 {
+		t.Errorf("speech eval audio millis = %d, want 2500", got)
+	}
+
+	agent.recordSpeechEvalUsage(insights.SpeechEvalUsage{})
+	if got := agent.TelemetrySnapshot("").SpeechEvalAudioMillis; got != 2500 {
+		t.Errorf("an empty usage must not change the duration: %d", got)
+	}
+
+	restored := newAgent()
+	restored.seedStateFromTelemetry(&insightsstore.AIAgentSessionTelemetry{SpeechEvalAudioMillis: 7200})
+	if got := restored.TelemetrySnapshot("").SpeechEvalAudioMillis; got != 7200 {
+		t.Errorf("restored speech eval audio millis = %d, want 7200", got)
+	}
+}
+
 // The examiner answer is untrusted model text: it is parsed, clamped and kept
 // for the room summary.
 func TestRecordSpeechEvaluation(t *testing.T) {

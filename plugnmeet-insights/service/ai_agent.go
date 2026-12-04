@@ -18,6 +18,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 
 	"github.com/mynaparrot/plugnmeet-insights"
@@ -209,9 +210,11 @@ type aiAgentRuntimeState struct {
 	speechEvalCachedAudioInputTokens uint64
 	speechEvalCacheWriteInputTokens  uint64
 	speechEvalThinkingOutputTokens   uint64
-	visionInputTokens                uint64
-	visionOutputTokens               uint64
-	speechEvaluations                []insightsstore.AISpeechEvaluationRecord
+	// speechEvalAudioMillis is the duration billed by a duration-priced examiner.
+	speechEvalAudioMillis uint64
+	visionInputTokens     uint64
+	visionOutputTokens    uint64
+	speechEvaluations     []insightsstore.AISpeechEvaluationRecord
 }
 
 // aiAgentLoop ties one provider session to its event stream so a redial can
@@ -482,6 +485,41 @@ type aiAgentCoreArgs struct {
 	SessionOptions *insights.RealtimeSessionOptions
 }
 
+// newAIAgentSpeechEvalProvider builds the provider that serves evaluate_speech,
+// nil when the service disabled speech evaluation. The realtime provider is
+// reused unless the service selected another configured account; a room's own
+// provider never resolves a platform account.
+func newAIAgentSpeechEvalProvider(args *AIAgentArgs, realtime insights.Provider, log *logrus.Entry) (insights.Provider, error) {
+	if args == nil || args.ServiceConfig == nil || insights.SpeechEvalDisabled(args.ServiceConfig) {
+		return nil, nil
+	}
+
+	var insightsCfg *insights.InsightsConfig
+	if args.AppConf != nil {
+		insightsCfg = args.AppConf.Insights
+	}
+	providerType, account, service, err := resolveAIAgentSpeechEvalProvider(insightsCfg, args.ServiceConfig.Provider, args.ProviderAccount, args.ServiceConfig, args.CustomProvider != "")
+	if err != nil {
+		return nil, err
+	}
+	if providerType == args.ServiceConfig.Provider && account == args.ProviderAccount && service == args.ServiceConfig {
+		return realtime, nil
+	}
+
+	var rds redis.UniversalClient
+	if args.Store != nil {
+		rds = args.Store.GetRedisClient()
+	}
+	return NewProvider(&ProviderArgs{
+		Ctx:             args.Ctx,
+		ProviderType:    providerType,
+		ProviderAccount: account,
+		ServiceConfig:   service,
+		Logger:          log,
+		RDS:             rds,
+	})
+}
+
 // NewAIAgent connects a realtime provider session plus a visible LiveKit
 // participant and starts the agent's loops.
 //
@@ -559,9 +597,14 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	}
 	deps.TextDigester = KnowledgeTextDigester(provider, recordSummaryTokens)
 	// The speech evaluation tool reads the audio the agent is already buffering,
-	// so it is wired to the instance that only exists after the registry.
-	if !insights.SpeechEvalDisabled(args.ServiceConfig) {
-		deps.SpeechEvaluator = AgentSpeechEvaluator(provider,
+	// so it is wired to the instance that only exists after the registry. A
+	// disabled model bypasses the provider resolution entirely.
+	speechEvalProvider, err := newAIAgentSpeechEvalProvider(args, provider, log)
+	if err != nil {
+		return nil, fmt.Errorf("ai agent: failed to resolve the speech evaluation provider: %w", err)
+	}
+	if speechEvalProvider != nil {
+		deps.SpeechEvaluator = AgentSpeechEvaluator(speechEvalProvider,
 			func(usage insights.SpeechEvalUsage) {
 				if a := agentRef.Load(); a != nil {
 					a.recordSpeechEvalUsage(usage)

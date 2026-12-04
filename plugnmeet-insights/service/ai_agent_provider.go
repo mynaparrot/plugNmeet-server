@@ -2,6 +2,7 @@ package insightsservice
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -48,7 +49,7 @@ func AgentSpeechEvaluator(provider insights.Provider, onUsage func(insights.Spee
 	return func(ctx context.Context, req insights.SpeechEvalRequest) (string, error) {
 		answer, usage, err := evaluator.EvaluateSpeech(ctx, req)
 		// The provider bills the call even when the verdict is unusable.
-		if onUsage != nil && usage.Total() > 0 {
+		if onUsage != nil && (usage.Total() > 0 || usage.AudioMillis > 0) {
 			onUsage(usage)
 		}
 		if err != nil {
@@ -455,6 +456,35 @@ func ResolveAIAgentProvider(ctx context.Context, insightsCfg *insights.InsightsC
 	account, serviceCfg, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent)
 
 	return account, serviceCfg, false, err
+}
+
+// resolveAIAgentSpeechEvalProvider returns the account and service the speech
+// examiner runs on: the realtime provider by default, or the configured Azure
+// account when speech_eval_provider selects it. A room-provided provider always
+// keeps its own account, even when its copied options name the platform Azure.
+func resolveAIAgentSpeechEvalProvider(insightsCfg *insights.InsightsConfig, realtime insights.ProviderType, account *insights.ProviderAccount, service *insights.ServiceConfig, custom bool) (insights.ProviderType, *insights.ProviderAccount, *insights.ServiceConfig, error) {
+	if custom || service == nil {
+		return realtime, account, service, nil
+	}
+
+	override := insights.ProviderType(strings.ToLower(strings.TrimSpace(service.GetOptionsString("speech_eval_provider", ""))))
+	if override == "" || override == realtime {
+		return realtime, account, service, nil
+	}
+	if override != insights.ProviderAzure {
+		return "", nil, nil, fmt.Errorf("unsupported speech_eval_provider %q", override)
+	}
+	if insightsCfg == nil {
+		return "", nil, nil, fmt.Errorf("speech_eval_provider %q needs the insights provider configuration", override)
+	}
+
+	accountID := strings.TrimSpace(service.GetOptionsString("speech_eval_account_id", ""))
+	selected, err := insightsCfg.GetProviderAccount(insights.ProviderAzure, accountID)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("speech evaluation account: %w", err)
+	}
+
+	return insights.ProviderAzure, selected, service, nil
 }
 
 // aiAgentServiceConfig returns the server-configured ai_agent service, and nil

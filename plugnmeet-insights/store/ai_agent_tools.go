@@ -173,6 +173,8 @@ type AIAgentSessionTelemetry struct {
 	SpeechEvalCachedAudioInputTokens uint64 `json:"speech_eval_cached_audio_input_tokens,omitempty"`
 	SpeechEvalCacheWriteInputTokens  uint64 `json:"speech_eval_cache_write_input_tokens,omitempty"`
 	SpeechEvalThinkingOutputTokens   uint64 `json:"speech_eval_thinking_output_tokens,omitempty"`
+	// SpeechEvalAudioMillis is the duration a duration-priced examiner billed.
+	SpeechEvalAudioMillis uint64 `json:"speech_eval_audio_millis,omitempty"`
 
 	// Tokens the image reading spent, priced at the vision_model rate.
 	VisionInputTokens  uint64 `json:"vision_input_tokens,omitempty"`
