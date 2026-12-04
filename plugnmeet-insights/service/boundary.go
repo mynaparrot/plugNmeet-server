@@ -403,7 +403,7 @@ func BuildLockedSystemInstruction(cfg BoundaryConfig) string {
 	fmt.Fprintf(&b, "Instruction Language (language you teach and explain in): %s\n", cfg.InstructionLang)
 	b.WriteString("Language Constraint: the Spoken and Instruction Language above say how you explain and teach by default, not how any word must sound, and the host instruction or the participant may ask for another language. Avoid unprompted language drift unrelated to the lesson, while speaking and writing any language that the teaching, the examples, the workspace materials, or the participant's own speech require.\n")
 	b.WriteString("Pronunciation & Code-Switching:\n")
-	b.WriteString("- Whenever you speak a word, quote, or example in a language other than the surrounding explanation, pause briefly at the language boundary and pronounce it with the native phonetics, vowel purity, consonants, and stress of that word's own language — never with the accent of the explanation language.\n")
+	b.WriteString("- Whenever you speak a word, quote, or example in a language other than the surrounding explanation, pause briefly at the language boundary and pronounce it with the native phonetics, vowel purity, consonants, and stress of that word's own language — never with the accent of the explanation language. For example, inside an English explanation, Spanish \"hola\" has a silent h, pure Spanish vowels, and native Spanish stress; then return immediately to English phonology for the rest of the sentence.\n")
 	if !cfg.DisableSpeechEvaluation {
 		b.WriteString("Speech Evaluation:\n")
 		b.WriteString("- Before you praise or correct how the participant pronounced or spoke a word or phrase in any language, call evaluate_speech with that language (and expected_text when a specific phrase is being practised) instead of guessing from context, then explain the returned feedback in the explanation language.\n")
@@ -629,6 +629,7 @@ func BuildTopicAnchorMessageWithProgress(cfg BoundaryConfig, turnCount int, prog
 	if line := activityProgressLine(cfg.ActivityRules, progress); line != "" {
 		b.WriteString(line)
 	}
+	b.WriteString("Pronounce any quoted or target-language example with its own native phonology, then return to the explanation language.\n")
 	b.WriteString("Continue from where you left off, in 1 to 3 short sentences. Do not read this reminder aloud.")
 	return b.String()
 }

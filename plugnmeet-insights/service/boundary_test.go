@@ -187,6 +187,8 @@ func TestBuildLockedSystemInstructionSeparatesLanguagesFromPronunciation(t *test
 		"Target Language: unspecified (follow host instruction and lesson context)",
 		"Pronunciation & Code-Switching:",
 		"pronounce it with the native phonetics, vowel purity, consonants, and stress of that word's own language",
+		"Spanish \"hola\" has a silent h, pure Spanish vowels, and native Spanish stress",
+		"then return immediately to English phonology",
 		"Speech Evaluation:",
 		"call evaluate_speech with that language",
 	} {
@@ -502,6 +504,7 @@ func TestBuildTopicAnchorMessage(t *testing.T) {
 		"equivalent fractions; adding fractions",
 		"Do not answer off-topic questions",
 		"Strictly follow the activity plan and any chapter/page boundaries",
+		"Pronounce any quoted or target-language example with its own native phonology, then return to the explanation language.",
 		"Do not read this reminder aloud",
 	} {
 		if !strings.Contains(got, want) {
