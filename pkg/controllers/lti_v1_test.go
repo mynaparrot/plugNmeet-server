@@ -14,8 +14,10 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/jordic/lti"
+	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/mynaparrot/plugnmeet-server/pkg/models"
+	dbservice "github.com/mynaparrot/plugnmeet-server/pkg/services/db"
 	"github.com/sirupsen/logrus"
 )
 
@@ -173,6 +175,94 @@ func TestLtiLandingErrorResponseClassification(t *testing.T) {
 				t.Fatalf("msg %q repeats the raw error", msg)
 			}
 		})
+	}
+}
+
+// newLTIRecordingFetchApp mounts the recording fetch handler with the room id
+// the auth middleware would put into the locals.
+func newLTIRecordingFetchApp(ds *dbservice.DatabaseService) *fiber.App {
+	logger := logrus.New()
+	logger.SetLevel(logrus.PanicLevel)
+
+	lc := &LtiV1Controller{
+		RecordingModel: models.NewRecordingModel(models.RecordingModelArgs{Ds: ds, Logger: logger}),
+		logger:         logrus.NewEntry(logger),
+	}
+
+	app := fiber.New()
+	app.Post("/recording/fetch", func(c fiber.Ctx) error {
+		c.Locals(ctxKeyRoomID, "room-1")
+		return c.Next()
+	}, lc.HandleLTIV1FetchRecordings)
+	return app
+}
+
+func postLTIRecordingFetch(t *testing.T, app *fiber.App) *http.Response {
+	t.Helper()
+
+	req := httptest.NewRequest(http.MethodPost, "/recording/fetch", strings.NewReader("{}"))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	return resp
+}
+
+// TestHandleLTIV1FetchRecordingsWithoutRows pins the LTI consumer contract:
+// zero rows is a normal success with an empty recordings list, not a 404.
+func TestHandleLTIV1FetchRecordingsWithoutRows(t *testing.T) {
+	ds, _ := newEmptyListTestDb(t, "recordings")
+
+	resp := postLTIRecordingFetch(t, newLTIRecordingFetchApp(ds))
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read body: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusOK {
+		t.Fatalf("status = %d (%s), want %d", resp.StatusCode, string(raw), fiber.StatusOK)
+	}
+
+	res := struct {
+		Status bool                             `json:"status"`
+		Msg    string                           `json:"msg"`
+		Result *plugnmeet.FetchRecordingsResult `json:"result"`
+	}{}
+	if err = json.Unmarshal(raw, &res); err != nil {
+		t.Fatalf("body %q is not a JSON response: %v", string(raw), err)
+	}
+	if !res.Status || res.Msg != config.MsgIntegratorSuccess {
+		t.Fatalf("body = %q, want a successful integrator answer", string(raw))
+	}
+	if res.Result == nil || res.Result.GetTotalRecordings() != 0 || len(res.Result.GetRecordingsList()) != 0 {
+		t.Fatalf("result = %v, want an empty recordings list", res.Result)
+	}
+	if strings.Contains(string(raw), `"recordings_list":null`) {
+		t.Fatalf("body %q sends a null recordings list", string(raw))
+	}
+}
+
+// TestHandleLTIV1FetchRecordingsKeepsDatabaseErrors proves that a real database
+// failure is still answered as a server error.
+func TestHandleLTIV1FetchRecordingsKeepsDatabaseErrors(t *testing.T) {
+	ds, gdb := newEmptyListTestDb(t, "recordings")
+	app := newLTIRecordingFetchApp(ds)
+	closeEmptyListTestDb(t, gdb)
+
+	resp := postLTIRecordingFetch(t, app)
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read body: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusInternalServerError {
+		t.Fatalf("status = %d (%s), want %d", resp.StatusCode, string(raw), fiber.StatusInternalServerError)
+	}
+	if got := ltiErrorMsg(t, string(raw)); got != config.MsgLTIRecordingsFetchFailed {
+		t.Fatalf("msg = %q, want %q", got, config.MsgLTIRecordingsFetchFailed)
 	}
 }
 

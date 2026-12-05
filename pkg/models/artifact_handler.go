@@ -31,16 +31,13 @@ func (m *ArtifactModel) FetchArtifacts(req *plugnmeet.FetchArtifactsReq) (*plugn
 	if err != nil {
 		return nil, err
 	}
-	if total == 0 {
-		return nil, config.NotFoundErr
-	}
-
 	result := &plugnmeet.FetchArtifactsResult{
 		TotalArtifacts: total,
 		From:           req.From,
 		Limit:          req.Limit,
 		OrderBy:        req.OrderBy,
 		Type:           req.Type,
+		ArtifactsList:  make([]*plugnmeet.ArtifactInfo, 0, len(dbArtifacts)),
 	}
 
 	for _, dbArtifact := range dbArtifacts {

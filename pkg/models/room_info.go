@@ -185,7 +185,9 @@ func (m *RoomModel) GetActiveRoomsInfo(userCtx context.Context) (bool, string, p
 		return false, config.ErrRoomUnexpectedError.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, nil
 	}
 	if roomsInfo == nil || len(roomsInfo) == 0 {
-		return false, config.ErrNoActiveRoomFound.Error(), plugnmeet.StatusCode_NOT_FOUND, nil
+		// no active room is an empty collection, not a failure; the nil slice
+		// keeps the BBB getMeetings "noMeetings" branch working
+		return true, config.MsgSuccess, plugnmeet.StatusCode_SUCCESS, nil
 	}
 	rooms := make([]*plugnmeet.ActiveRoomWithParticipant, 0, len(roomsInfo))
 	children := make([]childRoom, 0)
@@ -251,10 +253,6 @@ func (m *RoomModel) FetchPastRooms(userCtx context.Context, r *plugnmeet.FetchPa
 		m.logger.WithError(err).Errorln("failed to fetch past rooms from db")
 		return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, nil, config.ErrRoomUnexpectedError
 	}
-	if total == 0 {
-		return plugnmeet.StatusCode_NOT_FOUND, nil, config.ErrNoRoomFound
-	}
-
 	list := make([]*plugnmeet.PastRoomInfo, 0, len(rooms))
 
 	for _, rr := range rooms {

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -9,6 +10,8 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/mynaparrot/plugnmeet-protocol/bbbapiwrapper"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/mynaparrot/plugnmeet-server/pkg/models"
+	"github.com/sirupsen/logrus"
 )
 
 func newBBBChecksumApp(apiKey, secret string) *fiber.App {
@@ -19,6 +22,38 @@ func newBBBChecksumApp(apiKey, secret string) *fiber.App {
 		return c.SendString("OK")
 	})
 	return app
+}
+
+// TestBBBGetMeetingsWithoutActiveRooms proves that the empty-list success of
+// the room model still lets BBB answer noMeetings instead of an empty list.
+func TestBBBGetMeetingsWithoutActiveRooms(t *testing.T) {
+	ds, _ := newEmptyListTestDb(t, "room_info")
+	logger := logrus.New()
+	logger.SetLevel(logrus.PanicLevel)
+
+	bc := &BBBController{RoomModel: models.NewRoomModel(models.RoomModelArgs{Ds: ds, Logger: logger})}
+	app := fiber.New()
+	app.Get("/api/getMeetings", bc.HandleBBBGetMeetings)
+
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/getMeetings", nil))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read body: %v", err)
+	}
+	body := string(raw)
+	for _, want := range []string{"<returncode>SUCCESS</returncode>", "noMeetings", "no meetings were found on this server"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body %q does not contain %q", body, want)
+		}
+	}
+	if strings.Contains(body, "<meetingsInfo>") {
+		t.Fatalf("body %q reports a meetings list, want the noMeetings answer", body)
+	}
 }
 
 func TestBBBVerifyApiRequest(t *testing.T) {

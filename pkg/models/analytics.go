@@ -243,7 +243,7 @@ func (m *AnalyticsModel) FetchAnalytics(r *plugnmeet.FetchAnalyticsReq) (*plugnm
 		return nil, err
 	}
 
-	var analytics []*plugnmeet.AnalyticsInfo
+	analytics := make([]*plugnmeet.AnalyticsInfo, 0, len(artifacts.ArtifactsList))
 	for _, v := range artifacts.ArtifactsList {
 		if v.Metadata == nil || v.Metadata.FileInfo == nil {
 			continue
