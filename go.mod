@@ -17,7 +17,7 @@ require (
 	github.com/jordic/lti v0.0.0-20160211051708-2c756eacbab9
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
-	github.com/mynaparrot/plugnmeet-insights v0.0.0
+	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261205180457-8986d0ad78c9
 	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261203222047-fbd508963281
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats.go v1.56.0
@@ -150,5 +150,3 @@ require (
 	gorm.io/plugin/dbresolver v1.6.2 // indirect
 	mvdan.cc/sh/v3 v3.15.0 // indirect
 )
-
-replace github.com/mynaparrot/plugnmeet-insights => ./plugnmeet-insights
