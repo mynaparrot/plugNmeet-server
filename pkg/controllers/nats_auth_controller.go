@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/mynaparrot/plugnmeet-server/pkg/models"
@@ -167,6 +168,28 @@ func (s *NatsAuthController) setPermissionForClient(data *plugnmeet.PlugNmeetTok
 	}
 	if status == natsservice.UserStatusRemoved || status == "" {
 		return config.ErrAuthUserNotActive
+	}
+
+	// A user whose leave grace period expired releases the slot and has to pass the max_participants check again,
+	// atomically with the status change.
+	if status == natsservice.UserStatusOffline {
+		rInfo, roomMeta, rErr := s.natsService.GetRoomInfoWithMetadata(roomId)
+		if rErr != nil {
+			s.logUserFailure(roomId, userId, "failed to fetch room info", rErr)
+			return config.ErrAuthUnexpected
+		}
+		if rInfo != nil && rInfo.MaxParticipants > 0 && !insightsservice.IsOpenPerUserAISessionParent(roomMeta) {
+			err = s.natsService.AdmitParticipant(roomId, userId, rInfo.MaxParticipants, func() error {
+				return s.natsService.UpdateUserStatus(roomId, userId, natsservice.UserStatusAdded)
+			})
+			if errors.Is(err, config.ErrAuthMaxParticipants) {
+				return config.ErrAuthMaxParticipants
+			}
+			if err != nil {
+				s.logUserFailure(roomId, userId, "failed to admit user", err)
+				return config.ErrAuthUnexpected
+			}
+		}
 	}
 
 	meta, err := s.natsService.UnmarshalUserMetadata(userInfo.Metadata)

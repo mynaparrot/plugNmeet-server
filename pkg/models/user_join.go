@@ -196,12 +196,31 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 				})
 				m.waitForUserToBeOffline(ctx, perUserRoomId, g.GetUserInfo().GetUserId(), log)
 			}
+
+			// the per-user room has its own limits, not the parent lobby's
+			rInfo, meta, err = m.natsService.GetRoomInfoWithMetadata(perUserRoomId)
+			if err != nil || rInfo == nil {
+				log.WithError(err).Errorln("failed to get per-user room info")
+				return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
+			}
 		}
 	}
 
-	// Step 10: Add the user's information to the NATS key-value store for the room.
-	err = m.natsService.AddUser(g.RoomId, g.UserInfo.UserId, g.UserInfo.Name, g.UserInfo.IsAdmin, g.UserInfo.UserMetadata.IsPresenter, g.UserInfo.UserMetadata, g.UserInfo.ClientType)
+	// the lobby of an open per-user AI session is limited by its session slots instead
+	var maxParticipants uint64
+	if rInfo.MaxParticipants > 0 && !insightsservice.IsOpenPerUserAISessionParent(meta) {
+		maxParticipants = rInfo.MaxParticipants
+	}
+
+	// Step 10: Add the user's information to the NATS key-value store for the room,
+	// atomically with the max_participants check so two joins cannot oversubscribe it.
+	err = m.natsService.AdmitParticipant(g.RoomId, g.UserInfo.UserId, maxParticipants, func() error {
+		return m.natsService.AddUser(g.RoomId, g.UserInfo.UserId, g.UserInfo.Name, g.UserInfo.IsAdmin, g.UserInfo.UserMetadata.IsPresenter, g.UserInfo.UserMetadata, g.UserInfo.ClientType)
+	})
 	if err != nil {
+		if errors.Is(err, config.ErrAuthMaxParticipants) {
+			return plugnmeet.StatusCode_CONFLICT, "", config.ErrAuthMaxParticipants
+		}
 		log.WithError(err).Errorln("failed to add user to nats")
 		return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
 	}

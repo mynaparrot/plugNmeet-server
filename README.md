@@ -2,7 +2,7 @@
 
 **The open-source, self-hosted video conferencing software. Scalable, customizable, and with a powerful AI Meeting Agent.**
 
-Plug-N-Meet is built on **Go** for the server and [LiveKit](https://github.com/livekit/livekit-server) for the high-performance WebRTC media layer, and it ships with a native, multimodal **AI Agent** and **Classroom AI Co-Pilot** — not a bolt-on plugin. The agent can speak and listen in real time, draw on the collaborative whiteboard, see participants' work, write shared notes, launch quizzes, and connect to external **MCP (Model Context Protocol)** servers for web knowledge and tool use. The result is a feature-rich, self-hosted conferencing platform you can integrate into any existing website, application, or system.
+Plug-N-Meet is built on **Go** for the server and [LiveKit](https://github.com/livekit/livekit-server) for the high-performance WebRTC media layer, and it ships with a native, multimodal **AI Agent** and **Moderator AI Co-Pilot** — not a bolt-on plugin. The agent can speak and listen in real time, draw on the collaborative whiteboard, see participants' whiteboard and notepad work, write shared notes, launch quizzes, and connect to external **MCP (Model Context Protocol)** servers for web knowledge and tool use. The result is a feature-rich, self-hosted conferencing platform you can integrate into any existing website, application, or system.
 
 Have questions or ideas? [Join our developer community on Discord](https://discord.gg/2X2ZaCHu4C) to connect with the team and discuss your suggestions.
 
@@ -98,4 +98,4 @@ Please follow [this article](https://www.plugnmeet.org/docs/developer-guide/setu
 ## Contributing
 
 We welcome your suggestions for improving plugNmeet!
-Let's chat [on Discord](https://discord.gg/2X2ZaCHu4C) to discuss your suggestions and/or PRs. 
+Let's chat [on Discord](https://discord.gg/2X2ZaCHu4C) to discuss your suggestions and/or PRs.

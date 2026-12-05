@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
@@ -222,25 +221,12 @@ func (ac *AuthController) HandleVerifyToken(c fiber.Ctx) error {
 		return ac.sendVerifyTokenError(c, config.ErrAuthUserBlocked, plugnmeet.StatusCode_USER_BLOCKED)
 	}
 
-	rr, rInfo, meta := ac.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{
+	rr, _, meta := ac.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{
 		RoomId: roomId,
 	})
 
 	if !rr.GetIsActive() {
 		return ac.sendVerifyTokenError(c, config.ErrAuthRoomNotActive, plugnmeet.StatusCode_ROOM_NOT_ACTIVE)
-	}
-
-	// rInfo and meta are guaranteed to be non-nil if IsActive is true. The lobby of an open per-user AI session
-	// is limited by its free session slots instead, participants wait there for one to open up.
-	if rInfo.MaxParticipants > 0 && !insightsservice.IsOpenPerUserAISessionParent(meta) {
-		onlineUsers, err := ac.NatsService.GetOnlineUsersId(roomId)
-		if err != nil {
-			ac.logAuthFailure(roomId, requestedUserId, "failed to fetch online users", err)
-			return ac.sendVerifyTokenError(c, config.ErrAuthUnexpected, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
-		}
-		if int64(len(onlineUsers)) >= int64(rInfo.MaxParticipants) {
-			return ac.sendVerifyTokenError(c, config.ErrAuthMaxParticipants, plugnmeet.StatusCode_CONFLICT)
-		}
 	}
 
 	enabledSelfInsertEncryptionKey := false

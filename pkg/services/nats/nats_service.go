@@ -2,6 +2,7 @@ package natsservice
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,6 +48,10 @@ type NatsService struct {
 	js         jetstream.JetStream
 	cs         *NatsCacheService
 	logger     *logrus.Entry
+
+	// roomAdmissionLocks serializes participant admission per room (striped by roomId hash) so the max_participants check
+	// and the reservation are atomic within this process. Zero-value ready, nothing to release.
+	roomAdmissionLocks [64]sync.Mutex
 }
 
 var (
