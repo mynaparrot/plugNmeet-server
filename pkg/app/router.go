@@ -5,6 +5,7 @@ import (
 	"io"
 	"path"
 	"runtime"
+	"strings"
 
 	"github.com/goccy/go-json"
 	"github.com/gofiber/fiber/v3"
@@ -62,14 +63,18 @@ func NewRouter(appConfig *config.AppConfig, ctrl ApplicationControllers, ll *log
 		File: path.Join(assets, "imgs", "favicon.ico"),
 	}))
 
-	app.Use(logger.New(logger.Config{
-		Done: func(c fiber.Ctx, logString []byte) {
-			ll.Debugln(string(logString))
-		},
-		Format:      "| ${status} | ${latency} | ${ip} | ${method} | ${path} | ${error}",
-		ForceColors: true,
-		Stream:      io.Discard,
-	}))
+	lc := logger.New()
+	if appConfig.Client.Debug {
+		lc = logger.New(logger.Config{
+			Done: func(c fiber.Ctx, logString []byte) {
+				ll.Debugln(string(logString))
+			},
+			Format:      "| ${status} | ${latency} | ${ip} | ${method} | ${path} | ${error}",
+			ForceColors: true,
+			Stream:      io.Discard,
+		})
+	}
+	app.Use(lc)
 
 	prometheusConf := appConfig.Client.PrometheusConf
 	if prometheusConf.Enable {
@@ -120,6 +125,10 @@ func (r *Router) registerBaseRoutes() {
 		return c.Render("index", nil)
 	})
 	r.fiberApp.Add([]string{"GET", "HEAD"}, "/login*", func(c fiber.Ctx) error {
+		// the path picks the template: /login-agent* is the AI agent launcher
+		if strings.HasPrefix(c.Path(), "/login-agent") {
+			return c.Render("login-agent", nil)
+		}
 		return c.Render("login", nil)
 	})
 	r.fiberApp.Post("/webhook", r.ctrl.WebhookController.HandleWebhook)
@@ -163,6 +172,7 @@ func (r *Router) registerAuthRoutes() {
 	room.Post("/getActiveRoomInfo", r.ctrl.RoomController.HandleGetActiveRoomInfo)
 	room.Post("/getActiveRoomsInfo", r.ctrl.RoomController.HandleGetActiveRoomsInfo)
 	room.Post("/endRoom", r.ctrl.RoomController.HandleEndRoom)
+	room.Post("/endInsightsServices", r.ctrl.RoomController.HandleEndRoomInsightsServices)
 	room.Post("/fetchPastRooms", r.ctrl.RoomController.HandleFetchPastRooms)
 	room.Post("/broadcastToRoom", r.ctrl.RoomController.HandleBroadcastToRoom)
 	room.Post("/uploadWhiteboardFile", r.ctrl.FileController.HandleUploadWhiteboardFile)
@@ -271,6 +281,17 @@ func (r *Router) registerAPIRoutes() {
 
 	// insights AI routers
 	r.registerInsightsRegisterAPIRoutes(api)
+
+	// AI agent (virtual teacher) controls
+	aiAgent := api.Group("/aiAgent")
+	aiAgent.Post("/start", r.ctrl.AIAgentController.HandleStart)
+	aiAgent.Post("/stop", r.ctrl.AIAgentController.HandleStop)
+	aiAgent.Get("/status", r.ctrl.AIAgentController.HandleStatus)
+	aiAgent.Post("/status", r.ctrl.AIAgentController.HandleStatus)
+	aiAgent.Post("/sendContext", r.ctrl.AIAgentController.HandleSendContext)
+	aiAgent.Post("/pause", r.ctrl.AIAgentController.HandlePause)
+	aiAgent.Post("/resume", r.ctrl.AIAgentController.HandleResume)
+	aiAgent.Post("/redelegate", r.ctrl.AIAgentController.HandleRedelegate)
 
 	// for resumable.js need both GET and POST  methods.
 	// https://github.com/23/resumable.js#how-do-i-set-it-up-with-my-server

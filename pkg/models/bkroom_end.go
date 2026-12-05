@@ -7,7 +7,12 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
 )
+
+// parentRoomPostBreakoutEmptyTimeout is the grace period (5 minutes) the parent
+// room gets for its empty timeout whenever a child breakout room ends.
+const parentRoomPostBreakoutEmptyTimeout uint64 = 300
 
 func (m *BreakoutRoomModel) EndBreakoutRoom(ctx context.Context, r *plugnmeet.EndBreakoutRoomReq) error {
 	log := m.logger.WithFields(logrus.Fields{
@@ -71,18 +76,28 @@ func (m *BreakoutRoomModel) proceedToEndBkRoom(ctx context.Context, bkRoomId, pa
 		roomLog.WithError(err).Error("Failed to delete breakout room from nats")
 	}
 
-	m.onAfterBkRoomEnded(parentRoomId, bkRoomId, roomLog)
+	m.onAfterBkRoomEnded(ctx, parentRoomId, bkRoomId, roomLog)
 }
 
-func (m *BreakoutRoomModel) onAfterBkRoomEnded(parentRoomId, bkRoomId string, log *logrus.Entry) {
+func (m *BreakoutRoomModel) onAfterBkRoomEnded(ctx context.Context, parentRoomId, bkRoomId string, log *logrus.Entry) {
 	log = log.WithField("method", "onAfterBkRoomEnded")
 	log.Info("Performing post-end tasks for breakout room")
+
+	// a participant waiting for an AI session slot may take the freed one right
+	// away, which keeps the parent's breakout room feature active
+	m.TryAdmitWaitingAISessionUsers(ctx, parentRoomId)
 
 	if c, err := m.rs.CountBreakoutRooms(parentRoomId); err == nil && c == 0 {
 		log.Info("Last breakout room ended, cleaning up parent room metadata")
 		// no room left so, delete breakoutRoomKey key for this room
 		_ = m.rs.DeleteAllBreakoutRoomsByParentRoomId(parentRoomId)
 		_ = m.updateParentRoomMetadata(parentRoomId, log)
+	}
+	// A session has ended in the parent room, so give it a short grace period instead of the timeout it was created with.
+	// This is done for every ended child room, also when pre-created but unused rooms keep the count above
+	// zero: as long as somebody is still online in the parent or in any child room, the parent must not be closed as empty.
+	if err := m.natsService.RefreshRoomEmptyTimeout(parentRoomId, parentRoomPostBreakoutEmptyTimeout); err != nil {
+		log.WithError(err).Warn("failed to refresh parent room empty timeout")
 	}
 	// notify to the room for updating list
 	if err := m.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_BREAKOUT_ROOM_ENDED, parentRoomId, bkRoomId, nil); err != nil {
@@ -137,14 +152,14 @@ func (m *BreakoutRoomModel) PostTaskAfterRoomEndWebhook(ctx context.Context, roo
 	if meta.IsBreakoutRoom {
 		// the metadata reference is "<parent roomId>:<parent table id>"; the
 		// plain room id is required as the Redis hash key.
-		parentRoomId, _, perr := ParseBreakoutParentRoomRef(meta.ParentRoomId)
+		parentRoomId, _, perr := helpers.ParseBreakoutParentRoomRef(meta.ParentRoomId)
 		if perr != nil {
 			log.WithError(perr).Error("Failed to parse parent room reference, skipping breakout room cleanup")
 			return perr
 		}
 		log.Info("Breakout room ended, cleaning up its records")
 		_ = m.rs.DeleteBreakoutRoom(parentRoomId, roomId)
-		m.onAfterBkRoomEnded(parentRoomId, roomId, log)
+		m.onAfterBkRoomEnded(ctx, parentRoomId, roomId, log)
 	} else {
 		log.Info("Parent room ended, ending all associated breakout rooms")
 		if err = m.EndAllBreakoutRoomsByParentRoomId(ctx, roomId); err != nil {

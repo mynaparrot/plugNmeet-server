@@ -3,9 +3,9 @@ package models
 import (
 	"encoding/json"
 
+	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
 )
 
 // CheckInsightsPendingSummarizeJobs checks the status of pending summarization jobs.

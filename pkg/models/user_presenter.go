@@ -3,6 +3,7 @@ package models
 import (
 	"fmt"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
@@ -47,6 +48,23 @@ func (m *UserModel) SwitchPresenter(r *plugnmeet.SwitchPresenterReq) (plugnmeet.
 	})
 	log.Infoln("Request to switch presenter received")
 
+	rInfo, meta, err := m.natsService.GetRoomInfoWithMetadata(r.GetRoomId())
+	if err != nil {
+		log.WithError(err).Errorln("failed to get room info with metadata")
+		return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, config.ErrUserUnexpectedError
+	}
+
+	if rInfo == nil || meta == nil {
+		log.Warnln("did not find correct room info")
+		return plugnmeet.StatusCode_ROOM_NOT_FOUND, config.ErrUserRoomInfoNotFound
+	}
+
+	// In a 1-on-1 agent room only the agent itself may take the presenter role.
+	if insightsservice.IsOneOnOneAIAgentRoom(meta) && !isInternalAgentPromotion(r) {
+		log.Error("The room is on the AI agent")
+		return plugnmeet.StatusCode_PERMISSION_DENIED, config.ErrAIAgentWorkspaceControlled
+	}
+
 	var newPresenterId, oldPresenterId string
 
 	if r.Task == plugnmeet.SwitchPresenterTask_PROMOTE {
@@ -83,6 +101,13 @@ func (m *UserModel) SwitchPresenter(r *plugnmeet.SwitchPresenterReq) (plugnmeet.
 
 	log.Info("Presenter switch process completed successfully")
 	return plugnmeet.StatusCode_SUCCESS, nil
+}
+
+// isInternalAgentPromotion reports whether an internal identity (the AI agent or
+// one of its workers) promotes itself, which AcquirePresenterForAgent relies on
+// inside a 1-on-1 agent room.
+func isInternalAgentPromotion(r *plugnmeet.SwitchPresenterReq) bool {
+	return r.GetTask() == plugnmeet.SwitchPresenterTask_PROMOTE && config.IsUserIdInternal(r.GetUserId())
 }
 
 // FindCurrentPresenter check all the online users to find the current presenter

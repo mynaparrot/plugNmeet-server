@@ -1,6 +1,10 @@
 package config
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/mynaparrot/plugnmeet-insights"
+)
 
 // This file holds every client-facing API message. Their values are i18n keys
 // that the client resolves via t(), never raw operational error text. Models log
@@ -116,6 +120,7 @@ var (
 	ErrBkRoomUserNotOnline               = errors.New("breakout-room.notifications.user-not-online")
 	ErrBkRoomUserAlreadyInMain           = errors.New("breakout-room.notifications.user-already-in-main")
 	ErrBkRoomUserAlreadyInRoom           = errors.New("breakout-room.notifications.user-already-in-room")
+	ErrBkRoomReturnToMainRoomNotAllowed  = errors.New("breakout-room.notifications.return-to-main-room-not-allowed")
 )
 
 // Auth errors of the browser facing endpoints are returned to clients (HTTP body
@@ -139,6 +144,18 @@ var (
 	ErrAuthMaxParticipants  = errors.New("notifications.max-num-participates-exceeded")
 )
 
+// ErrAuthS2S* are the API-KEY/HASH-SIGNATURE failures of the server-to-server
+// /auth endpoints. Their keys are only used to identify the failure; an
+// integrator receives the curated English text that auth_error_msgs.go maps to
+// them, so these keys never reach a browser locale.
+var (
+	ErrAuthS2SApiKeyMissing       = errors.New("auth.errors.api-key-missing")
+	ErrAuthS2SApiKeyInvalid       = errors.New("auth.errors.api-key-invalid")
+	ErrAuthS2SSignatureMissing    = errors.New("auth.errors.signature-missing")
+	ErrAuthS2SSignatureInvalid    = errors.New("auth.errors.signature-invalid")
+	ErrAuthS2SRoomIdHeaderMissing = errors.New("auth.errors.room-id-header-missing")
+)
+
 // File errors are returned to browser clients; their values are i18n keys the
 // client resolves via t(), never raw operational error text. Models log
 // operational errors and return ErrFileUnexpected for them.
@@ -150,11 +167,17 @@ var (
 	ErrFileChunksNotFound = errors.New("file.errors.chunks-not-found")
 	ErrFileUploadFailed   = errors.New("file.errors.upload-failed")
 	ErrFileMergeFailed    = errors.New("file.errors.merge-failed")
-	ErrFilePathRequired   = errors.New("file.errors.file-path-required")
-	ErrFileInvalidPath    = errors.New("file.errors.invalid-path")
-	ErrFilePathNotFound   = errors.New("file.errors.not-found")
-	ErrFileOnlyPresenter  = errors.New("file.errors.only-presenter")
-	ErrFileUnexpected     = errors.New("file.errors.unexpected")
+	// ErrFileUploadInProgress, ErrFileInvalidDocumentLink and ErrFileConversionFailed
+	// are the whiteboard upload failures of the /auth file endpoint; auth_error_msgs.go
+	// maps them to curated English text for the integrator.
+	ErrFileUploadInProgress    = errors.New("file.errors.upload-in-progress")
+	ErrFileInvalidDocumentLink = errors.New("file.errors.invalid-document-link")
+	ErrFileConversionFailed    = errors.New("file.errors.conversion-failed")
+	ErrFilePathRequired        = errors.New("file.errors.file-path-required")
+	ErrFileInvalidPath         = errors.New("file.errors.invalid-path")
+	ErrFilePathNotFound        = errors.New("file.errors.not-found")
+	ErrFileOnlyPresenter       = errors.New("file.errors.only-presenter")
+	ErrFileUnexpected          = errors.New("file.errors.unexpected")
 )
 
 // Recording errors are returned to browser clients by the /api recording and
@@ -173,7 +196,75 @@ var (
 	ErrRecordingNotRunning         = errors.New("notifications.recording-not-running")
 	ErrRecordingRtmpAlreadyRunning = errors.New("notifications.rtmp-already-running")
 	ErrRecordingRtmpNotRunning     = errors.New("notifications.rtmp-not-running")
+	// ErrRecordingFetchFailed and friends are the /auth recording endpoint failures;
+	// auth_error_msgs.go maps them to curated English text for the integrator.
+	ErrRecordingFetchFailed         = errors.New("recording.errors.fetch-failed")
+	ErrRecordingUpdateFailed        = errors.New("recording.errors.update-failed")
+	ErrRecordingDeleteFailed        = errors.New("recording.errors.delete-failed")
+	ErrRecordingMergeFailed         = errors.New("recording.errors.merge-failed")
+	ErrRecordingDownloadTokenFailed = errors.New("recording.errors.download-token-failed")
+	// a merge that is already running for the room, or a merge of fewer than
+	// two recordings
+	ErrRecordingMergeInProgress    = errors.New("recording.errors.merge-in-progress")
+	ErrRecordingMergeMinRecordings = errors.New("recording.errors.merge-min-recordings")
+	// the tenant limits of the cloud edition, which answers the /api recording
+	// endpoints with them. They are catalogued here so every client locale key
+	// has a single source.
+	ErrRecordingMaxTaskExceeded    = errors.New("recording.errors.max-recorder-limit-reached")
+	ErrRecordingMaxStorageExceeded = errors.New("recording.errors.max-storage-capacity-exceeded")
 )
+
+// AI agent errors are returned to clients by the /api/aiAgent endpoints; their
+// values are i18n keys the client resolves via t(), never operational error text.
+// The insights service raises them, so they are aliased here to keep both
+// errors.Is checks against the very same value.
+var (
+	ErrAIAgentOnlyAdmin                = insights.ErrAIAgentOnlyAdmin
+	ErrAIAgentNotAllowed               = insights.ErrAIAgentNotAllowed
+	ErrAIAgentNotRunning               = insights.ErrAIAgentNotRunning
+	ErrAIAgentInvalidRequest           = insights.ErrAIAgentInvalidRequest
+	ErrAIAgentE2EEUnsupported          = insights.ErrAIAgentE2EEUnsupported
+	ErrAIAgentProviderMissing          = insights.ErrAIAgentProviderMissing
+	ErrAIAgentPromptRequired           = insights.ErrAIAgentPromptRequired
+	ErrAIAgentTopicRequired            = insights.ErrAIAgentTopicRequired
+	ErrAIAgentNoDelegate               = insights.ErrAIAgentNoDelegate
+	ErrAIAgentGeneric                  = insights.ErrAIAgentGeneric
+	ErrAIAgentInvalidMCPServer         = insights.ErrAIAgentInvalidMCPServer
+	ErrAIAgentMaxConcurrentSessions    = insights.ErrAIAgentMaxConcurrentSessions
+	ErrAIAgentDirectSessionUsers       = insights.ErrAIAgentDirectSessionUsers
+	ErrAIAgentBreakoutOneUser          = insights.ErrAIAgentBreakoutOneUser
+	ErrAIAgentUserNotAllowed           = insights.ErrAIAgentUserNotAllowed
+	ErrAIAgentSessionsFull             = insights.ErrAIAgentSessionsFull
+	ErrAIAgentAllowedUsersRequired     = insights.ErrAIAgentAllowedUsersRequired
+	ErrAIAgentAutoGenUserIdUnsupported = insights.ErrAIAgentAutoGenUserIdUnsupported
+	ErrAIAgentWorkspaceControlled      = insights.ErrAIAgentWorkspaceControlled
+)
+
+// Artifact and analytics errors are returned by the /auth artifact and analytics
+// endpoints; their values are i18n keys that auth_error_msgs.go maps to curated
+// English text for the integrator.
+var (
+	ErrArtifactInvalidRequest      = errors.New("artifact.errors.invalid-request")
+	ErrArtifactNotFound            = errors.New("artifact.errors.not-found")
+	ErrArtifactFetchFailed         = errors.New("artifact.errors.fetch-failed")
+	ErrArtifactDeleteFailed        = errors.New("artifact.errors.delete-failed")
+	ErrArtifactDownloadTokenFailed = errors.New("artifact.errors.download-token-failed")
+	// artifact types which can be listed but neither downloaded nor deleted
+	ErrArtifactNotDownloadable    = errors.New("artifact.errors.not-downloadable")
+	ErrArtifactNoDownloadableFile = errors.New("artifact.errors.no-downloadable-file")
+	ErrArtifactDeleteNotAllowed   = errors.New("artifact.errors.delete-not-allowed")
+	ErrAnalyticsFetchFailed       = errors.New("analytics.errors.fetch-failed")
+	// the remaining analytics keys are the /auth analytics failures of the cloud
+	// edition, catalogued here for the same reason
+	ErrAnalyticsInvalidRequest      = errors.New("analytics.errors.invalid-request")
+	ErrAnalyticsNotFound            = errors.New("analytics.errors.not-found")
+	ErrAnalyticsDeleteFailed        = errors.New("analytics.errors.delete-failed")
+	ErrAnalyticsDownloadTokenFailed = errors.New("analytics.errors.download-token-failed")
+)
+
+// ErrIngressNotAllowed is the /api/ingress/create refusal of the cloud edition
+// for a tenant without an ingress capacity.
+var ErrIngressNotAllowed = errors.New("ingress.errors.not-allowed")
 
 // MsgSuccess is the generic success message of the response envelopes. It is an
 // i18n key the client resolves via t(), never English text.

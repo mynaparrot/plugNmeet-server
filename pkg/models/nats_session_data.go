@@ -4,6 +4,7 @@ import (
 	"sort"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -112,7 +113,7 @@ func (m *NatsModel) canSeedSessionDataTo(parentRoomId, targetRoomId, userId stri
 
 	// metadata stores "<parent roomId>:<parent table id>"; compare only the
 	// plain parent room id against the room the message arrived on.
-	targetParentRoomId, _, pErr := ParseBreakoutParentRoomRef(meta.GetParentRoomId())
+	targetParentRoomId, _, pErr := helpers.ParseBreakoutParentRoomRef(meta.GetParentRoomId())
 	if pErr != nil || targetParentRoomId != parentRoomId {
 		m.logger.Warnf("rejected session data seeding to room %s from user %s; not a breakout room of %s", targetRoomId, userId, parentRoomId)
 		return false
@@ -144,10 +145,13 @@ func (m *NatsModel) parseAndAuthorizeSessionData(roomId, userId string, req *plu
 				authorized = true
 			}
 		}
+		// The AI agent delegate saves on the agent's behalf while it presents.
+		authorized = authorized || m.isAIAgentDelegate(roomId, userId)
 	case plugnmeet.SessionDataType_SESSION_DATA_TYPE_NOTEPAD:
 		if userInfo, err := m.natsService.GetUserInfo(roomId, userId); err == nil && userInfo != nil {
 			authorized = userInfo.GetIsPresenter() || userInfo.GetIsAdmin() || isFetch
 		}
+		authorized = authorized || m.isAIAgentDelegate(roomId, userId)
 	default:
 		m.logger.Warnf("invalid session data type from user %s", userId)
 		return header, plugnmeet.SessionDataType_SESSION_DATA_TYPE_UNSPECIFIED, false
@@ -214,4 +218,13 @@ func (m *NatsModel) sendSessionDataSaveResponse(roomId, userId string, header *p
 	if err != nil {
 		m.logger.WithError(err).Errorln("failed to send session data save response")
 	}
+}
+
+// isAIAgentDelegate reports whether userId is the room's AI agent delegate or a pre-authorized 1-on-1 session participant,
+// which authorizes whiteboard and notepad session-data saves (including after the agent stops and unlocks the workspace).
+func (m *NatsModel) isAIAgentDelegate(roomId, userId string) bool {
+	if m.aiAgentModel == nil {
+		return false
+	}
+	return m.aiAgentModel.CanControlSession(m.ctx, roomId, userId)
 }

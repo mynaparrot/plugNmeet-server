@@ -9,6 +9,7 @@ WORKDIR /go/src/app
 
 # Copy Go module files and download dependencies.
 # This is a separate layer to leverage caching if only Go code changes.
+
 COPY go.mod go.sum ./
 RUN go mod download
 

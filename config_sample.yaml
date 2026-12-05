@@ -5,6 +5,11 @@ client:
   port: 8080
   debug: true
   path: "./client/dist"
+  # Public-facing URL of your plugNmeet server for client connections (e.g. /api/*).
+  # This URL will be sent as the 'server_url' field in the /getClientFiles API response.
+  # Useful when integrations communicate with the server via an internal URL.
+  # e.g., "https://plugnmeet.example.com"
+  #server_url: ""
   # To serve static assets (JS, CSS) from a CDN, uncomment and set this to your CDN's base URL.
   # This URL will be sent as the 'static_assets_path' field in the /getClientFiles API response.
   # The client is responsible for using this path to construct the final asset URLs.
@@ -287,6 +292,61 @@ insights:
         options:
           endpoint: "https://api.openai.com/v1" # Optional: Override default endpoint
 
+    # Realtime avatars (lip-synced video of the AI agent). These accounts are
+    # only used when services.ai_agent.options.avatar_provider is set or a room
+    # asks for an avatar. A room may bring its own key instead.
+    # beyond_presence:
+    #   - id: "default-avatar"
+    #     credentials:
+    #       api_key: "YOUR_BEYOND_PRESENCE_API_KEY"
+    #     options:
+    #       avatar_id: "your-avatar-id" # default avatar of this account
+    # anam:
+    #   - id: "default-avatar"
+    #     credentials:
+    #       api_key: "YOUR_ANAM_API_KEY"
+    #     options:
+    #       avatar_id: "your-avatar-id"
+    # simli:
+    #   - id: "default-avatar"
+    #     credentials:
+    #       api_key: "YOUR_SIMLI_API_KEY"
+    #     options:
+    #       avatar_id: "your-avatar-id"
+    # tavus:
+    #   - id: "default-avatar"
+    #     credentials:
+    #       api_key: "YOUR_TAVUS_API_KEY"
+    #     options:
+    #       # "<face_id>" or "<face_id>/<pal_id>"; a bare face_id runs on the
+    #       # default PAL, "/<pal_id>" uses the PAL's default face.
+    #       avatar_id: "your-face-id/your-pal-id"
+    # heygen:
+    #   - id: "default-avatar"
+    #     credentials:
+    #       api_key: "YOUR_HEYGEN_API_KEY"
+    #     options:
+    #       avatar_id: "your-avatar-id"
+    # Generic avatar servers that speak the session websocket protocol; the
+    # endpoint is always required and the key is sent as "Authorization: Bearer"
+    # unless options.auth_header names another header.
+    # livekit_datastream:
+    #   - id: "default-avatar"
+    #     credentials:
+    #       api_key: "YOUR_AVATAR_SERVER_KEY"
+    #     options:
+    #       endpoint: "https://avatar.example.com/v1/session"
+    #       avatar_id: "your-avatar-id"
+    # websocket:
+    #   - id: "default-avatar"
+    #     credentials:
+    #       api_key: "YOUR_AVATAR_SERVER_KEY"
+    #     options:
+    #       # the wss:// socket itself, or an http endpoint that answers with
+    #       # one in ws_url.
+    #       endpoint: "wss://avatar.example.com/session"
+    #       avatar_id: "your-avatar-id"
+
   # 2. Define the services that USE the providers.
   # The key ("transcription", "translation", "ai_text_chat", "meeting_summarizing") is the service name.
   services:
@@ -300,6 +360,24 @@ insights:
         default: # Corresponds to the model name in options
           price_per_hour: 1.00
 
+    # Google Gemini: live streaming speech-to-text. The live models read the
+    # participant's audio as it arrives; gemini-3.5-transcribe (without -live)
+    # only accepts uploaded files.
+    # transcription:
+    #   provider: "google"
+    #   id: "default-gemini-creds"
+    #   options:
+    #     model: "gemini-3.5-transcribe-live"  # default
+    #     # VERBATIM (default) keeps fillers; SMART cleans the text up but can
+    #     # rewrite what the participant said.
+    #     transcribe_mode: "VERBATIM"
+    #     # Gemini Live (BidiGenerateContent) currently requires "v1beta".
+    #     api_version: "v1beta"
+    #     max_selected_trans_langs: 2
+    #   pricing:
+    #     default:
+    #       price_per_hour: 0.60
+
     translation:
       provider: "azure"
       id: "transGlobal"
@@ -308,6 +386,21 @@ insights:
       pricing:
         default: # A generic key for services with one pricing model
           price_per_million_characters: 10.00 # Example for Standard tier
+
+    # Google Gemini: text translation for the translation service and for the
+    # multi-language output of a transcription.
+    # translation:
+    #   provider: "google"
+    #   id: "default-gemini-creds"
+    #   options:
+    #     translate_model: "gemini-3.1-flash-lite"  # default
+    #     # Without translate_model, "model" is used only when it is a text
+    #     # model; a transcribe/live/tts model falls back to the default above.
+    #     max_selected_trans_langs: 5
+    #   pricing:
+    #     translate_model:
+    #       input_price_per_million_tokens: 0.10
+    #       output_price_per_million_tokens: 0.40
 
     speech-synthesis:
       provider: "azure"
@@ -321,6 +414,20 @@ insights:
       pricing:
         default: # A generic key for services with one pricing model
           price_per_million_characters: 16.00 # Example for Neural voice
+
+    # Google Gemini: the TTS models read the language from the text, so only
+    # the voice matters. Output is raw 16-bit PCM at tts_sample_rate.
+    # speech-synthesis:
+    #   provider: "google"
+    #   id: "default-gemini-creds"
+    #   options:
+    #     model: "gemini-3.8-flash-tts"  # default
+    #     default_voice: "Kore"          # default; 30 prebuilt voices, e.g. Puck, Aoede
+    #     tts_sample_rate: 16000         # 8000, 16000 (default) or 24000
+    #     api_version: "v1beta"          # required by the Interactions API
+    #   pricing:
+    #     default:
+    #       price_per_million_characters: 15.00
 
     ai_text_chat:
       provider: "google"
@@ -347,6 +454,137 @@ insights:
         gemini-2.0-flash:
           input_price_per_million_tokens: 0.35
           output_price_per_million_tokens: 0.70
+
+    # AI agent (virtual teacher): a visible in-room voice assistant with a
+    # server-owned topic boundary. The room enables it through
+    # room_features.insights_features.ai_agent_features (see the API docs).
+    ai_agent:
+      provider: "google"
+      id: "default-gemini-creds"
+      options:
+        # Model used for the bidirectional realtime session (audio in and out).
+        realtime_model: "gemini-3.8-live"
+        # Text model used for rolling conversation summarization and at room end to refine the AI_AGENT_SESSION_SUMMARY artifact.
+        # Leave it unset to use the deterministic local summary without LLM synthesis.
+        summarize_model: "gemini-3.1-flash-lite"
+        # Audio model of the pronunciation examiner behind the evaluate_speech tool.
+        # "none" disables speech evaluation: the tool is not registered and the session instruction drops its rule.
+        speech_eval_model: "gemini-3.8-flash"
+        # Optional: run evaluate_speech on a configured Azure Pronunciation Assessment
+        # account instead of the realtime provider. Unset or the realtime provider
+        # keeps the default; "azure" selects the platform account, and
+        # speech_eval_account_id picks a named one when several are configured.
+        # speech_eval_provider: "azure"
+        # speech_eval_account_id: "eastus_standard"
+        # Multimodal model that reads the scanned pages and knowledge images of a source. Leave it unset to reuse summarize_model,
+        # or set "none" to ingest documents with their embedded text only.
+        # vision_model: "gemini-3.1-flash-lite"
+        # Optional: Gemini Live (BidiGenerateContent) currently requires "v1beta".
+        # Leave unset to use the genai SDK default.
+        api_version: "v1beta"
+        # Optional realtime avatar: the agent's voice drives a lip-synced video.
+        # A room can override both values; the key comes from the avatar account below unless the room brings its own.
+        # avatar_provider: "beyond_presence" # beyond_presence, anam, simli, tavus, heygen, livekit_datastream or websocket
+        # avatar_id: "your-avatar-id"
+        # avatar_account_id: "default-avatar" # account to take the key from
+      pricing:
+        realtime_model:
+          input_price_per_million_tokens: 0.75        # Text input
+          audio_input_price_per_million_tokens: 3.00  # Audio input
+          image_input_price_per_million_tokens: 1.00  # Image / video input
+          output_price_per_million_tokens: 4.50       # Text & thinking output
+          audio_output_price_per_million_tokens: 12.00 # Audio output
+        summarize_model:
+          input_price_per_million_tokens: 0.25
+          output_price_per_million_tokens: 1.50
+        # The pronunciation examiner, priced as its own audio model.
+        # Azure bills duration, so price_per_minute (or price_per_hour) prices its
+        # audio; one combined rate covers base assessment and prosody.
+        # When speech_eval_provider is "azure", a concrete azure block can hold
+        # that rate instead of the role block.
+        speech_eval_model:
+          input_price_per_million_tokens: 0.75
+          output_price_per_million_tokens: 3.75
+          # price_per_minute: <provider price per minute>
+          # price_per_hour: <provider price per hour>
+        # Image reading. Without a vision_model entry these tokens fall back to
+        # the summarize_model price above.
+        # vision_model:
+        #   input_price_per_million_tokens: 0.25
+        #   output_price_per_million_tokens: 1.50
+        # The avatar stream is billed per minute of generated video.
+        # avatar_model:
+        #   price_per_minute: 0.10
+
+    # OpenAI: use provider "openai" with an account from the accounts section.
+    # Models prefixed with "gpt-live" use the Live SDK; every other model uses
+    # the Realtime SDK, including OpenAI-compatible self-hosted servers.
+    # A Realtime session is billed per token, a Live session per minute for the
+    # speech model plus per token for its delegated text model.
+    # ai_agent:
+    #   provider: "openai"
+    #   id: "default-openai-creds"
+    #   options:
+    #     # Realtime: the session model prices prompt/completion tokens.
+    #     realtime_model: "gpt-realtime-2.1-mini"  # default; "gpt-realtime-2.1" for the full model
+    #     # Live: set live_model instead of realtime_model. The speech model never
+    #     # sees the tools, so delegation_model is required and the server refuses
+    #     # to start without it.
+    #     # live_model: "gpt-live-1"
+    #     # delegation_model: "gpt-6-luna"
+    #     # Text model used once at room end to refine AI_AGENT_SESSION_SUMMARY.
+    #     # summarize_model: "gpt-5.4-mini"
+    #     # Audio model of the pronunciation examiner; "none" disables speech evaluation.
+    #     # speech_eval_model: "gpt-audio-1.5"
+    #     # Multimodal model that reads scanned pages and knowledge images; it
+    #     # falls back to summarize_model, and "none" disables image reading.
+    #     # OpenAI-compatible servers usually name their own vision model here.
+    #     # vision_model: "gpt-5.4-mini"
+    #     # default_voice: "marin"
+    #     # Realtime only: self-hosted servers usually need their own turn
+    #     # detection and may not support input transcription.
+    #     # turn_detection: "semantic_vad"         # semantic_vad (default), server_vad, none
+    #     # input_transcription_model: "gpt-transcribe"  # or "gpt-live-transcribe" (no VAD), "none" disables
+    #     # realtime_auth_header: "Authorization"  # e.g. "api-key" for self-hosted gateways
+    #   pricing:
+    #     realtime_model:
+    #       input_price_per_million_tokens: 0.60
+    #       cached_input_price_per_million_tokens: 0.06
+    #       output_price_per_million_tokens: 2.40
+    #       audio_input_price_per_million_tokens: 10.00
+    #       audio_cached_input_price_per_million_tokens: 0.30
+    #       audio_output_price_per_million_tokens: 20.00
+    #       image_input_price_per_million_tokens: 0.80
+    #       image_cached_input_price_per_million_tokens: 0.08
+    #     # Minute-priced: the live speech model reports audio duration only.
+    #     live_model:
+    #       price_per_minute: 0.05
+    #     # Token-priced: the delegated text model of the live session. Cached
+    #     # and cache-write rates (per modality too) are optional; without them
+    #     # those tokens are billed as uncached input.
+    #     delegation_model:
+    #       input_price_per_million_tokens: 0.10
+    #       cached_input_price_per_million_tokens: 0.01
+    #       cache_write_input_price_per_million_tokens: 0.125
+    #       output_price_per_million_tokens: 0.50
+    #     # Token-priced: the summary written at room end.
+    #     summarize_model:
+    #       input_price_per_million_tokens: 0.25
+    #       output_price_per_million_tokens: 2.00
+    #     # Token-priced: the pronunciation examiner, with its audio input rate.
+    #     # A duration-priced examiner (Azure) uses price_per_minute or
+    #     # price_per_hour here instead; one rate covers base assessment and prosody.
+    #     speech_eval_model:
+    #       input_price_per_million_tokens: 2.50
+    #       audio_input_price_per_million_tokens: 32.00
+    #       output_price_per_million_tokens: 10.00
+    #     # Token-priced: image reading. Without this entry those tokens fall
+    #     # back to the summarize_model price above.
+    #     # vision_model:
+    #     #   input_price_per_million_tokens: 0.25
+    #     #   output_price_per_million_tokens: 2.00
+    #     # A token-priced realtime_model entry works the same way for the
+    #     # Realtime SDK; concrete model names and "default" are the fallbacks.
 
 # Custom TURN Server (Optional)
 #turn_server:
@@ -414,6 +652,14 @@ insights:
 #  room_end_hook:
 #    pool_size: 2
 #    hook_timeout: 5m
+#    scripts:
+#      - script: "/path/to/your/script.sh"
+#        is_one_shot: false
+#  # Vets the external URLs the AI agent opens (room knowledge pages and MCP servers).
+#  # stage is "validate" during room creation and "fetch" before a runtime dial.
+#  external_url_hook:
+#    pool_size: 2
+#    hook_timeout: 15s
 #    scripts:
 #      - script: "/path/to/your/script.sh"
 #        is_one_shot: false

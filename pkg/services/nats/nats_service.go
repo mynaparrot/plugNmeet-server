@@ -2,9 +2,11 @@ package natsservice
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/nats-io/nats.go"
@@ -46,7 +48,16 @@ type NatsService struct {
 	js         jetstream.JetStream
 	cs         *NatsCacheService
 	logger     *logrus.Entry
+
+	// roomAdmissionLocks serializes participant admission per room (striped by roomId hash) so the max_participants check
+	// and the reservation are atomic within this process. Zero-value ready, nothing to release.
+	roomAdmissionLocks [64]sync.Mutex
 }
+
+var (
+	_ insightsservice.RoomBroadcaster  = (*NatsService)(nil)
+	_ insightsservice.AIAgentTransport = (*NatsService)(nil)
+)
 
 type Args struct {
 	fx.In

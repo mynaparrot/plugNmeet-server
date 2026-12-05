@@ -8,6 +8,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/webhook"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/mynaparrot/plugnmeet-server/pkg/dbmodels"
 	"github.com/mynaparrot/plugnmeet-server/pkg/services/db"
 	"github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"github.com/nats-io/nats.go"
@@ -17,8 +18,11 @@ import (
 
 // roomNotifier holds a dedicated worker and the cached webhook URLs for a single room.
 type roomNotifier struct {
-	worker *webhook.Notifier
-	urls   []string
+	worker         *webhook.Notifier
+	urls           []string
+	isBreakoutRoom bool
+	parentRoomId   string
+	parentRoomSid  string
 }
 
 type WebhookNotifier struct {
@@ -40,6 +44,9 @@ type WebhookNotifier struct {
 type webhookRedisFields struct {
 	Urls            []string `json:"urls"`
 	PerformDeleting bool     `json:"perform_deleting"`
+	IsBreakoutRoom  bool     `json:"is_breakout_room,omitempty"`
+	ParentRoomId    string   `json:"parent_room_id,omitempty"`
+	ParentRoomSid   string   `json:"parent_room_sid,omitempty"`
 }
 
 type WebhookNotifierArgs struct {
@@ -124,8 +131,11 @@ func (w *WebhookNotifier) getOrCreateNotifier(roomId string) *roomNotifier {
 
 	// Create the new wrapper with the fetched URLs and the worker.
 	newNotifier := &roomNotifier{
-		worker: webhook.NewNotifier(w.ctx, 1, 2, w.logger),
-		urls:   d.Urls,
+		worker:         webhook.NewNotifier(w.ctx, 1, 2, w.logger),
+		urls:           d.Urls,
+		isBreakoutRoom: d.IsBreakoutRoom,
+		parentRoomId:   d.ParentRoomId,
+		parentRoomSid:  d.ParentRoomSid,
 	}
 
 	// Lock again to safely add to the map.
@@ -159,6 +169,39 @@ func (w *WebhookNotifier) cleanupNotifier(roomId string) {
 	}
 }
 
+// resolveParentRoomInfo returns the parent room details of a breakout room.
+// For non-breakout rooms (or invalid references) all values are empty.
+func (w *WebhookNotifier) resolveParentRoomInfo(roomInfo *dbmodels.RoomInfo) (isBreakoutRoom bool, parentRoomId, parentRoomSid string) {
+	if roomInfo == nil || roomInfo.IsBreakoutRoom == 0 {
+		return false, "", ""
+	}
+
+	parentRoomId, parentTableId, err := ParseBreakoutParentRoomRef(roomInfo.ParentRoomID)
+	if err != nil || parentRoomId == "" {
+		return false, "", ""
+	}
+
+	isBreakoutRoom = true
+	if parentTableId > 0 && w.ds != nil {
+		parentInfo, pErr := w.ds.GetRoomInfoByTableId(parentTableId)
+		if pErr == nil && parentInfo != nil && parentInfo.RoomId == parentRoomId {
+			parentRoomSid = parentInfo.Sid
+		}
+	}
+
+	return isBreakoutRoom, parentRoomId, parentRoomSid
+}
+
+// setBreakoutParentFields attaches the parent reference to a breakout room event.
+// The event keeps the breakout room's own room_id and sid.
+func setBreakoutParentFields(room *plugnmeet.NotifyEventRoom, parentRoomId, parentRoomSid string) {
+	room.IsBreakoutRoom = new(true)
+	room.ParentRoomId = new(parentRoomId)
+	if parentRoomSid != "" {
+		room.ParentRoomSid = new(parentRoomSid)
+	}
+}
+
 func (w *WebhookNotifier) RegisterWebhook(roomId, sid string) {
 	log := w.logger.WithFields(logrus.Fields{
 		"room_id": roomId,
@@ -176,18 +219,17 @@ func (w *WebhookNotifier) RegisterWebhook(roomId, sid string) {
 		return
 	}
 
+	roomInfo, _ := w.ds.GetRoomInfoBySid(sid, nil)
+
 	var urls []string
 	if w.defaultUrl != "" {
 		urls = append(urls, w.defaultUrl)
 		log.WithField("default_url", w.defaultUrl).Debug("added default webhook url")
 	}
 
-	if w.enabledForPerMeeting {
-		roomInfo, _ := w.ds.GetRoomInfoBySid(sid, nil)
-		if roomInfo != nil && roomInfo.WebhookUrl != "" {
-			urls = append(urls, roomInfo.WebhookUrl)
-			log.WithField("per_meeting_url", roomInfo.WebhookUrl).Debug("added per-meeting webhook url")
-		}
+	if w.enabledForPerMeeting && roomInfo != nil && roomInfo.WebhookUrl != "" {
+		urls = append(urls, roomInfo.WebhookUrl)
+		log.WithField("per_meeting_url", roomInfo.WebhookUrl).Debug("added per-meeting webhook url")
 	}
 
 	if len(urls) < 1 {
@@ -200,6 +242,7 @@ func (w *WebhookNotifier) RegisterWebhook(roomId, sid string) {
 		Urls:            urls,
 		PerformDeleting: false,
 	}
+	d.IsBreakoutRoom, d.ParentRoomId, d.ParentRoomSid = w.resolveParentRoomInfo(roomInfo)
 
 	err := w.saveData(roomId, d)
 	if err != nil {
@@ -244,6 +287,11 @@ func (w *WebhookNotifier) SendWebhookEvent(event *plugnmeet.CommonNotifyEvent) e
 	if !w.isEnabled || event.Room.GetRoomId() == "" {
 		return nil
 	}
+	// Internal agent participants are server-side bots, so their join/leave
+	// events must not be delivered as human participant webhooks.
+	if event.Participant != nil && config.IsUserIdInternal(event.Participant.GetIdentity()) {
+		return nil
+	}
 	roomId := event.Room.GetRoomId()
 
 	// Handle state changes for room_started and room_finished
@@ -270,6 +318,11 @@ func (w *WebhookNotifier) SendWebhookEvent(event *plugnmeet.CommonNotifyEvent) e
 		return nil
 	}
 
+	// A breakout room event keeps the breakout room's own room_id and sid and only carries the parent room reference.
+	if notifier.isBreakoutRoom && notifier.parentRoomId != "" {
+		setBreakoutParentFields(event.Room, notifier.parentRoomId, notifier.parentRoomSid)
+	}
+
 	// Send the event to the queue using the static app config and the cached URLs.
 	notifier.worker.AddInNotifyQueue(event, w.app.Client.ApiKey, w.app.Client.Secret, notifier.urls)
 	return nil
@@ -287,20 +340,23 @@ func (w *WebhookNotifier) ForceToPutInQueue(event *plugnmeet.CommonNotifyEvent) 
 		return
 	}
 
+	roomInfo, _ := w.ds.GetRoomInfoBySid(event.Room.GetSid(), nil)
+
 	var urls []string
 	if w.defaultUrl != "" {
 		urls = append(urls, w.defaultUrl)
 	}
 
-	if w.enabledForPerMeeting {
-		roomInfo, _ := w.ds.GetRoomInfoBySid(event.Room.GetSid(), nil)
-		if roomInfo != nil && roomInfo.WebhookUrl != "" {
-			urls = append(urls, roomInfo.WebhookUrl)
-		}
+	if w.enabledForPerMeeting && roomInfo != nil && roomInfo.WebhookUrl != "" {
+		urls = append(urls, roomInfo.WebhookUrl)
 	}
 
 	if len(urls) < 1 {
 		return
+	}
+
+	if isBreakoutRoom, parentRoomId, parentRoomSid := w.resolveParentRoomInfo(roomInfo); isBreakoutRoom {
+		setBreakoutParentFields(event.Room, parentRoomId, parentRoomSid)
 	}
 
 	notifier := webhook.NewNotifier(w.ctx, 1, 2, w.logger)

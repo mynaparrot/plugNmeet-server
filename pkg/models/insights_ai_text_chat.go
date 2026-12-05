@@ -3,12 +3,15 @@ package models
 import (
 	"context"
 	"fmt"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
+	"github.com/sirupsen/logrus"
 	"github.com/spf13/cast"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -71,9 +74,18 @@ func (s *InsightsModel) AITextChatRequest(roomId, userId, prompt, streamId strin
 		return fmt.Errorf("chat_model not configured for ai_text_chat service")
 	}
 
-	// 4. Launch the background task ONLY after validation is successful (ASYNC)
+	// 4. Only a room administrator may run the room-wide tool set.
+	var toolRunner *insights.AITextChatToolRunner
+	if !isEphemeral && requestFrom == plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT {
+		userInfo, _ := s.natsService.GetUserInfo(roomId, userId)
+		if s.shouldAttachAdminTools(requestFrom, isEphemeral, userInfo) {
+			toolRunner = s.adminTextChatToolRunner(ctx, roomId, userId, provider, service, logger)
+		}
+	}
+
+	// 5. Launch the background task ONLY after validation is successful (ASYNC)
 	go func() {
-		stream, err := provider.AITextChatStream(ctx, chatModel, history)
+		stream, err := textChatStream(ctx, provider, chatModel, history, toolRunner)
 		if err != nil {
 			logger.WithError(err).Error("failed to get chat stream")
 			return
@@ -104,24 +116,23 @@ func (s *InsightsModel) AITextChatRequest(roomId, userId, prompt, streamId strin
 			}
 		}
 
+		if !isEphemeral {
+			// Append AI response to history
+			aiMsg := &plugnmeet.InsightsAITextChatContent{
+				Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_MODEL,
+				Text: fullResponse.String(),
+			}
+			if err := s.redisService.AppendToAITextChatContext(ctx, roomId, userId, aiMsg); err != nil {
+				logger.WithError(err).Error("failed to append AI response to context")
+			}
+		}
+
+		// An ephemeral request spends real tokens too, so its usage and cost are
+		// always recorded; only the context and the summary are chat-only.
+		s.recordAITextChatUsageAndCost(ctx, roomId, userId, insights.AITaskTypeChat, chatModel, promptTokens, completionTokens, totalTokens)
+
 		if isEphemeral {
 			return
-		}
-
-		// Append AI response to history
-		aiMsg := &plugnmeet.InsightsAITextChatContent{
-			Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_MODEL,
-			Text: fullResponse.String(),
-		}
-		err = s.redisService.AppendToAITextChatContext(ctx, roomId, userId, aiMsg)
-		if err != nil {
-			logger.WithError(err).Error("failed to append AI response to context")
-		}
-
-		// Update token usage
-		err = s.redisService.UpdateAITextChatUsage(ctx, roomId, userId, insights.AITaskTypeChat, promptTokens, completionTokens, totalTokens)
-		if err != nil {
-			logger.WithError(err).Error("failed to update token usage")
 		}
 
 		// Trigger background summarization
@@ -129,6 +140,152 @@ func (s *InsightsModel) AITextChatRequest(roomId, userId, prompt, streamId strin
 	}()
 
 	return nil // Success, request accepted
+}
+
+// shouldAttachAdminTools reports whether an AI text chat request may run the
+// room-wide admin tool set: only a regular chat request of a room administrator
+// while the AI agent model is wired.
+func (s *InsightsModel) shouldAttachAdminTools(requestFrom plugnmeet.InsightsAIRequestSource, isEphemeral bool, userInfo *plugnmeet.NatsKvUserInfo) bool {
+	return !isEphemeral &&
+		requestFrom == plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT &&
+		userInfo.GetIsAdmin() &&
+		s.aiAgentModel != nil
+}
+
+// adminTextChatToolRunner builds the tool set of an administrator's AI text chat
+// session: the room, whiteboard, notepad, poll, breakout, insights and external
+// MCP tools, with the browser side reaching the administrator's own client.
+func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, userId string, provider insights.Provider, serviceConfig *insights.ServiceConfig, logger *logrus.Entry) *insights.AITextChatToolRunner {
+	if s.aiAgentModel == nil {
+		return nil
+	}
+	deps := s.BuildToolDependencies(roomId, userId, logger)
+	// The knowledge tools read scanned pages and images with the chat provider's
+	// vision model, and build the source guides with its text model; nil leaves
+	// them without transcription or guides. Their tokens belong to the summarize
+	// role, which the chat service prices at the summarize model rate.
+	recordKnowledgeTokens := func(promptTokens, completionTokens uint32) {
+		summarizeModel := "default"
+		if serviceConfig != nil {
+			summarizeModel = strings.TrimSpace(serviceConfig.GetOptionsString("summarize_model", "default"))
+		}
+		// The sub-page ingestion runs detached from the chat stream: it may finish
+		// after the HTTP request is gone, so the booking must not inherit its
+		// cancellation.
+		s.recordAITextChatUsageAndCost(context.WithoutCancel(ctx), roomId, userId, insights.AITaskTypeSummarize, summarizeModel, promptTokens, completionTokens, promptTokens+completionTokens)
+	}
+	deps.ImageTranscriber = insightsservice.KnowledgeImageTranscriber(provider, recordKnowledgeTokens)
+	deps.TextDigester = insightsservice.KnowledgeTextDigester(provider, recordKnowledgeTokens)
+	// The external servers are discovered when the chat is configured; this only
+	// warms what is still missing, so a request never waits on a remote server.
+	mcp.EnsureRoomExternalMCP(ctx, s.redisService.Store, roomId, nil, 0, logger, deps.ExternalURLHook)
+
+	features := s.aiAgentModel.roomAgentFeatures(roomId)
+	reg := mcp.BuildAdminTextChatToolRegistry(features, deps)
+	exec := mcp.NewExecutor(mcp.ExecutorOptions{
+		Registry: reg,
+		Client:   deps.Client,
+	})
+
+	// Ground on the approved sources and the ext_* tools that were actually
+	// registered, not on MCP servers that were only configured. The cached
+	// source guides are advisory metadata and nothing is fetched for them.
+	instruction := adminTextChatInstruction(features, reg.HasExternalTools(), reg.KnowledgeSourceGuide(ctx, roomId))
+
+	return &insights.AITextChatToolRunner{
+		Tools:       reg.Specs(),
+		Instruction: instruction,
+		Execute: func(ctx context.Context, callID, name, argsJSON string) (string, bool) {
+			result := exec.Execute(ctx, mcp.ToolCall{
+				CallID:   callID,
+				RoomID:   roomId,
+				ToolName: name,
+				ArgsJSON: argsJSON,
+			})
+			return result.OutputJSON, result.IsError
+		},
+	}
+}
+
+// adminTextChatInstruction renders the room-specific prompt additions: the
+// conditional grounding rule, the approved knowledge sources when the
+// knowledge tool is available, and their cached navigation guides.
+func adminTextChatInstruction(features *plugnmeet.InsightsAIAgentFeatures, hasExternalTools bool, guide string) string {
+	sources := ""
+	if features.GetAllowWebFetch() {
+		sources = insightsservice.BuildKnowledgeSourcesInstruction(features.GetAllowedKnowledgeUrls())
+	}
+
+	instruction := insightsservice.BuildGroundingInstruction(sources != "" || hasExternalTools)
+	if sources != "" {
+		instruction += "\n\n" + sources
+	}
+	if guide = strings.TrimSpace(guide); guide != "" {
+		instruction += "\n\n" + guide
+	}
+	return instruction
+}
+
+// adminTextChatToolsPrompt is added to the provider call of an administrator's
+// AI text chat. The quiz rule keeps a test from reaching the participants before
+// the administrator has seen and approved it.
+const adminTextChatToolsPrompt = "You are the assistant of the room administrator and you can act on the live room " +
+	"through your tools: room settings and lock state, whiteboard, notepad, polls, breakout rooms, insights " +
+	"and any attached external MCP server. Use them instead of telling the administrator to do the work " +
+	"manually, and only for what was asked. Whenever a quiz is requested: ground the questions in " +
+	"the room's active context — check connected ext_* question-bank or lesson/documentation tools first when " +
+	"available, and when the request relates to the room's ongoing activity or gives no explicit topic, also " +
+	"consider the active whiteboard (whiteboard_capture_snapshot), existing polls (get_poll_results), the " +
+	"meeting title and welcome message (get_room_info), or the shared notepad (call notepad_read only if the user " +
+	"refers to the notepad or no topic/MCP/whiteboard source is available); if the requested quiz topic differs from the " +
+	"session's main subject (for example HTML in a PHP session), connect the questions to both (e.g. PHP + " +
+	"HTML) so they stay anchored to the session, then call draft_quiz so the " +
+	"questions, the options and the correct answers are previewed in this chat, and wait for the " +
+	"administrator's explicit approval before calling publish_quiz. For a multi-question quiz, pass all " +
+	"questions in one draft_quiz call using the `questions` array; if you draft them one at a time, every " +
+	"single-question draft is added to the room's pending draft. To publish all pending drafted questions, " +
+	"call publish_quiz with draft_id \"latest\" or omit draft_id. Never publish a quiz whose draft has not " +
+	"been approved. For Speech-to-Text, first establish whom it is for: specific participant names or user " +
+	"ids, or everyone. After you configure it for the requested user(s) or for everyone, always remind the " +
+	"user to click the \"T\" icon in the bottom menu bar, select their spoken language, and click Start, " +
+	"because transcription does not start automatically. When asked to use the whiteboard (or the shared " +
+	"notepad), never switch to the other surface just because a tool call failed once while opening; retry " +
+	"the requested surface's tool once instead. On the whiteboard, every tool call creates one visual group and " +
+	"returns groupId and anchorElementId: group related explanatory cards/notes into a single " +
+	"whiteboard_write_content call, and place items that belong side-by-side (such as explanation notes beside a " +
+	"diagram) with layout=\"right_of_element\" plus anchor_element_id set to the other group's anchorElementId or " +
+	"groupId (for a follow-up you may also omit anchor_element_id or pass \"last\", which anchors to the group " +
+	"drawn most recently). Use layout=\"free_space\" for a new or unrelated topic/section so it starts below existing content " +
+	"with clean spacing instead of beside an unrelated group. In the shared notepad, never use # (H1) headings — use " +
+	"### (H3) or ## (H2) for section titles and **bold** for sub-labels."
+
+// textChatStream starts the provider stream, using the tool calling variant when
+// an admin runner is present and the provider supports tools.
+func textChatStream(ctx context.Context, provider insights.Provider, chatModel string, history []*plugnmeet.InsightsAITextChatContent, runner *insights.AITextChatToolRunner) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error) {
+	if runner != nil {
+		if toolProvider, ok := provider.(insights.ToolTextChatProvider); ok {
+			return toolProvider.AITextChatStreamWithTools(ctx, chatModel, withAdminTextChatToolsPrompt(history, runner.Instruction), runner)
+		}
+	}
+	return provider.AITextChatStream(ctx, chatModel, history)
+}
+
+// withAdminTextChatToolsPrompt returns a copy of history with the tool
+// instructions prepended. instruction carries the room-specific additions, such
+// as the approved knowledge sources. The stored chat history is never mutated.
+func withAdminTextChatToolsPrompt(history []*plugnmeet.InsightsAITextChatContent, instruction string) []*plugnmeet.InsightsAITextChatContent {
+	prompt := adminTextChatToolsPrompt
+	if instruction = strings.TrimSpace(instruction); instruction != "" {
+		prompt += "\n\n" + instruction
+	}
+
+	out := make([]*plugnmeet.InsightsAITextChatContent, 0, len(history)+1)
+	out = append(out, &plugnmeet.InsightsAITextChatContent{
+		Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM,
+		Text: prompt,
+	})
+
+	return append(out, history...)
 }
 
 func (s *InsightsModel) buildHistoryWithUserPrompt(ctx context.Context, roomId, userId, prompt string) ([]*plugnmeet.InsightsAITextChatContent, error) {
@@ -251,10 +408,28 @@ func (s *InsightsModel) CheckAndSummarize(ctx context.Context, roomId, userId st
 	}
 
 	// 6. Update token usage for the summarization task
-	err = s.redisService.UpdateAITextChatUsage(ctx, roomId, userId, insights.AITaskTypeSummarize, promptTokens, completionTokens, promptTokens+completionTokens)
-	if err != nil {
-		logger.WithError(err).Error("failed to update token usage for summarization")
-	}
+	s.recordAITextChatUsageAndCost(ctx, roomId, userId, insights.AITaskTypeSummarize, summarizeModel, promptTokens, completionTokens, promptTokens+completionTokens)
 
 	logger.Info("successfully created new summary")
+}
+
+// recordAITextChatUsageAndCost books the tokens of one AI text chat call and adds
+// their price to the room's live cost.
+func (s *InsightsModel) recordAITextChatUsageAndCost(ctx context.Context, roomId, userId string, taskType insights.AITaskType, modelName string, promptTokens, completionTokens, totalTokens uint32) {
+	if err := s.redisService.UpdateAITextChatUsage(ctx, roomId, userId, taskType, promptTokens, completionTokens, totalTokens); err != nil {
+		s.logger.WithError(err).Error("failed to update ai text chat usage")
+	}
+
+	pricing, err := s.appConfig.Insights.GetServiceModelPricing(insights.ServiceTypeAITextChat, modelName)
+	if err != nil {
+		return
+	}
+	delta := (float64(promptTokens)/1000000.0)*pricing.InputPricePerMillionTokens +
+		(float64(completionTokens)/1000000.0)*pricing.OutputPricePerMillionTokens
+	if delta <= 0 {
+		return
+	}
+	if err := s.redisService.IncrInsightsLiveCost(ctx, roomId, insightsstore.LiveCostFieldAITextChat, delta); err != nil {
+		s.logger.WithError(err).Error("failed to update ai text chat live cost")
+	}
 }

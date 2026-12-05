@@ -1,6 +1,7 @@
 package models
 
 import (
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/sirupsen/logrus"
@@ -52,11 +53,17 @@ func (m *RoomModel) ApproveWaitingUsers(r *plugnmeet.ApproveWaitingUsersReq) (pl
 }
 
 func (m *RoomModel) approveUser(roomId, userId, metadata string) error {
+	// the lobby of an open per-user AI session approves into the participant's own room
+	if roomMeta, err := m.natsService.GetRoomMetadataStruct(roomId); err == nil && insightsservice.IsOpenPerUserAISessionParent(roomMeta) && m.breakoutModel != nil {
+		return m.breakoutModel.AdmitWaitingAISessionUser(m.ctx, roomId, userId)
+	}
+
 	mt, err := m.natsService.UnmarshalUserMetadata(metadata)
 	if err != nil {
 		return err
 	}
 	mt.WaitForApproval = false // this mean doesn't need to wait anymore
+	mt.WaitingQueueInfo = nil
 
 	if err := m.natsService.UpdateAndBroadcastUserMetadata(roomId, userId, mt, nil); err != nil {
 		return err
@@ -68,6 +75,11 @@ func (m *RoomModel) approveUser(roomId, userId, metadata string) error {
 	_ = m.natsService.BroadcastRoomMetadata(roomId, nil, &userId)
 	// the waiting user's consumer only listens to the private subject, so notify it directly
 	_ = m.natsService.BroadcastUserMetadata(roomId, userId, nil, &userId)
+
+	// an approved participant can now start the AI agent
+	if m.aiAgentModel != nil {
+		go m.aiAgentModel.OnUserJoined(m.ctx, roomId, userId)
+	}
 
 	return nil
 }

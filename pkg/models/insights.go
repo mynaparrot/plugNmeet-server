@@ -10,11 +10,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"github.com/nats-io/nats.go"
@@ -39,45 +40,69 @@ type AgentTaskResponse struct {
 }
 
 type InsightsModel struct {
-	ctx           context.Context
-	appConfig     *config.AppConfig
-	rds           redis.UniversalClient
-	natsConn      *nats.Conn
-	js            jetstream.JetStream
-	logger        *logrus.Entry
-	lock          sync.RWMutex
-	roomAgents    map[string]*insightsservice.RoomAgent // Maps a unique key (roomName@serviceName) to a dedicated agent
-	redisService  *redisservice.RedisService
-	natsService   *natsservice.NatsService
-	artifactModel *ArtifactModel
+	ctx             context.Context
+	appConfig       *config.AppConfig
+	insightsAppConf *insightsservice.AppConfig
+	rds             redis.UniversalClient
+	natsConn        *nats.Conn
+	js              jetstream.JetStream
+	logger          *logrus.Entry
+	lock            sync.RWMutex
+	roomAgents      map[string]*insightsservice.RoomAgent // Maps a unique key (roomName@serviceName) to a dedicated agent
+	redisService    *redisservice.RedisService
+	natsService     *natsservice.NatsService
+	artifactModel   *ArtifactModel
+	// aiAgentModel owns the MCP tool backends; the admin AI text chat builds its
+	// tool dependencies through it. Wired in wireCircularModels.
+	aiAgentModel *AIAgentModel
 }
 
 type InsightsModelArgs struct {
 	fx.In
-	Ctx           context.Context
-	AppConfig     *config.AppConfig
-	RDS           redis.UniversalClient
-	NatsConn      *nats.Conn
-	JS            jetstream.JetStream
-	RedisService  *redisservice.RedisService
-	NatsService   *natsservice.NatsService
-	ArtifactModel *ArtifactModel
-	Logger        *logrus.Logger
+	Ctx             context.Context
+	AppConfig       *config.AppConfig
+	InsightsAppConf *insightsservice.AppConfig
+	RDS             redis.UniversalClient
+	NatsConn        *nats.Conn
+	JS              jetstream.JetStream
+	RedisService    *redisservice.RedisService
+	NatsService     *natsservice.NatsService
+	ArtifactModel   *ArtifactModel
+	Logger          *logrus.Logger
 }
 
 func NewInsightsModel(args InsightsModelArgs) *InsightsModel {
-	return &InsightsModel{
-		ctx:           args.Ctx,
-		appConfig:     args.AppConfig,
-		rds:           args.RDS,
-		natsConn:      args.NatsConn,
-		js:            args.JS,
-		redisService:  args.RedisService,
-		natsService:   args.NatsService,
-		roomAgents:    make(map[string]*insightsservice.RoomAgent),
-		artifactModel: args.ArtifactModel,
-		logger:        args.Logger.WithField("model", "insights"),
+	s := &InsightsModel{
+		ctx:             args.Ctx,
+		appConfig:       args.AppConfig,
+		insightsAppConf: args.InsightsAppConf,
+		rds:             args.RDS,
+		natsConn:        args.NatsConn,
+		js:              args.JS,
+		redisService:    args.RedisService,
+		natsService:     args.NatsService,
+		roomAgents:      make(map[string]*insightsservice.RoomAgent),
+		artifactModel:   args.ArtifactModel,
+		logger:          args.Logger.WithField("model", "insights"),
 	}
+
+	return s
+}
+
+// SetAIAgentModel is an initializer to prevent a circular dependency: the AI
+// agent model already depends on the insights model.
+func (s *InsightsModel) SetAIAgentModel(m *AIAgentModel) {
+	s.aiAgentModel = m
+}
+
+// BuildToolDependencies wires the MCP tools of an AI text chat session run by userID, whose own browser runs the delegated
+// tools. It returns nil when the agent model is not wired yet, so a partially initialised server never
+// registers half-configured tools.
+func (s *InsightsModel) BuildToolDependencies(roomId, userId string, log *logrus.Entry) mcp.ToolDependencies {
+	if s.aiAgentModel == nil {
+		return mcp.ToolDependencies{}
+	}
+	return s.aiAgentModel.BuildToolDependencies(roomId, userId, s.aiAgentModel.NewUserClientRPCSender(userId), log)
 }
 
 // ConfigureAgent sends a configuration task and waits for confirmation.
@@ -193,7 +218,8 @@ func (s *InsightsModel) EndRoomAgentTaskByServiceName(serviceType insights.Servi
 func (s *InsightsModel) EndRoomAllAgentTasks(roomName string) error {
 	s.logger.Infof("Publishing end all room tasks request for room '%s'", roomName)
 	payload := &insights.InsightsTaskPayload{
-		Task: TaskEndRoomAllAgents,
+		Task:   TaskEndRoomAllAgents,
+		RoomId: roomName,
 	}
 	p, err := json.Marshal(payload)
 	if err != nil {
@@ -214,13 +240,13 @@ func (s *InsightsModel) ActivateTextTask(ctx context.Context, serviceType insigh
 	args := &insightsservice.TaskArgs{
 		Ctx:             ctx,
 		ServiceType:     serviceType,
-		AppConf:         s.appConfig,
+		AppConf:         s.insightsAppConf,
 		NatsConn:        s.natsConn,
 		JS:              s.js,
 		ServiceConfig:   serviceConfig,
 		ProviderAccount: targetAccount,
-		NatsService:     s.natsService,
-		RedisService:    s.redisService,
+		Broadcaster:     s.natsService,
+		Store:           s.redisService.Store,
 		Logger:          s.logger,
 	}
 	task, err := insightsservice.NewTask(args)

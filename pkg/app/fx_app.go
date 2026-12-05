@@ -24,7 +24,7 @@ import (
 )
 
 // provideAppConfig reads the config file and initializes the AppConfig.
-func provideAppConfig(configFile string) (*config.AppConfig, error) {
+func provideAppConfig(configFile string, port *int) (*config.AppConfig, error) {
 	yamlFile, err := os.ReadFile(configFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file %s: %w", configFile, err)
@@ -40,6 +40,11 @@ func provideAppConfig(configFile string) (*config.AppConfig, error) {
 		return nil, fmt.Errorf("failed to get current working directory: %w", err)
 	}
 	appCnf.RootWorkingDir = wd
+
+	if port != nil && *port > 0 {
+		// override the port
+		appCnf.Client.Port = *port
+	}
 
 	// Initialize the configuration, setting default values and creating necessary directories.
 	initializedAppCnf, err := config.InitAppConfig(&appCnf)
@@ -77,6 +82,7 @@ func ExecuteBootstrapTasks(lc fx.Lifecycle, ctx context.Context, cancel context.
 			{Name: hooks.HookNameDelete, Config: appCnf.Hooks.DeleteHook},
 			{Name: hooks.HookNameResumableUpload, Config: appCnf.Hooks.ResumableUploadHook},
 			{Name: hooks.HookNameRoomEnd, Config: appCnf.Hooks.RoomEndHook},
+			{Name: hooks.HookNameExternalUrl, Config: appCnf.Hooks.ExternalUrlHook},
 		}
 		err := appCnf.Hooks.Initialize(ctx, hooks.InitOptions{
 			RootWorkingDir: appCnf.RootWorkingDir,
@@ -101,7 +107,7 @@ func ExecuteBootstrapTasks(lc fx.Lifecycle, ctx context.Context, cancel context.
 }
 
 var BootstrapModule = fx.Module("bootstrap",
-	fx.Provide(provideAppConfig, provideLogger),
+	fx.Provide(provideAppConfig, config.NewInsightsAppConfig, provideLogger),
 	fx.Invoke(ExecuteBootstrapTasks),
 )
 
@@ -124,9 +130,16 @@ var HelperModule = fx.Module("helpers",
 )
 
 // wireCircularModels is a dedicated Invoke function for wiring circular model dependencies.
-func wireCircularModels(rm *models.RoomModel, bm *models.BreakoutRoomModel, analyticsModel *models.AnalyticsModel, artifactModel *models.ArtifactModel) {
+func wireCircularModels(rm *models.RoomModel, bm *models.BreakoutRoomModel, um *models.UserModel, natsModel *models.NatsModel, analyticsModel *models.AnalyticsModel, artifactModel *models.ArtifactModel, pollModel *models.PollModel, aiAgentModel *models.AIAgentModel, insightsModel *models.InsightsModel) {
 	rm.SetBreakoutRoomModel(bm)
+	um.SetBreakoutRoomModel(bm)
+	natsModel.SetBreakoutRoomModel(bm)
 	analyticsModel.SetArtifactModel(artifactModel)
+	pollModel.SetAIAgentModel(aiAgentModel)
+	aiAgentModel.SetRoomModel(rm)
+	aiAgentModel.SetBreakoutRoomModel(bm)
+	aiAgentModel.SetArtifactModel(artifactModel)
+	insightsModel.SetAIAgentModel(aiAgentModel)
 }
 
 var ModelModule = fx.Module("models",
@@ -135,6 +148,7 @@ var ModelModule = fx.Module("models",
 		models.NewArtifactModel,
 		models.NewAuthModel,
 		models.NewInsightsModel,
+		models.NewAIAgentModel,
 		models.NewBBBApiWrapperModel,
 		models.NewFileModel,
 		models.NewLtiV1Model,
@@ -167,6 +181,7 @@ var ControllerModule = fx.Module("controllers",
 		controllers.NewWebhookController,
 		controllers.NewNatsController,
 		controllers.NewInsightsController,
+		controllers.NewAIAgentController,
 	),
 )
 

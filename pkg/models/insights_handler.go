@@ -3,12 +3,26 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
+	"github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
+	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 )
+
+// clampAIAgentChatText trims a participant's AI Chat message and caps it at the same bound as the server-side context injection.
+func clampAIAgentChatText(text string) string {
+	return truncate(strings.TrimSpace(text), aiAgentSendContextMaxRunes)
+}
 
 func (s *InsightsModel) TranscriptionConfigure(req *plugnmeet.InsightsTranscriptionConfigReq, roomId string) error {
 	roomInfo, metadata, err := s.natsService.GetRoomInfoWithMetadata(roomId)
@@ -19,8 +33,8 @@ func (s *InsightsModel) TranscriptionConfigure(req *plugnmeet.InsightsTranscript
 		return fmt.Errorf("empty room medata")
 	}
 
-	endToEndEncryptionFeatures := metadata.RoomFeatures.EndToEndEncryptionFeatures
-	if endToEndEncryptionFeatures.EnabledSelfInsertEncryptionKey {
+	endToEndEncryptionFeatures := metadata.GetRoomFeatures().GetEndToEndEncryptionFeatures()
+	if endToEndEncryptionFeatures.GetEnabledSelfInsertEncryptionKey() {
 		return fmt.Errorf("insights.feature-disable-while-e2ee-self-key-enabled")
 	}
 
@@ -73,13 +87,9 @@ func (s *InsightsModel) TranscriptionConfigure(req *plugnmeet.InsightsTranscript
 }
 
 func (s *InsightsModel) EndTranscription(roomId string) error {
-	err := s.EndRoomAgentTaskByServiceName(insights.ServiceTypeTranscription, roomId, 5*time.Second)
-	if err != nil {
+	if err := s.EndRoomAgentTaskByServiceName(insights.ServiceTypeTranscription, roomId, 5*time.Second); err != nil {
 		return err
 	}
-
-	// analytics
-	s.artifactModel.HandleAnalyticsEvent(roomId, plugnmeet.AnalyticsEvents_ANALYTICS_EVENT_ROOM_INSIGHTS_TRANSCRIPTION_STATUS, new(plugnmeet.AnalyticsStatus_ANALYTICS_STATUS_ENDED.String()), nil)
 
 	return s.broadcastEndTranscription(roomId)
 }
@@ -104,6 +114,9 @@ func (s *InsightsModel) broadcastEndTranscription(roomId string) error {
 	tf.IsEnabledTranslation = false
 	tf.IsEnabledSpeechSynthesis = false
 
+	// analytics
+	s.artifactModel.HandleAnalyticsEvent(roomId, plugnmeet.AnalyticsEvents_ANALYTICS_EVENT_ROOM_INSIGHTS_TRANSCRIPTION_STATUS, new(plugnmeet.AnalyticsStatus_ANALYTICS_STATUS_ENDED.String()), nil)
+
 	return s.natsService.UpdateAndBroadcastRoomMetadata(roomId, metadata)
 }
 
@@ -121,8 +134,8 @@ func (s *InsightsModel) TranscriptionUserSession(req *plugnmeet.InsightsTranscri
 			return fmt.Errorf("empty room medata")
 		}
 
-		endToEndEncryptionFeatures := metadata.RoomFeatures.EndToEndEncryptionFeatures
-		if endToEndEncryptionFeatures.EnabledSelfInsertEncryptionKey {
+		endToEndEncryptionFeatures := metadata.GetRoomFeatures().GetEndToEndEncryptionFeatures()
+		if endToEndEncryptionFeatures.GetEnabledSelfInsertEncryptionKey() {
 			return fmt.Errorf("insights.feature-disable-while-e2ee-self-key-enabled")
 		}
 
@@ -210,13 +223,13 @@ func (s *InsightsModel) ChatTranslationConfigure(req *plugnmeet.InsightsChatTran
 		return fmt.Errorf("empty room medata")
 	}
 
-	insightsFeatures := metadata.RoomFeatures.InsightsFeatures
+	insightsFeatures := metadata.GetRoomFeatures().GetInsightsFeatures()
 	chatTranslationFeatures := insightsFeatures.GetChatTranslationFeatures()
-	if !insightsFeatures.IsAllow || !chatTranslationFeatures.GetIsAllow() {
+	if !insightsFeatures.GetIsAllow() || !chatTranslationFeatures.GetIsAllow() {
 		return fmt.Errorf("insights feature wasn't enabled")
 	}
 
-	if len(req.AllowedTransLangs) > int(chatTranslationFeatures.MaxSelectedTransLangs) {
+	if len(req.AllowedTransLangs) > int(chatTranslationFeatures.GetMaxSelectedTransLangs()) {
 		return fmt.Errorf("max allowed selected languages exceeded")
 	}
 
@@ -239,8 +252,9 @@ func (s *InsightsModel) ExecuteChatTranslation(ctx context.Context, req *plugnme
 		return nil, fmt.Errorf("empty room medata")
 	}
 
-	insightsFeatures := metadata.RoomFeatures.InsightsFeatures
-	if !insightsFeatures.IsAllow || !insightsFeatures.ChatTranslationFeatures.IsAllow || !insightsFeatures.ChatTranslationFeatures.IsEnabled {
+	insightsFeatures := metadata.GetRoomFeatures().GetInsightsFeatures()
+	chatTranslationFeatures := insightsFeatures.GetChatTranslationFeatures()
+	if !insightsFeatures.GetIsAllow() || !chatTranslationFeatures.GetIsAllow() || !chatTranslationFeatures.GetIsEnabled() {
 		return nil, fmt.Errorf("feature wasn't enabled")
 	}
 
@@ -259,9 +273,11 @@ func (s *InsightsModel) ExecuteChatTranslation(ctx context.Context, req *plugnme
 		return nil, err
 	}
 
-	if err := s.redisService.UpdateChatTranslationUsage(ctx, roomId, userId, len(opts.Text)); err != nil {
+	charCount := utf8.RuneCountInString(opts.Text)
+	if err := s.redisService.UpdateChatTranslationUsage(ctx, roomId, userId, charCount); err != nil {
 		s.logger.WithError(err).Error("failed to update chat translation usage")
 	}
+	s.addLiveChatTranslationCost(ctx, roomId, charCount)
 
 	res := &plugnmeet.InsightsTranslateTextRes{
 		Status: true,
@@ -269,6 +285,22 @@ func (s *InsightsModel) ExecuteChatTranslation(ctx context.Context, req *plugnme
 		Result: result.(*plugnmeet.InsightsTextTranslationResult),
 	}
 	return res, nil
+}
+
+// addLiveChatTranslationCost adds the price of the translated characters to the
+// room's live cost; a service without a pricing block books nothing.
+func (s *InsightsModel) addLiveChatTranslationCost(ctx context.Context, roomId string, charCount int) {
+	if charCount <= 0 {
+		return
+	}
+	pricing, err := s.appConfig.Insights.GetServiceModelPricing(insights.ServiceTypeTranslation, "default")
+	if err != nil || pricing.PricePerMillionCharacters <= 0 {
+		return
+	}
+	delta := (float64(charCount) / 1000000.0) * pricing.PricePerMillionCharacters
+	if err := s.redisService.IncrInsightsLiveCost(ctx, roomId, insightsstore.LiveCostFieldChatTranslation, delta); err != nil {
+		s.logger.WithError(err).Error("failed to update chat translation live cost")
+	}
 }
 
 func (s *InsightsModel) ChatEndTranslation(roomId string) error {
@@ -281,7 +313,7 @@ func (s *InsightsModel) ChatEndTranslation(roomId string) error {
 	}
 
 	chatTranslationFeatures := metadata.RoomFeatures.InsightsFeatures.GetChatTranslationFeatures()
-	if chatTranslationFeatures == nil {
+	if chatTranslationFeatures == nil || !chatTranslationFeatures.IsEnabled {
 		return nil
 	}
 
@@ -332,13 +364,22 @@ func (s *InsightsModel) ExecuteAITextChat(req *plugnmeet.InsightsAITextChatConte
 		return fmt.Errorf("empty room medata")
 	}
 
-	insightsFeatures := metadata.RoomFeatures.InsightsFeatures
-	if !insightsFeatures.IsAllow || !insightsFeatures.AiFeatures.IsAllow || !insightsFeatures.AiFeatures.AiTextChatFeatures.IsAllow || !insightsFeatures.AiFeatures.AiTextChatFeatures.IsEnabled {
+	insightsFeatures := metadata.GetRoomFeatures().GetInsightsFeatures()
+
+	requestFrom := req.GetRequestFrom()
+	// A running AI agent owns the AI Chat box of its own 1-on-1 session room, so
+	// the participant's message goes to the agent's live session instead of the text-chat provider.
+	if shouldHandleAIAgentChat(metadata, requestFrom) {
+		return s.handleAIAgentChatMessage(req, insightsFeatures.GetAiAgentFeatures(), roomId, userId)
+	}
+
+	aiFeatures := insightsFeatures.GetAiFeatures()
+	aiTextChatFeatures := aiFeatures.GetAiTextChatFeatures()
+	if !insightsFeatures.GetIsAllow() || !aiFeatures.GetIsAllow() || !aiTextChatFeatures.GetIsAllow() || !aiTextChatFeatures.GetIsEnabled() {
 		// The client translates the sentinel key; log the full sentence here.
 		s.logger.WithField("roomId", roomId).WithField("userId", userId).Warn("AI text chat features are not enabled for this room")
 		return fmt.Errorf("insights.ai-text-chat.feature-disabled")
 	}
-	aiTextChatFeatures := insightsFeatures.AiFeatures.AiTextChatFeatures
 	foundUser := aiTextChatFeatures.IsAllowedEveryone
 
 	if !aiTextChatFeatures.IsAllowedEveryone {
@@ -356,10 +397,6 @@ func (s *InsightsModel) ExecuteAITextChat(req *plugnmeet.InsightsAITextChatConte
 		return fmt.Errorf("insights.ai-text-chat.not-allowed")
 	}
 
-	requestFrom := plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT
-	if req.RequestFrom != nil {
-		requestFrom = *req.RequestFrom
-	}
 	if requestFrom == plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_NOTEPAD &&
 		aiTextChatFeatures.IsNotepadAiDisabled {
 		// The client translates the sentinel key; log the full sentence here.
@@ -387,6 +424,72 @@ func (s *InsightsModel) ExecuteAITextChat(req *plugnmeet.InsightsAITextChatConte
 	return s.AITextChatRequest(roomId, userId, req.Text, streamId, requestFrom)
 }
 
+// shouldHandleAIAgentChat reports whether an AI Chat request belongs to the room's running AI agent.
+// Only a 1-on-1 agent session room owns the AI Chat box, the same check the client mirrors in
+// isAIAgentSessionRoom: a group room and the parent lobby of per-user sessions inherit ai_agent_features.is_allow
+// but never run an agent, so their text chat keeps using the configured provider.
+func shouldHandleAIAgentChat(meta *plugnmeet.RoomMetadata, requestFrom plugnmeet.InsightsAIRequestSource) bool {
+	return requestFrom == plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT &&
+		meta.GetRoomFeatures().GetInsightsFeatures().GetIsAllow() &&
+		insightsservice.IsOneOnOneAIAgentRoom(meta)
+}
+
+// handleAIAgentChatMessage passes a participant's AI Chat message to the room's
+// running AI agent. The agent answers by voice and, when useful, with a written
+// chat message of its own, so only the caller's own stream is closed here.
+func (s *InsightsModel) handleAIAgentChatMessage(req *plugnmeet.InsightsAITextChatContent, aiAgentFeatures *plugnmeet.InsightsAIAgentFeatures, roomId, userId string) error {
+	logger := s.logger.WithField("roomId", roomId).WithField("userId", userId)
+
+	if !aiAgentFeatures.GetAllowChatMessage() {
+		logger.Warn("the AI agent is not allowed to answer in the AI Chat box")
+		return fmt.Errorf("insights.ai-text-chat.feature-disabled")
+	}
+
+	// a 1-on-1 room only takes turns from its named participants; an observer uses public chat instead
+	if allowed := insightsservice.AIAgentAllowedParticipantIds(aiAgentFeatures); len(allowed) > 0 && !containsUserId(allowed, userId) {
+		logger.Warn("user is not allowed to talk to the AI agent")
+		return config.ErrAIAgentUserNotAllowed
+	}
+
+	// the session may run on any node of the cluster, so only its shared state decides
+	if s.aiAgentModel == nil || !s.aiAgentModel.IsAgentActive(s.ctx, roomId) {
+		logger.Warn("the AI agent is not running in this room")
+		return fmt.Errorf("ai-agent.errors.session-not-started")
+	}
+
+	userName := userId
+	if userInfo, _ := s.natsService.GetUserInfo(roomId, userId); userInfo.GetName() != "" {
+		userName = userInfo.GetName()
+	}
+	err := s.aiAgentModel.ForwardParticipantChatMessage(s.ctx, roomId, userId, userName, clampAIAgentChatText(req.GetText()))
+	if err != nil {
+		if errors.Is(err, config.ErrAIAgentNotRunning) {
+			logger.Warn("the AI agent is not running in this room")
+			return fmt.Errorf("ai-agent.errors.session-not-started")
+		}
+		logger.WithError(err).Error("failed to pass the chat message to the AI agent")
+		return err
+	}
+
+	// The client keeps its request pending until the last chunk of its stream id
+	// arrives; the agent's answer comes back as its own chat event.
+	streamId := req.GetStreamId()
+	if streamId == "" {
+		return nil
+	}
+	res := &plugnmeet.InsightsAITextChatStreamResult{
+		Id:          streamId,
+		IsLastChunk: true,
+		CreatedAt:   fmt.Sprintf("%d", time.Now().UnixMilli()),
+		RequestFrom: plugnmeet.InsightsAIRequestSource_INSIGHTS_AI_REQUEST_SOURCE_CHAT.Enum(),
+	}
+	if raw, err := protojson.Marshal(res); err == nil {
+		_ = s.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_RESP_INSIGHTS_AI_TEXT_CHAT, roomId, string(raw), &userId)
+	}
+
+	return nil
+}
+
 func (s *InsightsModel) EndAITextChat(roomId string) error {
 	metadata, err := s.natsService.GetRoomMetadataStruct(roomId)
 	if err != nil {
@@ -397,7 +500,7 @@ func (s *InsightsModel) EndAITextChat(roomId string) error {
 	}
 
 	aiTextChatFeatures := metadata.RoomFeatures.InsightsFeatures.GetAiFeatures().GetAiTextChatFeatures()
-	if aiTextChatFeatures == nil {
+	if aiTextChatFeatures == nil || !aiTextChatFeatures.IsEnabled {
 		return nil
 	}
 
@@ -418,15 +521,16 @@ func (s *InsightsModel) AIMeetingSummarizationConfig(req *plugnmeet.InsightsAIMe
 		return fmt.Errorf("empty room medata")
 	}
 
-	endToEndEncryptionFeatures := metadata.RoomFeatures.EndToEndEncryptionFeatures
-	if endToEndEncryptionFeatures.EnabledSelfInsertEncryptionKey {
+	endToEndEncryptionFeatures := metadata.GetRoomFeatures().GetEndToEndEncryptionFeatures()
+	if endToEndEncryptionFeatures.GetEnabledSelfInsertEncryptionKey() {
 		return fmt.Errorf("insights.feature-disable-while-e2ee-self-key-enabled")
 	}
-	insightsFeatures := metadata.RoomFeatures.InsightsFeatures
-	if !insightsFeatures.IsAllow || !insightsFeatures.AiFeatures.IsAllow || !insightsFeatures.AiFeatures.MeetingSummarizationFeatures.IsAllow {
+	insightsFeatures := metadata.GetRoomFeatures().GetInsightsFeatures()
+	aiFeatures := insightsFeatures.GetAiFeatures()
+	aiMeetingSummarizationFeatures := aiFeatures.GetMeetingSummarizationFeatures()
+	if !insightsFeatures.GetIsAllow() || !aiFeatures.GetIsAllow() || !aiMeetingSummarizationFeatures.GetIsAllow() {
 		return fmt.Errorf("insights feature wasn't enabled")
 	}
-	aiMeetingSummarizationFeatures := insightsFeatures.AiFeatures.MeetingSummarizationFeatures
 
 	aiMeetingSummarizationFeatures.IsEnabled = true
 	aiMeetingSummarizationFeatures.SummarizationPrompt = req.SummarizationPrompt
@@ -439,7 +543,7 @@ func (s *InsightsModel) AIMeetingSummarizationConfig(req *plugnmeet.InsightsAIMe
 		RoomE2EEKey:                  endToEndEncryptionFeatures.EncryptionKey,
 		CaptureAllParticipantsTracks: true,
 		HiddenAgent:                  true,
-		Options:                      []byte(aiMeetingSummarizationFeatures.SummarizationPrompt),
+		Options:                      []byte(aiMeetingSummarizationFeatures.GetSummarizationPrompt()),
 	}
 
 	err = s.ConfigureAgent(payload, 5*time.Second)
@@ -467,15 +571,29 @@ func (s *InsightsModel) EndEndAIMeetingSummarization(roomId string) error {
 	if metadata == nil {
 		return fmt.Errorf("empty room medata")
 	}
-
-	meetingSummarizationFeatures := metadata.RoomFeatures.InsightsFeatures.GetAiFeatures().GetMeetingSummarizationFeatures()
-	if meetingSummarizationFeatures == nil {
+	if !metadata.RoomFeatures.InsightsFeatures.GetAiFeatures().GetMeetingSummarizationFeatures().GetIsEnabled() {
 		return nil
 	}
 
-	err = s.EndRoomAgentTaskByServiceName(insights.ServiceTypeMeetingSummarizing, roomId, 5*time.Second)
+	if err := s.EndRoomAgentTaskByServiceName(insights.ServiceTypeMeetingSummarizing, roomId, 5*time.Second); err != nil {
+		return err
+	}
+
+	return s.broadcastEndAIMeetingSummarization(roomId)
+}
+
+func (s *InsightsModel) broadcastEndAIMeetingSummarization(roomId string) error {
+	metadata, err := s.natsService.GetRoomMetadataStruct(roomId)
 	if err != nil {
 		return err
+	}
+	if metadata == nil {
+		return fmt.Errorf("empty room medata")
+	}
+
+	meetingSummarizationFeatures := metadata.RoomFeatures.InsightsFeatures.GetAiFeatures().GetMeetingSummarizationFeatures()
+	if meetingSummarizationFeatures == nil || !meetingSummarizationFeatures.IsEnabled {
+		return nil
 	}
 
 	// analytics
@@ -483,4 +601,31 @@ func (s *InsightsModel) EndEndAIMeetingSummarization(roomId string) error {
 
 	meetingSummarizationFeatures.IsEnabled = false
 	return s.natsService.UpdateAndBroadcastRoomMetadata(roomId, metadata)
+}
+
+// StopRoomInsightsServices stops every active insights service in a running room, disables the insights flags in
+// the room metadata, and harvests the usage artifacts accumulated so far without closing the room itself.
+func (s *InsightsModel) StopRoomInsightsServices(ctx context.Context, roomId, roomSid string, dbTableId uint64) {
+	log := s.logger.WithFields(logrus.Fields{
+		"room_id":       roomId,
+		"room_sid":      roomSid,
+		"room_table_id": dbTableId,
+		"method":        "StopRoomInsightsServices",
+	})
+
+	if err := s.EndRoomAllAgentTasks(roomId); err != nil {
+		log.WithError(err).Warn("failed to stop insights room agents")
+	}
+
+	_ = s.broadcastEndTranscription(roomId)
+	_ = s.ChatEndTranslation(roomId)
+	_ = s.EndAITextChat(roomId)
+	_ = s.broadcastEndAIMeetingSummarization(roomId)
+
+	// If an AI agent session ran in this room and was not an auto-closing per-user breakout room,
+	// finalize its summary and usage artifact now.
+	s.aiAgentModel.FinalizeSession(ctx, dbTableId, roomId, roomSid)
+
+	// Harvest all remaining usage artifacts and clear the room's live cost key.
+	s.artifactModel.CreateAllRoomUsageArtifacts(roomId, roomSid, dbTableId, log)
 }

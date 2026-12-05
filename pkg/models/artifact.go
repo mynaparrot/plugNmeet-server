@@ -178,7 +178,7 @@ func (m *ArtifactModel) CreateAllRoomUsageArtifacts(roomId, roomSid string, room
 	isBreakout := roomInfo.IsBreakoutRoom != 0
 
 	if isBreakout {
-		parentRoomId, parentTableId, perr := ParseBreakoutParentRoomRef(roomInfo.ParentRoomID)
+		parentRoomId, parentTableId, perr := helpers.ParseBreakoutParentRoomRef(roomInfo.ParentRoomID)
 		if perr != nil {
 			log.WithError(perr).Error("failed to parse parent room reference for usage artifacts, skipping cost usage harvest")
 			return
@@ -221,6 +221,11 @@ func (m *ArtifactModel) CreateAllRoomUsageArtifacts(roomId, roomSid string, room
 	// AI Text Chat Usage (chat + summary)
 	if err := m.createAITextChatUsageArtifacts(roomId, ownerRoomId, ownerRoomSid, sourceTableId, ownerTableId, isBreakout, log); err != nil {
 		log.WithError(err).Error("failed to create AI text chat session usage artifact")
+	}
+
+	// The room's usage has been harvested into artifacts, so clear its live cost.
+	if err := m.rs.CleanupInsightsLiveCost(m.ctx, roomId); err != nil {
+		log.WithError(err).Warn("failed to clean up the insights live cost")
 	}
 }
 
@@ -304,4 +309,13 @@ func (m *ArtifactModel) createAndSaveArtifact(roomId, roomSid string, roomTableI
 func roundAndPointer(val float64, precision int) *float64 {
 	multiplier := math.Pow10(precision)
 	return new(math.Round(val*multiplier) / multiplier)
+}
+
+// optionalString converts an empty string into a nil pointer so that optional
+// proto fields are omitted instead of serialized as an empty value.
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }

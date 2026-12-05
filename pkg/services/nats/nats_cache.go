@@ -16,6 +16,9 @@ type CachedRoomEntry struct {
 	RoomInfo     *plugnmeet.NatsKvRoomInfo
 	LastRevision uint64
 	stop         chan struct{}
+	// synced is true once the room watcher finished replaying the existing
+	// bucket history, so the cache holds every key of the room bucket.
+	synced bool
 }
 
 type CachedUserInfoEntry struct {
@@ -123,10 +126,23 @@ func (ncs *NatsCacheService) addRoomWatcher(kv jetstream.KeyValue, bucket, roomI
 				}
 				if entry != nil {
 					ncs.dispatchRoomCacheUpdate(entry, roomId)
+				} else {
+					// a nil entry signals the end of the initial history replay
+					ncs.markRoomCacheSynced(roomId)
 				}
 			}
 		}
 	}()
+}
+
+// markRoomCacheSynced flags the room cache as fully populated.
+func (ncs *NatsCacheService) markRoomCacheSynced(roomId string) {
+	ncs.roomLock.Lock()
+	defer ncs.roomLock.Unlock()
+	if roomEntry, ok := ncs.roomsInfoStore[roomId]; ok {
+		roomEntry.synced = true
+		ncs.roomsInfoStore[roomId] = roomEntry
+	}
 }
 
 // dispatchRoomCacheUpdate inspects the key and routes the update to the correct cache handler.

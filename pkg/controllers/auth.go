@@ -50,6 +50,10 @@ func NewAuthController(args AuthControllerArgs) *AuthController {
 
 // HandleAuthHeaderCheck is a middleware to check API-KEY & HASH-SIGNATURE.
 func (ac *AuthController) HandleAuthHeaderCheck(c fiber.Ctx) error {
+	// this middleware only guards the server-to-server /auth group, so its caller is always an integrator,
+	// even when it is mounted without the route middleware
+	c.Locals(config.LocalsCallerKey, config.CallerIntegrator)
+
 	apiKey := c.Get("API-KEY")
 	signature := c.Get("HASH-SIGNATURE")
 
@@ -161,15 +165,14 @@ func (ac *AuthController) HandleVerifyHeaderToken(c fiber.Ctx) error {
 	return c.Next()
 }
 
-// sendAuthError sends a failed auth response. The HTTP status is non-2xx and
-// derived from the status code, and the body carries the status code. The message
-// comes from the caller: curated English for the server-to-server /auth
-// endpoints, an i18n key for the browser facing /api endpoints.
+// sendAuthError sends a failed auth response. The HTTP status is non-2xx and derived from the status code,
+// and the body carries the status code. The message comes from the caller: curated English plus the i18n key in msg_key
+// for the server-to-server /auth endpoints, the i18n key alone for the browser facing /api endpoints.
 func (ac *AuthController) sendAuthError(c fiber.Ctx, authErr error, statusCode plugnmeet.StatusCode) error {
 	if c.Get(fiber.HeaderContentType) == "application/protobuf" {
-		return utils.SendCommonErrorProtobufResponse(c, authErr.Error(), statusCode)
+		return sendCommonErrorProtobufResponse(c, authErr.Error(), statusCode)
 	}
-	return utils.SendCommonErrorJsonResponse(c, authErr.Error(), statusCode)
+	return sendCommonErrorJsonResponse(c, authErr.Error(), statusCode)
 }
 
 // sendVerifyTokenError sends a failed verify token response. The endpoint always
@@ -218,24 +221,12 @@ func (ac *AuthController) HandleVerifyToken(c fiber.Ctx) error {
 		return ac.sendVerifyTokenError(c, config.ErrAuthUserBlocked, plugnmeet.StatusCode_USER_BLOCKED)
 	}
 
-	rr, rInfo, meta := ac.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{
+	rr, _, meta := ac.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{
 		RoomId: roomId,
 	})
 
 	if !rr.GetIsActive() {
 		return ac.sendVerifyTokenError(c, config.ErrAuthRoomNotActive, plugnmeet.StatusCode_ROOM_NOT_ACTIVE)
-	}
-
-	// rInfo and meta are guaranteed to be non-nil if IsActive is true.
-	if rInfo.MaxParticipants > 0 {
-		onlineUsers, err := ac.NatsService.GetOnlineUsersId(roomId)
-		if err != nil {
-			ac.logAuthFailure(roomId, requestedUserId, "failed to fetch online users", err)
-			return ac.sendVerifyTokenError(c, config.ErrAuthUnexpected, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
-		}
-		if int64(len(onlineUsers)) >= int64(rInfo.MaxParticipants) {
-			return ac.sendVerifyTokenError(c, config.ErrAuthMaxParticipants, plugnmeet.StatusCode_CONFLICT)
-		}
 	}
 
 	enabledSelfInsertEncryptionKey := false

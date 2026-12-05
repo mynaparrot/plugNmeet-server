@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
 	"github.com/mynaparrot/plugnmeet-server/pkg/models"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
 	"github.com/nats-io/nats.go"
@@ -230,7 +230,7 @@ func (i *InsightsController) HandleGetSupportedLangs(c fiber.Ctx) error {
 		return utils.SendCommonProtobufResponse(c, false, err.Error())
 	}
 
-	langs, err := i.insightsModel.GetSupportedLanguagesForService(c.RequestCtx(), serviceType)
+	langs, err := i.insightsModel.GetSupportedLanguagesForService(c.Context(), serviceType)
 	if err != nil {
 		return utils.SendCommonProtobufResponse(c, false, err.Error())
 	}
@@ -276,7 +276,7 @@ func (i *InsightsController) HandleExecuteChatTranslation(c fiber.Ctx) error {
 		return utils.SendCommonProtobufResponse(c, false, err.Error())
 	}
 
-	result, err := i.insightsModel.ExecuteChatTranslation(c.RequestCtx(), req, roomId, requestedUserId)
+	result, err := i.insightsModel.ExecuteChatTranslation(c.Context(), req, roomId, requestedUserId)
 	if err != nil {
 		return utils.SendCommonProtobufResponse(c, false, err.Error())
 	}

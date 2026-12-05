@@ -83,6 +83,32 @@ func (ncs *NatsCacheService) getCachedRoomUserStatus(roomId, userId string) stri
 	return ""
 }
 
+// getCachedParticipantOccupancy counts the participants holding a
+// max_participants slot in the cache. ok is false when the room cache is
+// missing or has not finished syncing yet, i.e. the count can't be trusted.
+func (ncs *NatsCacheService) getCachedParticipantOccupancy(roomId, userId string) (occupied uint64, alreadyOccupying bool, ok bool) {
+	ncs.roomLock.RLock()
+	defer ncs.roomLock.RUnlock()
+
+	roomEntry, roomFound := ncs.roomsInfoStore[roomId]
+	rm, usersFound := ncs.roomUsersInfoStore[roomId]
+	if !roomFound || !usersFound || !roomEntry.synced {
+		return 0, false, false
+	}
+
+	for id, entry := range rm {
+		if isExemptFromParticipantLimit(id) || !isOccupyingParticipantStatus(entry.Status) {
+			continue
+		}
+		if id == userId {
+			return occupied, true, true
+		}
+		occupied++
+	}
+
+	return occupied, false, true
+}
+
 // getRoomUserIds reads user IDs from the unified cache, filtering by status.
 func (ncs *NatsCacheService) getRoomUserIds(roomId, filterStatus string) []string {
 	ncs.roomLock.RLock()

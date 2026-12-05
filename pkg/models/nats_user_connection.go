@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
 	"github.com/mynaparrot/plugnmeet-server/pkg/turn"
 	"github.com/sirupsen/logrus"
@@ -50,6 +51,13 @@ func (m *NatsModel) OnAfterUserJoined(roomId, userId, calledFrom string) {
 				log.WithError(err).Error("Failed to broadcast USER_JOINED event")
 			}
 
+			// a participant waiting for a free AI session slot may get one now
+			if m.breakoutModel != nil {
+				if meta, mErr := m.natsService.UnmarshalUserMetadata(userInfo.GetMetadata()); mErr == nil && meta.GetWaitForApproval() {
+					go m.breakoutModel.TryAdmitWaitingAISessionUsers(m.ctx, roomId)
+				}
+			}
+
 			// `status` is the state before this join: "added" on first join, "offline" on
 			// rejoin after the grace period, or "disconnected" on a quick reconnect.
 			// A quick reconnect means USER_LEFT was never recorded, so the USER_JOINED
@@ -65,16 +73,24 @@ func (m *NatsModel) OnAfterUserJoined(roomId, userId, calledFrom string) {
 					HsetValue: new(fmt.Sprintf("%d", time.Now().UnixMilli())),
 				})
 
-				roomInfo, err := m.natsService.GetRoomInfo(roomId)
-				if err != nil {
-					log.WithError(err).Error("Failed to get room info")
-				}
-				if roomInfo != nil {
-					if _, err := m.ds.IncrementOrDecrementNumParticipants(roomInfo.GetRoomSid(), "+"); err != nil {
-						log.WithError(err).Error("Failed to increment num participants")
+				// Internal agent bots are not human participants and must not
+				// affect the room's participant counter.
+				if !config.IsUserIdInternal(userId) {
+					roomInfo, err := m.natsService.GetRoomInfo(roomId)
+					if err != nil {
+						log.WithError(err).Error("Failed to get room info")
+					}
+					if roomInfo != nil {
+						if _, err := m.ds.IncrementOrDecrementNumParticipants(roomInfo.GetRoomSid(), "+"); err != nil {
+							log.WithError(err).Error("Failed to increment num participants")
+						}
 					}
 				}
 			}
+			// The AI agent hooks in after the USER_JOINED broadcast: a real user is
+			// now online, which may require a delegate or the agent itself.
+			go m.aiAgentModel.OnUserJoined(m.ctx, roomId, userId)
+
 			log.Info("Successfully processed user joined event")
 		} else if err != nil {
 			log.WithError(err).Warn("Could not get user info after join")
@@ -192,6 +208,14 @@ func (m *NatsModel) handleDelayedOfflineTasks(roomId, userId string, disconnecte
 		// Fallback if userInfo was not available initially.
 		_ = m.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_USER_OFFLINE, roomId, &plugnmeet.NatsKvUserInfo{UserId: userId, RoomId: roomId}, nil)
 	}
+
+	// The user is really gone, so let the AI agent re-select its delegate. An
+	// intentional leave (no grace period) ends an empty room at once; otherwise
+	// the empty-room grace timer keeps a refresh alive.
+	go m.aiAgentModel.OnUserLeft(m.ctx, roomId, userId, gracePeriod == 0)
+
+	// a participant left the queue or a session room, so refresh the waiting queue
+	go m.breakoutModel.TryAdmitWaitingAISessionUsers(m.ctx, roomId)
 
 	// If the room ended during Stage 1, skip Stage 2 and go straight to cleanup.
 	if roomEnded {

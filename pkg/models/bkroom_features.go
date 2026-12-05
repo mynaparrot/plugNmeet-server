@@ -8,8 +8,10 @@ import (
 	"strconv"
 	"strings"
 
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
 	"github.com/sirupsen/logrus"
 )
@@ -30,6 +32,43 @@ func isBreakoutChildRoomId(breakoutRoomId, parentRoomId string) bool {
 	return err == nil && idx > 0
 }
 
+// hasParentRoomReference reports whether the room's own metadata names
+// parentRoomId as its parent. The server writes that reference, so it is the
+// authoritative binding for rooms whose id does not follow the numeric pattern.
+func (m *BreakoutRoomModel) hasParentRoomReference(roomId, parentRoomId string) bool {
+	meta, err := m.natsService.GetRoomMetadataStruct(roomId)
+	if err != nil || !meta.GetIsBreakoutRoom() {
+		return false
+	}
+	plainParentRoomId, _, err := helpers.ParseBreakoutParentRoomRef(meta.GetParentRoomId())
+
+	return err == nil && plainParentRoomId == parentRoomId
+}
+
+// breakoutBlocksReturnToMainRoom reports whether a learner may not return to the
+// main room right now. A per-user 1-on-1 AI session room never returns to its
+// parent, because its learner started there. In a normal session only a running
+// breakout room can hold a learner back, so once the room has ended (the host
+// ended it or its duration ran out) the learner always gets back to the main room.
+func breakoutBlocksReturnToMainRoom(parentMeta, childMeta *plugnmeet.RoomMetadata, childActive bool) bool {
+	if childMeta == nil {
+		return false
+	}
+	if insightsservice.IsAutoPerUserAISessionRoom(parentMeta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()) {
+		return true
+	}
+	// the child metadata carries the same decision, so both sides always agree
+	if childMeta.GetRoomFeatures().GetBreakoutRoomFeatures().GetIsPerUserAiSession() {
+		return true
+	}
+	if !childActive {
+		return false
+	}
+	features := childMeta.GetRoomFeatures().GetBreakoutRoomFeatures()
+
+	return !features.GetAllowReturnToMainRoom() && !features.GetAllowSelfSelect()
+}
+
 // BackToMainRoom issues a fresh parent-room join token for a participant
 // returning from a breakout room. The parent comes from the client-supplied parent_room_id.
 func (m *BreakoutRoomModel) BackToMainRoom(ctx context.Context, r *plugnmeet.BackToMainRoomReq) (string, error) {
@@ -43,7 +82,9 @@ func (m *BreakoutRoomModel) BackToMainRoom(ctx context.Context, r *plugnmeet.Bac
 
 	// Bind the client-supplied parent room id to the caller's actual breakout:
 	// breakout ids are <parentRoomId>-<n>, so the caller's room must be a child of it.
-	if !isBreakoutChildRoomId(r.RoomId, r.ParentRoomId) {
+	// A per-user AI room is named after its participant, so its own metadata is
+	// the reference there.
+	if !isBreakoutChildRoomId(r.RoomId, r.ParentRoomId) && !m.hasParentRoomReference(r.RoomId, r.ParentRoomId) {
 		log.Warn("parent room id does not match the caller's breakout room")
 		return "", config.ErrBkRoomUnexpectedError
 	}
@@ -78,6 +119,21 @@ func (m *BreakoutRoomModel) BackToMainRoom(ctx context.Context, r *plugnmeet.Bac
 	if p == nil || pmeta == nil {
 		log.Error("failed to get user info from main room")
 		return "", config.ErrBkRoomUnexpectedError
+	}
+	// A learner of a per-user 1-on-1 AI session (or of a breakout room that is
+	// still running with returning disabled) must not mint a main room token;
+	// an admin may always return.
+	if !pmeta.GetIsAdmin() {
+		childRoom, childMeta, cErr := m.natsService.GetRoomInfoWithMetadata(r.RoomId)
+		if cErr != nil || childMeta == nil {
+			log.WithError(cErr).Error("failed to get the breakout room info")
+			return "", config.ErrBkRoomUnexpectedError
+		}
+		childActive := childRoom != nil && m.natsService.IsRoomStatusActive(childRoom.Status)
+		if breakoutBlocksReturnToMainRoom(mainMeta, childMeta, childActive) {
+			log.Warn("return to main room is not allowed for this participant")
+			return "", config.ErrBkRoomReturnToMainRoomNotAllowed
+		}
 	}
 	// let GetPNMJoinToken to set IsPresenter value
 	pmeta.IsPresenter = false

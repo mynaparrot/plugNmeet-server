@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
-	"github.com/mynaparrot/plugnmeet-server/pkg/insights"
-	insightsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/insights"
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"github.com/nats-io/nats.go"
 	"google.golang.org/protobuf/proto"
@@ -203,13 +203,13 @@ func (s *InsightsModel) manageLocalAgent(payload *insights.InsightsTaskPayload, 
 
 	args := &insightsservice.RoomAgentArgs{
 		Ctx:             s.ctx,
-		AppConf:         s.appConfig,
+		AppConf:         s.insightsAppConf,
 		NatsConn:        s.natsConn,
 		JS:              s.js,
 		ServiceConfig:   serviceConfig,
 		ProviderAccount: targetAccount,
-		NatsService:     s.natsService,
-		RedisService:    s.redisService,
+		Broadcaster:     s.natsService,
+		Store:           s.redisService.Store,
 		Logger:          s.logger,
 		Payload:         payload,
 	}
@@ -297,6 +297,8 @@ func (s *InsightsModel) shutdownAndRemoveAgent(key string) bool {
 		switch serviceType {
 		case insights.ServiceTypeTranscription:
 			_ = s.broadcastEndTranscription(roomId)
+		case insights.ServiceTypeMeetingSummarizing:
+			_ = s.broadcastEndAIMeetingSummarization(roomId)
 		}
 	}
 	return ok

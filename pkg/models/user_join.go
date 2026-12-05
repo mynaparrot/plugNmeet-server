@@ -2,11 +2,13 @@ package models
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
@@ -125,22 +127,33 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 	if g.UserInfo.IsAdmin {
 		g.UserInfo.UserMetadata.IsAdmin = true
 		g.UserInfo.UserMetadata.WaitForApproval = false
-
-		// check current room users to make presenter
-		if err := m.CreateNewPresenter(g); err != nil {
-			log.WithError(err).Errorln("failed to create new presenter")
-			return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
-		}
-
-		// by default, no lock for admin user
 		g.UserInfo.UserMetadata.LockSettings = new(plugnmeet.LockSettings)
-		// except for whiteboard, which should follow as room settings for non-presenter
-		// otherwise UI become confusion during allowing other admin to draw on whiteboard
-		// admin can always take over the whiteboard
-		if !g.UserInfo.UserMetadata.GetIsPresenter() {
-			g.UserInfo.UserMetadata.LockSettings.LockWhiteboard = meta.DefaultLockSettings.LockWhiteboard
+
+		if !insightsservice.IsOneOnOneAIAgentRoom(meta) {
+			// check current room users to make presenter
+			if err := m.CreateNewPresenter(g); err != nil {
+				log.WithError(err).Errorln("failed to create new presenter")
+				return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
+			}
+			// except for whiteboard, which should follow as room settings for non-presenter
+			// otherwise UI become confusion during allowing other admin to draw on whiteboard
+			// admin can always take over the whiteboard
+			if !g.UserInfo.UserMetadata.GetIsPresenter() {
+				if roomLocks := meta.GetDefaultLockSettings(); roomLocks != nil {
+					g.UserInfo.UserMetadata.LockSettings.LockWhiteboard = roomLocks.LockWhiteboard
+				}
+			}
 		}
 	} else {
+		// only the pre-authorized participants of an AI agent session may join
+		aiFeatures := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+		if allowedIds := insightsservice.AIAgentAllowedParticipantIds(aiFeatures); aiFeatures.GetIsAllow() && len(allowedIds) > 0 {
+			if !containsUserId(allowedIds, g.GetUserInfo().GetUserId()) {
+				log.Warnln("user is not allowed to join this AI session")
+				return plugnmeet.StatusCode_INVALID_PARAMETERS, "", config.ErrAIAgentUserNotAllowed
+			}
+		}
+
 		m.AssignLockSettingsToUser(meta, g)
 
 		// if waiting room features active then we won't allow direct access
@@ -149,18 +162,70 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 		}
 	}
 
+	// a 1-on-1 AI agent room is owned by the agent, whoever joins it
+	lockAIAgentRoomWorkspace(meta, g)
+
 	if g.UserInfo.UserMetadata.RecordWebcam == nil {
 		g.UserInfo.UserMetadata.RecordWebcam = new(true)
 	}
 
-	// Step 9: Add the user's information to the NATS key-value store for the room.
-	err = m.natsService.AddUser(g.RoomId, g.UserInfo.UserId, g.UserInfo.Name, g.UserInfo.IsAdmin, g.UserInfo.UserMetadata.IsPresenter, g.UserInfo.UserMetadata, g.UserInfo.ClientType)
+	// Step 9: a per-user AI session runs in the participant's own 1-on-1 room,
+	// so the token must target that room instead of the parent lobby.
+	if !backToMainRoom {
+		perUserRoomId, perUserErr := m.perUserAISessionRoom(ctx, g, meta, m.breakoutModel.EnsurePerUserAIBreakoutRoom, log)
+		if perUserErr != nil {
+			log.WithError(perUserErr).Errorln("failed to prepare the per-user AI session room")
+			// a full session is user-facing; any other failure is operational and
+			// must not leak a breakout-room sentinel into the join response
+			if errors.Is(perUserErr, config.ErrAIAgentSessionsFull) {
+				return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", perUserErr
+			}
+			return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
+		}
+		if perUserRoomId != "" {
+			g.RoomId = perUserRoomId
+			log = log.WithField("room_id", perUserRoomId)
+			// the 1-on-1 room carries its own, stricter lock settings
+			m.AssignLockSettingsToUserFromRoom(g)
+			// a rejoin must not leave the previous connection in the room behind
+			if status, sErr := m.natsService.GetRoomUserStatus(perUserRoomId, g.GetUserInfo().GetUserId()); sErr == nil && status == natsservice.UserStatusOnline {
+				_, _ = m.RemoveParticipant(&plugnmeet.RemoveParticipantReq{
+					RoomId: perUserRoomId,
+					UserId: g.GetUserInfo().GetUserId(),
+					Msg:    "notifications.room-disconnected-duplicate-entry",
+				})
+				m.waitForUserToBeOffline(ctx, perUserRoomId, g.GetUserInfo().GetUserId(), log)
+			}
+
+			// the per-user room has its own limits, not the parent lobby's
+			rInfo, meta, err = m.natsService.GetRoomInfoWithMetadata(perUserRoomId)
+			if err != nil || rInfo == nil {
+				log.WithError(err).Errorln("failed to get per-user room info")
+				return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
+			}
+		}
+	}
+
+	// the lobby of an open per-user AI session is limited by its session slots instead
+	var maxParticipants uint64
+	if rInfo.MaxParticipants > 0 && !insightsservice.IsOpenPerUserAISessionParent(meta) {
+		maxParticipants = rInfo.MaxParticipants
+	}
+
+	// Step 10: Add the user's information to the NATS key-value store for the room,
+	// atomically with the max_participants check so two joins cannot oversubscribe it.
+	err = m.natsService.AdmitParticipant(g.RoomId, g.UserInfo.UserId, maxParticipants, func() error {
+		return m.natsService.AddUser(g.RoomId, g.UserInfo.UserId, g.UserInfo.Name, g.UserInfo.IsAdmin, g.UserInfo.UserMetadata.IsPresenter, g.UserInfo.UserMetadata, g.UserInfo.ClientType)
+	})
 	if err != nil {
+		if errors.Is(err, config.ErrAuthMaxParticipants) {
+			return plugnmeet.StatusCode_CONFLICT, "", config.ErrAuthMaxParticipants
+		}
 		log.WithError(err).Errorln("failed to add user to nats")
 		return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
 	}
 
-	// Step 10: Generate and return the final JWT for the client to use.
+	// Step 11: Generate and return the final JWT for the client to use.
 	c := &plugnmeet.PlugNmeetTokenClaims{
 		Name:       g.UserInfo.Name,
 		UserId:     g.UserInfo.UserId,
@@ -178,6 +243,128 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 
 	log.Infoln("Successfully generated pnm join token")
 	return plugnmeet.StatusCode_SUCCESS, token, nil
+}
+
+// AssignLockSettingsToUserFromRoom re-applies the lock settings after the user
+// was moved to another room of the same session.
+func (m *UserModel) AssignLockSettingsToUserFromRoom(g *plugnmeet.GenerateTokenReq) {
+	meta, err := m.natsService.GetRoomMetadataStruct(g.GetRoomId())
+	if err != nil || meta == nil {
+		return
+	}
+
+	g.UserInfo.UserMetadata.LockSettings = new(plugnmeet.LockSettings)
+	m.AssignLockSettingsToUser(meta, g)
+	lockAIAgentRoomWorkspace(meta, g)
+}
+
+// lockAIAgentRoomWorkspace locks the workspace in a 1-on-1 AI agent room, where the agent owns the whiteboard and the notepad.
+// It overrides whatever lock settings the user already carried, e.g. from the parent lobby, and mutes anyone who joins
+// only to observe someone else's session.
+func lockAIAgentRoomWorkspace(meta *plugnmeet.RoomMetadata, g *plugnmeet.GenerateTokenReq) {
+	if !insightsservice.IsOneOnOneAIAgentRoom(meta) {
+		return
+	}
+	if g.UserInfo.UserMetadata.LockSettings == nil {
+		g.UserInfo.UserMetadata.LockSettings = new(plugnmeet.LockSettings)
+	}
+
+	g.UserInfo.UserMetadata.IsPresenter = false
+	g.UserInfo.UserMetadata.WaitForApproval = false
+	g.UserInfo.UserMetadata.LockSettings.LockWhiteboard = new(true)
+	g.UserInfo.UserMetadata.LockSettings.LockSharedNotepad = new(true)
+
+	// only the named participant talks to the agent; an observer, typically an admin, joins with the microphone locked
+	if allowed := insightsservice.AIAgentAllowedParticipantIds(meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()); len(allowed) > 0 && !containsUserId(allowed, g.GetUserInfo().GetUserId()) {
+		g.UserInfo.UserMetadata.LockSettings.LockMicrophone = new(true)
+	}
+}
+
+// adminAISessionPreCreate reports whether an admin's own 1-on-1 room should be
+// pre-created: only when the room runs auto per-user sessions and the admin is
+// explicitly pre-authorized. An observer admin must not hold a session slot.
+func adminAISessionPreCreate(f *plugnmeet.InsightsAIAgentFeatures, userId string) bool {
+	return insightsservice.IsAutoPerUserAISessionRoom(f) && containsUserId(insightsservice.AIAgentAllowedParticipantIds(f), userId)
+}
+
+// ensurePerUserRoomFn returns the participant's own 1-on-1 AI session room.
+type ensurePerUserRoomFn func(ctx context.Context, parentRoomId, userId, userName, previousSessionContext string) (string, error)
+
+// perUserAISessionRoom returns the participant's own 1-on-1 AI room of an auto
+// per-user session, or an empty id when the participant joins the requested room.
+func (m *UserModel) perUserAISessionRoom(ctx context.Context, g *plugnmeet.GenerateTokenReq, meta *plugnmeet.RoomMetadata, ensure ensurePerUserRoomFn, log *logrus.Entry) (string, error) {
+	aiFeatures := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+	if !insightsservice.IsAutoPerUserAISessionRoom(aiFeatures) || meta.GetIsBreakoutRoom() {
+		return "", nil
+	}
+	userId := g.GetUserInfo().GetUserId()
+	if config.IsUserIdInternal(userId) {
+		return "", nil
+	}
+
+	parentRoomId := g.GetRoomId()
+	if g.GetUserInfo().GetIsAdmin() {
+		// the admin stays in the main room; their own room is only prepared ahead
+		// of time, so a failure here must not block the join
+		if adminAISessionPreCreate(aiFeatures, userId) {
+			if _, err := ensure(ctx, parentRoomId, userId, g.GetUserInfo().GetName(), g.GetUserInfo().GetUserMetadata().GetPreviousSessionContext()); err != nil {
+				log.WithError(err).Warnln("failed to pre-create the admin's 1-on-1 AI session room")
+			}
+		}
+		return "", nil
+	}
+
+	if aiFeatures.GetSessionMode() == plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER {
+		return m.openPerUserAISessionRoom(ctx, g, parentRoomId, ensure, log)
+	}
+
+	if err := m.addUserToParentRoom(g, parentRoomId, log); err != nil {
+		return "", err
+	}
+
+	return ensure(ctx, parentRoomId, userId, g.GetUserInfo().GetName(), g.GetUserInfo().GetUserMetadata().GetPreviousSessionContext())
+}
+
+// openPerUserAISessionRoom gives the participant their own room of an open
+// per-user AI session, or queues them in the parent room until a slot frees up.
+func (m *UserModel) openPerUserAISessionRoom(ctx context.Context, g *plugnmeet.GenerateTokenReq, parentRoomId string, ensure ensurePerUserRoomFn, log *logrus.Entry) (string, error) {
+	userId := g.GetUserInfo().GetUserId()
+
+	// an already open child room is a rejoin and wins over the queue
+	if !m.breakoutModel.HasPerUserAIBreakoutRoom(parentRoomId, userId) && m.breakoutModel.hasWaitingAISessionUsers(parentRoomId, userId) {
+		log.Info("participants are waiting for an AI session slot, queueing this user")
+		g.UserInfo.UserMetadata.WaitForApproval = true
+		return "", nil
+	}
+
+	// the child room looks the participant up in the parent room
+	if err := m.addUserToParentRoom(g, parentRoomId, log); err != nil {
+		return "", err
+	}
+	g.UserInfo.UserMetadata.WaitForApproval = false
+
+	childRoomId, err := ensure(ctx, parentRoomId, userId, g.UserInfo.GetName(), g.UserInfo.UserMetadata.GetPreviousSessionContext())
+	if err != nil {
+		if errors.Is(err, config.ErrAIAgentSessionsFull) {
+			log.Info("no AI session slot is free, queueing this user")
+			g.UserInfo.UserMetadata.WaitForApproval = true
+			return "", nil
+		}
+		return "", err
+	}
+
+	return childRoomId, nil
+}
+
+// addUserToParentRoom registers the participant in the parent room, so their
+// child room can look them up there.
+func (m *UserModel) addUserToParentRoom(g *plugnmeet.GenerateTokenReq, parentRoomId string, log *logrus.Entry) error {
+	err := m.natsService.AddUser(parentRoomId, g.UserInfo.UserId, g.UserInfo.Name, g.UserInfo.IsAdmin, g.UserInfo.UserMetadata.IsPresenter, g.UserInfo.UserMetadata, g.UserInfo.ClientType)
+	if err != nil {
+		log.WithError(err).Errorln("failed to add user to the parent room")
+		return config.ErrUserUnexpectedError
+	}
+	return nil
 }
 
 // waitForUserToBeOffline polls until the user's status is no longer "online".
