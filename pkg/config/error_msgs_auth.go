@@ -101,6 +101,7 @@ const (
 	MsgAuthPastRoomsFetchFailed        = "The past rooms could not be fetched."
 	MsgAuthUserInfoRequired            = "user_info is required."
 	MsgAuthUserBlocked                 = "The user is blocked in this room."
+	MsgAuthMaxParticipants             = "The meeting is full. You cannot join at this time."
 	MsgAuthJoinTokenFailed             = "The join token could not be generated."
 	MsgAuthReservedName                = "The user name is reserved."
 	MsgAuthReservedUserId              = "The user_id is reserved."
@@ -207,6 +208,7 @@ var integratorMsgs = map[string]string{
 	ErrUserInvalidRequest.Error():          MsgAuthInvalidRequest,
 	ErrUserInfoRequired.Error():            MsgAuthUserInfoRequired,
 	ErrAuthUserBlocked.Error():             MsgAuthUserBlocked,
+	ErrAuthMaxParticipants.Error():         MsgAuthMaxParticipants,
 	ErrUserUnexpectedError.Error():         MsgIntegratorUnexpected,
 	ErrUserRoomInfoNotFound.Error():        MsgAuthRoomNotFound,
 	ErrUserRoomNotRunning.Error():          MsgAuthRoomNotActive,

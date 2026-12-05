@@ -98,6 +98,7 @@ func TestAuthApiErrorKeysAreMapped(t *testing.T) {
 		ErrAnalyticsFetchFailed,
 		ErrAIAgentUserNotAllowed,
 		ErrAIAgentSessionsFull,
+		ErrAuthMaxParticipants,
 		NoOnlineUserFound,
 		NoOnlineAdminFound,
 	}
