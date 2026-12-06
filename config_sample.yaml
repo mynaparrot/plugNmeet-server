@@ -429,6 +429,25 @@ insights:
     #     default:
     #       price_per_million_characters: 15.00
 
+    # OpenAI: a Realtime model streams the speech and bills per token, so its
+    # rate is keyed by model. "default" prices characters and applies to an
+    # explicitly configured legacy Speech API model only; a Realtime request is
+    # never billed per character.
+    # speech-synthesis:
+    #   provider: "openai"
+    #   id: "default-openai-creds"
+    #   options:
+    #     model: "gpt-realtime-2.1-mini"  # default; Realtime API, PCM output
+    #     default_voice: "alloy"          # default; e.g. marin, shimmer
+    #   pricing:
+    #     gpt-realtime-2.1-mini:
+    #       input_price_per_million_tokens: 0.60
+    #       cached_input_price_per_million_tokens: 0.06
+    #       output_price_per_million_tokens: 2.40
+    #       audio_output_price_per_million_tokens: 20.00
+    #     # default:
+    #     #   price_per_million_characters: <Speech API rate>
+
     ai_text_chat:
       provider: "google"
       id: "default-gemini-creds"
@@ -534,7 +553,7 @@ insights:
     #     # Live: set live_model instead of realtime_model. The speech model never
     #     # sees the tools, so delegation_model is required and the server refuses
     #     # to start without it.
-    #     # live_model: "gpt-live-1"
+    #     # live_model: "gpt-live-1.1"
     #     # delegation_model: "gpt-6-luna"
     #     # Text model used once at room end to refine AI_AGENT_SESSION_SUMMARY.
     #     # summarize_model: "gpt-5.4-mini"
