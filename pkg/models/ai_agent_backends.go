@@ -45,13 +45,14 @@ func (b aiAgentPollBackend) CreatePoll(ctx context.Context, roomID, question str
 	if err := b.ensurePollsActive(roomID); err != nil {
 		return "", err
 	}
-	b.closeRunningPolls(ctx, roomID)
+	if b.isOneOnOneAIAgentRoom(roomID) {
+		b.closeRunningPolls(ctx, roomID)
+	}
 
 	return b.m.pollModel.CreatePoll(newPollCreateReq(roomID, question, options, isTextAnswer))
 }
 
-// closeRunningPolls closes whatever poll or quiz is still open in the room,
-// so a new one from the agent never piles up behind a running poll.
+// closeRunningPolls closes every poll or quiz that is still running in the room.
 func (b aiAgentPollBackend) closeRunningPolls(ctx context.Context, roomID string) {
 	polls, err := b.m.pollModel.rs.GetRoomPolls(roomID)
 	if err != nil {
@@ -60,6 +61,17 @@ func (b aiAgentPollBackend) closeRunningPolls(ctx context.Context, roomID string
 	for _, pollID := range runningPollIDs(polls) {
 		_ = b.ClosePoll(ctx, roomID, pollID)
 	}
+}
+
+// isOneOnOneAIAgentRoom reports whether the room is a private 1-on-1 AI session, where a new poll replaces the running one.
+// A room without readable metadata is treated as a normal room.
+func (b aiAgentPollBackend) isOneOnOneAIAgentRoom(roomID string) bool {
+	meta, err := b.m.natsService.GetRoomMetadataStruct(roomID)
+	if err != nil || meta == nil {
+		return false
+	}
+
+	return insightsservice.IsOneOnOneAIAgentRoom(meta)
 }
 
 // runningPollIDs filters the ids of the polls that are still running.
@@ -108,7 +120,9 @@ func (b aiAgentPollBackend) CreateQuiz(ctx context.Context, roomID, question str
 	if err := b.ensurePollsActive(roomID); err != nil {
 		return "", err
 	}
-	b.closeRunningPolls(ctx, roomID)
+	if b.isOneOnOneAIAgentRoom(roomID) {
+		b.closeRunningPolls(ctx, roomID)
+	}
 
 	opts := make([]*plugnmeet.CreatePollOptions, 0, len(options))
 	for i, text := range options {

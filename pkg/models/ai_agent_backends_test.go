@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
+	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -749,8 +751,7 @@ func TestAIAgentControlsWorkspace(t *testing.T) {
 	}
 }
 
-// A new poll or quiz from the agent closes the room's open polls first, so
-// multiple polls never run at the same time.
+// runningPollIDs selects the polls a 1-on-1 AI session room sweep has to close.
 func TestRunningPollIDs(t *testing.T) {
 	got := runningPollIDs([]*plugnmeet.PollInfo{
 		{Id: "running-1", IsRunning: true},
@@ -763,4 +764,178 @@ func TestRunningPollIDs(t *testing.T) {
 	if want := []string{"running-1", "running-2"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("runningPollIDs() = %v, want %v", got, want)
 	}
+}
+
+// pollLifecycleRoomMeta returns a room with polls allowed and already active.
+// The 1-on-1 variant is the only room type where a new poll replaces the
+// running one.
+func pollLifecycleRoomMeta(oneOnOne bool) *plugnmeet.RoomMetadata {
+	meta := &plugnmeet.RoomMetadata{
+		RoomFeatures: &plugnmeet.RoomCreateFeatures{
+			PollsFeatures: &plugnmeet.PollsFeatures{IsAllow: true, IsActive: true},
+		},
+	}
+	if oneOnOne {
+		meta.IsBreakoutRoom = true
+		meta.RoomFeatures.InsightsFeatures = &plugnmeet.InsightsFeatures{
+			AiAgentFeatures: &plugnmeet.InsightsAIAgentFeatures{IsAllow: true},
+		}
+	}
+
+	return meta
+}
+
+// newPollLifecycleTestModel wires the real Redis poll store and a room the
+// backends can read; a nil meta models a room without metadata.
+func newPollLifecycleTestModel(t *testing.T, meta *plugnmeet.RoomMetadata) *AIAgentModel {
+	t.Helper()
+
+	var m *AIAgentModel
+	if meta == nil {
+		m = newAIAgentTestModel(newAIAgentTestRedis(t))
+	} else {
+		m, _ = newWorkspaceUnlockTestModel(t, meta)
+	}
+
+	logger := logrus.New()
+	m.pollModel = &PollModel{
+		natsService:    m.natsService,
+		rs:             redisservice.New(redisservice.Args{Ctx: context.Background(), Rc: m.rds, App: m.appConfig, Logger: logger}),
+		analyticsModel: &AnalyticsModel{app: m.appConfig},
+		logger:         logger.WithField("model", "poll"),
+	}
+
+	return m
+}
+
+// pollRunningStates maps every stored poll of the room to its running flag.
+func pollRunningStates(t *testing.T, m *AIAgentModel, roomID string) map[string]bool {
+	t.Helper()
+
+	polls, err := m.pollModel.rs.GetRoomPolls(roomID)
+	if err != nil {
+		t.Fatalf("GetRoomPolls(%s): %v", roomID, err)
+	}
+	states := make(map[string]bool, len(polls))
+	for _, p := range polls {
+		states[p.GetId()] = p.GetIsRunning()
+	}
+
+	return states
+}
+
+func assertPollsRunning(t *testing.T, states map[string]bool, wantIDs ...string) {
+	t.Helper()
+
+	want := make(map[string]bool, len(wantIDs))
+	for _, id := range wantIDs {
+		want[id] = true
+		if !states[id] {
+			t.Fatalf("poll %s running = %v (stored = %v), want running", id, states[id], states)
+		}
+	}
+	for id, running := range states {
+		if running && !want[id] {
+			t.Fatalf("poll %s is running, stored polls = %v, want only %v", id, states, wantIDs)
+		}
+	}
+}
+
+// The reported normal-room sequence: a text chat creates one quiz after the
+// other, and every quiz must stay running because only a 1-on-1 AI session
+// room replaces the open poll.
+func TestCreateQuizInANormalRoomKeepsEveryQuizRunning(t *testing.T) {
+	m := newPollLifecycleTestModel(t, pollLifecycleRoomMeta(false))
+	backend := aiAgentPollBackend{m: m}
+	ctx := context.Background()
+
+	ids := make([]string, 0, 5)
+	for i := 1; i <= 5; i++ {
+		id, err := backend.CreateQuiz(ctx, "room-1", fmt.Sprintf("quiz %d", i), []string{"a", "b"}, 0)
+		if err != nil {
+			t.Fatalf("CreateQuiz %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+	assertPollsRunning(t, pollRunningStates(t, m, "room-1"), ids...)
+
+	// An explicit close still closes exactly the requested quiz.
+	if err := backend.ClosePoll(ctx, "room-1", ids[0]); err != nil {
+		t.Fatalf("ClosePoll: %v", err)
+	}
+	states := pollRunningStates(t, m, "room-1")
+	if states[ids[0]] {
+		t.Fatal("ClosePoll must close the requested quiz")
+	}
+	assertPollsRunning(t, states, ids[1:]...)
+
+	// The general helper stays unconditional: an explicit close-all closes
+	// everything even in a normal room, where creation closed nothing.
+	backend.closeRunningPolls(ctx, "room-1")
+	assertPollsRunning(t, pollRunningStates(t, m, "room-1"))
+}
+
+// In a 1-on-1 AI session room the next quiz replaces the running one, so the
+// board never piles up quizzes.
+func TestCreateQuizInAnAISessionRoomClosesThePreviousQuiz(t *testing.T) {
+	m := newPollLifecycleTestModel(t, pollLifecycleRoomMeta(true))
+	backend := aiAgentPollBackend{m: m}
+	ctx := context.Background()
+
+	first, err := backend.CreateQuiz(ctx, "room-1", "first", []string{"a", "b"}, 0)
+	if err != nil {
+		t.Fatalf("first CreateQuiz: %v", err)
+	}
+	second, err := backend.CreateQuiz(ctx, "room-1", "second", []string{"a", "b"}, 1)
+	if err != nil {
+		t.Fatalf("second CreateQuiz: %v", err)
+	}
+
+	states := pollRunningStates(t, m, "room-1")
+	if states[first] {
+		t.Fatal("the previous quiz must be closed by the new one")
+	}
+	assertPollsRunning(t, states, second)
+}
+
+// A normal-room poll goes through the same shared policy: the running quiz is
+// left untouched.
+func TestCreatePollInANormalRoomKeepsTheRunningQuiz(t *testing.T) {
+	m := newPollLifecycleTestModel(t, pollLifecycleRoomMeta(false))
+	backend := aiAgentPollBackend{m: m}
+	ctx := context.Background()
+
+	quizID, err := backend.CreateQuiz(ctx, "room-1", "quiz", []string{"a", "b"}, 0)
+	if err != nil {
+		t.Fatalf("CreateQuiz: %v", err)
+	}
+	pollID, err := backend.CreatePoll(ctx, "room-1", "poll", []string{"a", "b"}, false)
+	if err != nil {
+		t.Fatalf("CreatePoll: %v", err)
+	}
+
+	assertPollsRunning(t, pollRunningStates(t, m, "room-1"), quizID, pollID)
+
+	// The close-before-create policy alone skips the room; the general helper
+	// still closes both polls.
+	backend.closeRunningPolls(ctx, "room-1")
+	assertPollsRunning(t, pollRunningStates(t, m, "room-1"))
+}
+
+// Without room metadata the policy fails safe and closes nothing.
+func TestCreateInARoomWithoutMetadataKeepsPollsRunning(t *testing.T) {
+	m := newPollLifecycleTestModel(t, nil)
+	backend := aiAgentPollBackend{m: m}
+	ctx := context.Background()
+
+	quizID, err := backend.CreateQuiz(ctx, "room-1", "quiz", []string{"a", "b"}, 0)
+	if err != nil {
+		t.Fatalf("CreateQuiz: %v", err)
+	}
+	pollID, err := backend.CreatePoll(ctx, "room-1", "poll", []string{"a", "b"}, false)
+	if err != nil {
+		t.Fatalf("CreatePoll: %v", err)
+	}
+
+	assertPollsRunning(t, pollRunningStates(t, m, "room-1"), quizID, pollID)
 }
