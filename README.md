@@ -10,6 +10,8 @@ Have questions or ideas? [Join our developer community on Discord](https://disco
 
 ## Native Agentic AI & Multimodal Capabilities
 
+![AI agent on camera as a real-time video avatar, presenting and drawing on the shared whiteboard during a live session](./github_files/ai-agent/ai-agent-product-demo.jpeg)
+
 Plug-N-Meet treats the AI as a **first-class participant inside the room**, with its own identity, permissions, microphone, whiteboard write/vision access, and shared-note access. It is not a sidebar chatbot bolted onto a meeting — it can act.
 
 *   **Autonomous 1-on-1 Voice & Vision Agent (Virtual Teacher / Assistant)**: Launch a dedicated AI participant that holds a real, spoken conversation with a single participant over **native bidirectional Realtime audio** — **OpenAI Realtime** and **Google Gemini Live**, with instant barge-in — not a slow chained `speech-to-text → LLM → text-to-speech` pipeline. On the **Whiteboard** it draws diagrams, shapes, and text and points at things with a laser cursor, and it visually inspects what the participant drew or wrote on the **Whiteboard canvas** (not a camera feed or screen share). It answers questions, walks through a topic step by step, stays strictly within a server-enforced topic boundary, and generates a structured `AI_AGENT_SESSION_SUMMARY` artifact so the conversation can continue across multiple sessions.
@@ -17,6 +19,16 @@ Plug-N-Meet treats the AI as a **first-class participant inside the room**, with
 *   **Moderator AI Co-Pilot (`ai_text_chat`)**: A moderator-facing co-pilot built into the client and the **Shared Notepad**, which it reads and writes. It understands the meeting context, answers questions about the discussion, inspects and draws on the **Whiteboard**, drafts and previews **Quizzes/Polls** before they are published, and manages **Breakout Rooms** and room settings — all through the same insights/streaming endpoint used by the rest of the AI features.
 *   **External MCP (Model Context Protocol) & Web Knowledge**: Connect the agent to external **MCP** servers to give it real tools and real knowledge — search the web, query documentation or a knowledge base, look up records, and call backend APIs. Agent capabilities are configurable per deployment, so you decide which servers, tools, and data sources are in scope.
 *   **Live Speech-to-Text, Spoken Translation & Meeting Summarization**: Continuous real-time transcription of the meeting, spoken translation of speech into other languages, and automated end-of-meeting summaries with action items and artifacts — all exposed through the Artifacts API so you can build on top of the results.
+
+**More views of the AI agent in action** — live quiz, timed whiteboard, whiteboard + shared notepad
+
+<table>
+  <tr>
+    <td width="33%" valign="top"><a href="./github_files/ai-agent/poll.png"><img src="./github_files/ai-agent/poll_thumb.png" alt="A live quiz in the session where the agent sees each submitted answer and responds to it"></a><br><em>A live quiz: the agent sees each submitted answer and responds to it.</em></td>
+    <td width="33%" valign="top"><a href="./github_files/ai-agent/timer_with_whiteboard.png"><img src="./github_files/ai-agent/timer_with_whiteboard_thumb.png" alt="A timed whiteboard exercise with the live countdown timer running during the session"></a><br><em>A timed whiteboard exercise with the live countdown timer.</em></td>
+    <td width="33%" valign="top"><a href="./github_files/ai-agent/whiteboard_with_shared_notepad.png"><img src="./github_files/ai-agent/whiteboard_with_shared_notepad_thumb.png" alt="The interactive whiteboard with the agent's drawing next to the shared notepad where it writes step by step"></a><br><em>The agent's drawing on the whiteboard, next to the shared notepad where it writes step by step.</em></td>
+  </tr>
+</table>
 
 ## Key Features
 
