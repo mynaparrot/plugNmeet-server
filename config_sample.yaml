@@ -433,14 +433,15 @@ insights:
       provider: "google"
       id: "default-gemini-creds"
       options:
-        chat_model: "gemini-2.5-pro"
-        summarize_model: "gemini-2.0-flash"
+        chat_model: "gemini-3.8-flash"
+        summarize_model: "gemini-3.1-flash-lite"
         context_window: 5 # Number of recent messages to keep before summarizing
+      # Pricing resolves the role key first (chat_model / summarize_model), then the concrete model name, then default.
       pricing:
-        gemini-2.5-pro:
+        chat_model:
           input_price_per_million_tokens: 3.50
           output_price_per_million_tokens: 10.50
-        gemini-2.0-flash:
+        summarize_model:
           input_price_per_million_tokens: 0.35
           output_price_per_million_tokens: 0.70
 
@@ -449,9 +450,12 @@ insights:
       id: "default-gemini-creds"
       options:
         # The model to be used for the final summarization.
-        summarize_model: "gemini-2.0-flash"
+        summarize_model: "gemini-3.8-flash"
+        # "batch" is the lower-cost default; "standard" uses the normal online API.
+        summarize_mode: "batch"
+      # Pricing resolves summarize_model first, then the concrete model name, then default. The rates must match the summarize_mode selected above.
       pricing:
-        gemini-2.0-flash:
+        summarize_model:
           input_price_per_million_tokens: 0.35
           output_price_per_million_tokens: 0.70
 

@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
 	"github.com/mynaparrot/plugnmeet-insights/providers/fake"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
@@ -154,6 +156,125 @@ func TestExecuteAITextChatRouting(t *testing.T) {
 			}
 			if err.Error() != tt.want {
 				t.Fatalf("ExecuteAITextChat() error = %q, want %q", err.Error(), tt.want)
+			}
+		})
+	}
+}
+
+// TestRecordAITextChatUsageAndCostPricingPrecedence pins the live-cost pricing order: role key, then model, then default.
+func TestRecordAITextChatUsageAndCostPricingPrecedence(t *testing.T) {
+	const promptTokens, completionTokens uint32 = 1200, 800
+	rate := func(in, out float64) insights.ModelPricing {
+		return insights.ModelPricing{InputPricePerMillionTokens: in, OutputPricePerMillionTokens: out}
+	}
+	sharedModel := map[string]interface{}{"chat_model": "gemini-2.0-flash", "summarize_model": "gemini-2.0-flash"}
+
+	tests := []struct {
+		name     string
+		roomId   string
+		taskType insights.AITaskType
+		model    string
+		options  map[string]interface{}
+		pricing  map[string]insights.ModelPricing
+		wantIn   float64
+		wantOut  float64
+	}{
+		{
+			name:     "role key prices the task",
+			roomId:   "room-cost-role",
+			taskType: insights.AITaskTypeChat,
+			model:    "gemini-2.5-pro",
+			options:  map[string]interface{}{"chat_model": "gemini-2.5-pro"},
+			pricing:  map[string]insights.ModelPricing{"chat_model": rate(3.50, 10.50)},
+			wantIn:   3.50,
+			wantOut:  10.50,
+		},
+		{
+			name:     "concrete model prices an unset role key",
+			roomId:   "room-cost-model",
+			taskType: insights.AITaskTypeSummarize,
+			model:    "gemini-2.0-flash",
+			options:  map[string]interface{}{"summarize_model": "gemini-2.0-flash"},
+			pricing:  map[string]insights.ModelPricing{"gemini-2.0-flash": rate(0.35, 0.70)},
+			wantIn:   0.35,
+			wantOut:  0.70,
+		},
+		{
+			name:     "default prices an unpriced task",
+			roomId:   "room-cost-default",
+			taskType: insights.AITaskTypeChat,
+			model:    "gemini-3.1-flash-lite",
+			options:  map[string]interface{}{"chat_model": "gemini-3.1-flash-lite"},
+			pricing:  map[string]insights.ModelPricing{"default": rate(1.00, 2.00)},
+			wantIn:   1.00,
+			wantOut:  2.00,
+		},
+		{
+			name:     "role key wins over the concrete model and the default",
+			roomId:   "room-cost-precedence",
+			taskType: insights.AITaskTypeChat,
+			model:    "gemini-2.5-pro",
+			options:  map[string]interface{}{"chat_model": "gemini-2.5-pro"},
+			pricing: map[string]insights.ModelPricing{
+				"chat_model":     rate(3.50, 10.50),
+				"gemini-2.5-pro": rate(9.00, 9.00),
+				"default":        rate(7.00, 7.00),
+			},
+			wantIn:  3.50,
+			wantOut: 10.50,
+		},
+		{
+			name:     "chat role keeps its own rate for a shared model",
+			roomId:   "room-cost-shared-chat",
+			taskType: insights.AITaskTypeChat,
+			model:    "gemini-2.0-flash",
+			options:  sharedModel,
+			pricing: map[string]insights.ModelPricing{
+				"chat_model":      rate(3.50, 10.50),
+				"summarize_model": rate(0.35, 0.70),
+			},
+			wantIn:  3.50,
+			wantOut: 10.50,
+		},
+		{
+			name:     "summarize role keeps its own rate for a shared model",
+			roomId:   "room-cost-shared-summarize",
+			taskType: insights.AITaskTypeSummarize,
+			model:    "gemini-2.0-flash",
+			options:  sharedModel,
+			pricing: map[string]insights.ModelPricing{
+				"chat_model":      rate(3.50, 10.50),
+				"summarize_model": rate(0.35, 0.70),
+			},
+			wantIn:  0.35,
+			wantOut: 0.70,
+		},
+	}
+
+	rc := newAIAgentTestRedis(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newInsightsTestModel(rc)
+			m.appConfig = &config.AppConfig{Insights: &insights.InsightsConfig{
+				Enabled: true,
+				Services: map[insights.ServiceType]*insights.ServiceConfig{
+					insights.ServiceTypeAITextChat: {
+						Provider: insights.ProviderGoogle,
+						Options:  tt.options,
+						Pricing:  tt.pricing,
+					},
+				},
+			}}
+
+			m.recordAITextChatUsageAndCost(m.ctx, tt.roomId, "user-1", tt.taskType, tt.model, promptTokens, completionTokens, promptTokens+completionTokens)
+
+			costs, err := m.redisService.GetInsightsLiveCost(m.ctx, tt.roomId)
+			if err != nil {
+				t.Fatalf("GetInsightsLiveCost() error = %v", err)
+			}
+			want := float64(promptTokens)/1000000*tt.wantIn + float64(completionTokens)/1000000*tt.wantOut
+			if got := costs[insightsstore.LiveCostFieldAITextChat]; math.Abs(got-want) > 1e-12 {
+				t.Fatalf("stored ai_text_chat cost = %v, want %v (all costs: %v)", got, want, costs)
 			}
 		})
 	}

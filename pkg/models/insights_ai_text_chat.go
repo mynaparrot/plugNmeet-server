@@ -3,8 +3,9 @@ package models
 import (
 	"context"
 	"fmt"
-	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"strings"
+
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 
 	"github.com/google/uuid"
 	"github.com/mynaparrot/plugnmeet-insights"
@@ -420,7 +421,9 @@ func (s *InsightsModel) recordAITextChatUsageAndCost(ctx context.Context, roomId
 		s.logger.WithError(err).Error("failed to update ai text chat usage")
 	}
 
-	pricing, err := s.appConfig.Insights.GetServiceModelPricing(insights.ServiceTypeAITextChat, modelName)
+	// Pricing uses the task role, then the concrete model, with default as the resolver fallback.
+	roleKey := string(taskType) + "_model"
+	pricing, err := s.appConfig.Insights.GetServiceModelPricing(insights.ServiceTypeAITextChat, roleKey, strings.TrimSpace(modelName))
 	if err != nil {
 		return
 	}
