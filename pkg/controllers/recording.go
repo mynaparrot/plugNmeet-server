@@ -43,15 +43,15 @@ func NewRecordingController(args RecordingControllerArgs) *RecordingController {
 func (rc *RecordingController) HandleFetchRecordings(c fiber.Ctx) error {
 	req := new(plugnmeet.FetchRecordingsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	result, err := rc.recordingModel.FetchRecordings(req)
 	if err != nil {
 		if errors.Is(err, config.NotFoundErr) {
-			return sendCommonProtoJsonResponse(c, false, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingFetchFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingFetchFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	msg, msgKey := callerMsgWithKey(c, config.MsgSuccess)
@@ -69,15 +69,15 @@ func (rc *RecordingController) HandleFetchRecordings(c fiber.Ctx) error {
 func (rc *RecordingController) HandleRecordingInfo(c fiber.Ctx) error {
 	req := new(plugnmeet.RecordingInfoReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	result, err := rc.recordingModel.RecordingInfo(req)
 	if err != nil {
 		if errors.Is(err, config.NotFoundErr) {
-			return sendCommonProtoJsonResponse(c, false, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingFetchFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingFetchFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	result.Msg, result.MsgKey = callerMsgWithKey(c, result.GetMsg())
@@ -88,15 +88,15 @@ func (rc *RecordingController) HandleRecordingInfo(c fiber.Ctx) error {
 func (rc *RecordingController) HandleUpdateRecordingMetadata(c fiber.Ctx) error {
 	req := new(plugnmeet.UpdateRecordingMetadataReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	err := rc.recordingModel.UpdateRecordingMetadata(req)
 	if err != nil {
 		if errors.Is(err, config.NotFoundErr) {
-			return sendCommonProtoJsonResponse(c, false, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingUpdateFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingUpdateFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	return sendCommonProtoJsonResponse(c, true, config.MsgSuccess, plugnmeet.StatusCode_SUCCESS)
@@ -106,22 +106,21 @@ func (rc *RecordingController) HandleUpdateRecordingMetadata(c fiber.Ctx) error 
 func (rc *RecordingController) HandleMergeRecordings(c fiber.Ctx) error {
 	req := new(plugnmeet.MergeRecordingsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	statusCode, err := rc.recordingModel.MergeRecordings(c.Context(), req)
 	if err != nil {
-		// the model names a missing room or recording, a running merge or a merge
-		// of too few recordings explicitly; any other failure is operational and
-		// gets the generic merge message
+		// the model names a missing room or recording, a running merge or a merge of too few recordings explicitly;
+		// any other failure is operational and gets the generic merge message
 		if errors.Is(err, config.ErrRecordingRoomNotFound) ||
 			errors.Is(err, config.ErrRecordingNotFound) ||
 			errors.Is(err, config.ErrRequestedRecordingsNotFound) ||
 			errors.Is(err, config.ErrRecordingMergeInProgress) ||
 			errors.Is(err, config.ErrRecordingMergeMinRecordings) {
-			return sendCommonProtoJsonResponse(c, false, err.Error(), statusCode)
+			return sendAuthErrorJsonResponse(c, err.Error(), statusCode)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingMergeFailed.Error(), statusCode)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingMergeFailed.Error(), statusCode)
 	}
 
 	return sendCommonProtoJsonResponse(c, true, config.MsgSuccess, statusCode)
@@ -131,15 +130,15 @@ func (rc *RecordingController) HandleMergeRecordings(c fiber.Ctx) error {
 func (rc *RecordingController) HandleDeleteRecording(c fiber.Ctx) error {
 	req := new(plugnmeet.DeleteRecordingReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	err := rc.recordingModel.DeleteRecording(req)
 	if err != nil {
 		if errors.Is(err, config.NotFoundErr) {
-			return sendCommonProtoJsonResponse(c, false, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingDeleteFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingDeleteFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	return sendCommonProtoJsonResponse(c, true, config.MsgSuccess, plugnmeet.StatusCode_SUCCESS)
@@ -149,15 +148,15 @@ func (rc *RecordingController) HandleDeleteRecording(c fiber.Ctx) error {
 func (rc *RecordingController) HandleGetDownloadToken(c fiber.Ctx) error {
 	req := new(plugnmeet.GetDownloadTokenReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	token, err := rc.recordingModel.GetDownloadToken(req)
 	if err != nil {
 		if errors.Is(err, config.NotFoundErr) {
-			return sendCommonProtoJsonResponse(c, false, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrRecordingNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrRecordingDownloadTokenFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrRecordingDownloadTokenFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	msg, msgKey := callerMsgWithKey(c, config.MsgSuccess)

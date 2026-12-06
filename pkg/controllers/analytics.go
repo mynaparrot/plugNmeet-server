@@ -38,15 +38,15 @@ func NewAnalyticsController(args AnalyticsControllerArgs) *AnalyticsController {
 func (ac *AnalyticsController) HandleFetchAnalytics(c fiber.Ctx) error {
 	req := new(plugnmeet.FetchAnalyticsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	result, err := ac.AnalyticsModel.FetchAnalytics(req)
 	if err != nil {
 		if errors.Is(err, config.NotFoundErr) {
-			return sendCommonProtoJsonResponse(c, false, config.ErrArtifactNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrArtifactNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrAnalyticsFetchFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrAnalyticsFetchFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	msg, msgKey := callerMsgWithKey(c, config.MsgSuccess)
@@ -65,7 +65,7 @@ func (ac *AnalyticsController) HandleFetchAnalytics(c fiber.Ctx) error {
 func (ac *AnalyticsController) HandleDeleteAnalytics(c fiber.Ctx) error {
 	req := new(plugnmeet.DeleteAnalyticsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	newReq := &plugnmeet.DeleteArtifactReq{
@@ -75,11 +75,11 @@ func (ac *AnalyticsController) HandleDeleteAnalytics(c fiber.Ctx) error {
 	if err != nil {
 		switch {
 		case errors.Is(err, config.NotFoundErr):
-			return sendCommonProtoJsonResponse(c, false, config.ErrArtifactNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrArtifactNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		case errors.Is(err, config.ErrArtifactDeleteNotAllowed):
-			return sendCommonProtoJsonResponse(c, false, config.ErrArtifactDeleteNotAllowed.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
+			return sendAuthErrorJsonResponse(c, config.ErrArtifactDeleteNotAllowed.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrArtifactDeleteFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrArtifactDeleteFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	return sendCommonProtoJsonResponse(c, true, config.MsgSuccess, plugnmeet.StatusCode_SUCCESS)
@@ -90,7 +90,7 @@ func (ac *AnalyticsController) HandleDeleteAnalytics(c fiber.Ctx) error {
 func (ac *AnalyticsController) HandleGetAnalyticsDownloadToken(c fiber.Ctx) error {
 	req := new(plugnmeet.GetAnalyticsDownloadTokenReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonProtoJsonResponse(c, false, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	newReq := &plugnmeet.GetArtifactDownloadTokenReq{
@@ -100,13 +100,13 @@ func (ac *AnalyticsController) HandleGetAnalyticsDownloadToken(c fiber.Ctx) erro
 	if err != nil {
 		switch {
 		case errors.Is(err, config.NotFoundErr):
-			return sendCommonProtoJsonResponse(c, false, config.ErrArtifactNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrArtifactNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		case errors.Is(err, config.ErrArtifactNotDownloadable):
-			return sendCommonProtoJsonResponse(c, false, config.ErrArtifactNotDownloadable.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+			return sendAuthErrorJsonResponse(c, config.ErrArtifactNotDownloadable.Error(), plugnmeet.StatusCode_CONFLICT)
 		case errors.Is(err, config.ErrArtifactNoDownloadableFile):
-			return sendCommonProtoJsonResponse(c, false, config.ErrArtifactNoDownloadableFile.Error(), plugnmeet.StatusCode_NOT_FOUND)
+			return sendAuthErrorJsonResponse(c, config.ErrArtifactNoDownloadableFile.Error(), plugnmeet.StatusCode_NOT_FOUND)
 		}
-		return sendCommonProtoJsonResponse(c, false, config.ErrArtifactDownloadTokenFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return sendAuthErrorJsonResponse(c, config.ErrArtifactDownloadTokenFailed.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	msg, msgKey := callerMsgWithKey(c, config.MsgSuccess)

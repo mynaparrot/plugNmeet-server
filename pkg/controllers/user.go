@@ -64,14 +64,13 @@ func (uc *UserController) HandleGenerateJoinToken(c fiber.Ctx) error {
 	})
 
 	if !rr.GetIsActive() {
-		// the room either does not exist or is not running; the status code
-		// stays accurate for both cases
-		return sendCommonErrorJsonResponse(c, config.ErrRoomNotActive.Error(), rr.GetStatusCode())
+		// the room either does not exist or is not running; the status code stays accurate for both cases
+		return sendAuthErrorJsonResponse(c, config.ErrRoomNotActive.Error(), rr.GetStatusCode())
 	}
 
 	statusCode, token, err := uc.UserModel.GetPNMJoinToken(c.Context(), req, false)
 	if err != nil {
-		return sendCommonErrorJsonResponse(c, err.Error(), statusCode)
+		return sendAuthErrorJsonResponse(c, err.Error(), statusCode)
 	}
 
 	msg, msgKey := callerMsgWithKey(c, config.MsgSuccess)

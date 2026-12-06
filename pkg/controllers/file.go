@@ -138,13 +138,13 @@ func (fc *FileController) HandleUploadWhiteboardFile(c fiber.Ctx) error {
 
 	res, rf, _ := fc.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{RoomId: roomId})
 	if !res.GetIsActive() {
-		return sendCommonErrorJsonResponse(c, res.GetMsg(), res.GetStatusCode())
+		return sendAuthErrorJsonResponse(c, res.GetMsg(), res.GetStatusCode())
 	}
 
 	statusCode, fErr := fc.FileModel.UploadWhiteboardFileFromAuthApi(c, rf)
 	if fErr != nil {
 		// the model answers with the client i18n keys of the file block
-		return sendCommonErrorJsonResponse(c, fErr.Message, statusCode)
+		return sendAuthErrorJsonResponse(c, fErr.Message, statusCode)
 	}
 
 	return sendCommonProtoJsonResponse(c, true, config.MsgSuccess, plugnmeet.StatusCode_SUCCESS)

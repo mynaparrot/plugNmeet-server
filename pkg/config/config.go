@@ -398,16 +398,16 @@ func IsUserIdInternal(userId string) bool {
 	return strings.HasPrefix(userId, IngressUserIdPrefix) || strings.HasPrefix(userId, AgentUserUserIdPrefix) || strings.HasPrefix(userId, SipUserIdPrefix) || strings.HasPrefix(userId, TTSAgentUserIdPrefix)
 }
 
-// NewInsightsAppConfig narrows the server config to the view the insights
-// service needs.
+// NewInsightsAppConfig narrows the server config to the view the insights service needs.
 func NewInsightsAppConfig(conf *AppConfig) *insightsservice.AppConfig {
 	return &insightsservice.AppConfig{
 		Insights: conf.Insights,
 		Hooks:    conf.Hooks,
 		LivekitInfo: insightsservice.LivekitConfig{
-			Host:   conf.LivekitInfo.Host,
-			ApiKey: conf.LivekitInfo.ApiKey,
-			Secret: conf.LivekitInfo.Secret,
+			Host:       conf.LivekitInfo.Host,
+			ApiKey:     conf.LivekitInfo.ApiKey,
+			Secret:     conf.LivekitInfo.Secret,
+			ClientHost: conf.LivekitInfo.GetClientHost(),
 		},
 		ArtifactsStoragePath: conf.ArtifactsSettings.StoragePath, // it's always populated in InitAppConfig
 	}

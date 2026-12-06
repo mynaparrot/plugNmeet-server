@@ -246,10 +246,172 @@ func TestAuthEmptyListDatabaseErrors(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			closeEmptyListTestDb(t, gdb)
 
-			_, body := postAsIntegrator(t, c.handler, "{}")
+			resp, body := postAsIntegrator(t, c.handler, "{}")
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusInternalServerError)
+			}
+
 			res := decodeEmptyListResponse(t, body)
 			if res.Status || res.StatusCode == "SUCCESS" {
 				t.Fatalf("body = %q, want a failure answer", body)
+			}
+		})
+	}
+}
+
+// newAuthControllers wires the recording, artifact, analytics and polls handlers
+// against ds.
+func newAuthControllers(ds *dbservice.DatabaseService) (rec *RecordingController, art *ArtifactController, ana *AnalyticsController, polls *PollsController) {
+	logger := logrus.New()
+	logger.SetLevel(logrus.PanicLevel)
+
+	artifactModel := models.NewArtifactModel(models.ArtifactModelArgs{Ds: ds, Logger: logger})
+	analyticsModel := models.NewAnalyticsModel(models.AnalyticsModelArgs{Ds: ds, Logger: logger})
+
+	rec = &RecordingController{
+		recordingModel: models.NewRecordingModel(models.RecordingModelArgs{Ds: ds, Logger: logger}),
+		logger:         logrus.NewEntry(logger),
+	}
+	art = &ArtifactController{ArtifactModel: artifactModel, logger: logrus.NewEntry(logger)}
+	ana = &AnalyticsController{AnalyticsModel: analyticsModel, artifactModel: artifactModel}
+	// only the request validation of the auth handler is exercised here, so the
+	// poll, room and redis dependencies are not needed.
+	polls = &PollsController{logger: logrus.NewEntry(logger)}
+
+	return rec, art, ana, polls
+}
+
+// TestAuthHandlerInvalidRequestsReturn400 pins the transport mapping of the
+// /auth handlers: a request which cannot be parsed or validated is a client
+// error, while the domain outcomes keep answering HTTP 200.
+func TestAuthHandlerInvalidRequestsReturn400(t *testing.T) {
+	ds, _ := newEmptyListTestDb(t, "recordings", "room_artifacts", "room_analytics")
+	rec, art, ana, polls := newAuthControllers(ds)
+
+	tests := []struct {
+		name    string
+		handler fiber.Handler
+		msgKey  string
+	}{
+		{name: "recordings", handler: rec.HandleFetchRecordings, msgKey: config.ErrRecordingInvalidRequest.Error()},
+		{name: "recording info", handler: rec.HandleRecordingInfo, msgKey: config.ErrRecordingInvalidRequest.Error()},
+		{name: "recording metadata", handler: rec.HandleUpdateRecordingMetadata, msgKey: config.ErrRecordingInvalidRequest.Error()},
+		{name: "recording merge", handler: rec.HandleMergeRecordings, msgKey: config.ErrRecordingInvalidRequest.Error()},
+		{name: "recording delete", handler: rec.HandleDeleteRecording, msgKey: config.ErrRecordingInvalidRequest.Error()},
+		{name: "recording download token", handler: rec.HandleGetDownloadToken, msgKey: config.ErrRecordingInvalidRequest.Error()},
+		{name: "artifacts", handler: art.HandleFetchArtifacts, msgKey: config.ErrArtifactInvalidRequest.Error()},
+		{name: "artifact info", handler: art.HandleGetArtifactInfo, msgKey: config.ErrArtifactInvalidRequest.Error()},
+		{name: "artifact download token", handler: art.HandleGetArtifactDownloadToken, msgKey: config.ErrArtifactInvalidRequest.Error()},
+		{name: "artifact delete", handler: art.HandleDeleteArtifact, msgKey: config.ErrArtifactInvalidRequest.Error()},
+		{name: "analytics", handler: ana.HandleFetchAnalytics, msgKey: config.ErrArtifactInvalidRequest.Error()},
+		{name: "analytics download token", handler: ana.HandleGetAnalyticsDownloadToken, msgKey: config.ErrArtifactInvalidRequest.Error()},
+		{name: "analytics delete", handler: ana.HandleDeleteAnalytics, msgKey: config.ErrArtifactInvalidRequest.Error()},
+		{name: "polls", handler: polls.HandleCreatePollAuth, msgKey: config.ErrRoomInvalidRequest.Error()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, body := postAsIntegrator(t, tt.handler, "not-json")
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+			}
+			res := decodeEmptyListResponse(t, body)
+			if res.Status || res.StatusCode != "INVALID_PARAMETERS" {
+				t.Fatalf("body = %q, want INVALID_PARAMETERS", body)
+			}
+			if res.MsgKey == nil || *res.MsgKey != tt.msgKey {
+				t.Errorf("msg_key = %v, want %q", res.MsgKey, tt.msgKey)
+			}
+		})
+	}
+}
+
+// TestAuthArtifactDownloadTokenOutcomes pins the conflict classification of the
+// download token and delete handlers of the artifact and analytics endpoints.
+func TestAuthArtifactDownloadTokenOutcomes(t *testing.T) {
+	ds, gdb := newEmptyListTestDb(t, "room_artifacts")
+
+	// MEETING_SUMMARY_USAGE is neither downloadable nor deletable, while
+	// MEETING_ANALYTICS is downloadable but has no file attached.
+	insert := `INSERT INTO room_artifacts (artifact_id, room_table_id, room_id, type, metadata) VALUES
+		('usage', 1, 'room-1', 'MEETING_SUMMARY_USAGE', '{}'),
+		('no-file', 1, 'room-1', 'MEETING_ANALYTICS', '{}')`
+	if err := gdb.Exec(insert).Error; err != nil {
+		t.Fatalf("failed to insert test artifacts: %v", err)
+	}
+
+	_, art, ana, _ := newAuthControllers(ds)
+
+	tests := []struct {
+		name       string
+		handler    fiber.Handler
+		body       string
+		wantStatus int
+		wantCode   string
+		wantKey    string
+	}{
+		{
+			name:       "artifact not downloadable",
+			handler:    art.HandleGetArtifactDownloadToken,
+			body:       `{"artifact_id":"usage"}`,
+			wantStatus: http.StatusOK,
+			wantCode:   "CONFLICT",
+			wantKey:    config.ErrArtifactNotDownloadable.Error(),
+		},
+		{
+			name:       "analytics not downloadable",
+			handler:    ana.HandleGetAnalyticsDownloadToken,
+			body:       `{"file_id":"usage"}`,
+			wantStatus: http.StatusOK,
+			wantCode:   "CONFLICT",
+			wantKey:    config.ErrArtifactNotDownloadable.Error(),
+		},
+		{
+			name:       "artifact without file",
+			handler:    art.HandleGetArtifactDownloadToken,
+			body:       `{"artifact_id":"no-file"}`,
+			wantStatus: http.StatusOK,
+			wantCode:   "NOT_FOUND",
+			wantKey:    config.ErrArtifactNoDownloadableFile.Error(),
+		},
+		{
+			name:       "artifact download token not found",
+			handler:    art.HandleGetArtifactDownloadToken,
+			body:       `{"artifact_id":"missing"}`,
+			wantStatus: http.StatusOK,
+			wantCode:   "NOT_FOUND",
+			wantKey:    config.ErrArtifactNotFound.Error(),
+		},
+		{
+			name:       "artifact delete not allowed",
+			handler:    art.HandleDeleteArtifact,
+			body:       `{"artifact_id":"usage"}`,
+			wantStatus: http.StatusForbidden,
+			wantCode:   "PERMISSION_DENIED",
+			wantKey:    config.ErrArtifactDeleteNotAllowed.Error(),
+		},
+		{
+			name:       "analytics delete not allowed",
+			handler:    ana.HandleDeleteAnalytics,
+			body:       `{"file_id":"usage"}`,
+			wantStatus: http.StatusForbidden,
+			wantCode:   "PERMISSION_DENIED",
+			wantKey:    config.ErrArtifactDeleteNotAllowed.Error(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, body := postAsIntegrator(t, tt.handler, tt.body)
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("http status = %d, want %d, body = %q", resp.StatusCode, tt.wantStatus, body)
+			}
+			res := decodeEmptyListResponse(t, body)
+			if res.Status || res.StatusCode != tt.wantCode {
+				t.Fatalf("body = %q, want %s", body, tt.wantCode)
+			}
+			if res.MsgKey == nil || *res.MsgKey != tt.wantKey {
+				t.Errorf("msg_key = %v, want %q", res.MsgKey, tt.wantKey)
 			}
 		})
 	}
@@ -283,7 +445,10 @@ func TestAuthSingleItemNotFoundStaysNotFound(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, body := postAsIntegrator(t, tt.handler, tt.body)
+			resp, body := postAsIntegrator(t, tt.handler, tt.body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
 			res := decodeEmptyListResponse(t, body)
 			if res.Status || res.StatusCode != "NOT_FOUND" {
 				t.Fatalf("body = %q, want NOT_FOUND", body)

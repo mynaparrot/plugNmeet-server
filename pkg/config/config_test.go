@@ -27,6 +27,41 @@ func TestGetClientHost(t *testing.T) {
 	})
 }
 
+func TestNewInsightsAppConfigLivekitHosts(t *testing.T) {
+	t.Run("keeps internal host and maps explicit client host", func(t *testing.T) {
+		conf := &AppConfig{
+			LivekitInfo: LivekitInfo{
+				Host:       "http://10.1.1.2:7880",
+				ClientHost: strPtr("https://livekit.example.com"),
+			},
+			ArtifactsSettings: &ArtifactsSettings{},
+		}
+
+		got := NewInsightsAppConfig(conf).LivekitInfo
+		if got.Host != "http://10.1.1.2:7880" {
+			t.Errorf("Host = %q, want internal host", got.Host)
+		}
+		if got.ClientHost != "https://livekit.example.com" {
+			t.Errorf("ClientHost = %q, want external host", got.ClientHost)
+		}
+	})
+
+	t.Run("falls back to internal host when client host is unset", func(t *testing.T) {
+		conf := &AppConfig{
+			LivekitInfo:       LivekitInfo{Host: "http://host.docker.internal:7880"},
+			ArtifactsSettings: &ArtifactsSettings{},
+		}
+
+		got := NewInsightsAppConfig(conf).LivekitInfo
+		if got.Host != "http://host.docker.internal:7880" {
+			t.Errorf("Host = %q, want internal host", got.Host)
+		}
+		if got.ClientHost != "http://localhost:7880" {
+			t.Errorf("ClientHost = %q, want client-facing fallback", got.ClientHost)
+		}
+	})
+}
+
 func TestValidateLivekitInfo(t *testing.T) {
 	tests := []struct {
 		name    string

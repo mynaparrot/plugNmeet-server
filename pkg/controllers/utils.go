@@ -69,6 +69,29 @@ func sendCommonErrorJsonResponse(c fiber.Ctx, msg string, code plugnmeet.StatusC
 	return utils.SendCommonErrorJsonResponse(c, text, code, derefMsgKey(key))
 }
 
+// authDomainOutcomeCodes are the expected domain answers of the /auth endpoints:
+// the requested room or user does not exist, the room is not running, or the
+// requested state conflicts with an operation that is already in progress.
+var authDomainOutcomeCodes = map[plugnmeet.StatusCode]struct{}{
+	plugnmeet.StatusCode_NOT_FOUND:       {},
+	plugnmeet.StatusCode_ROOM_NOT_FOUND:  {},
+	plugnmeet.StatusCode_ROOM_NOT_ACTIVE: {},
+	plugnmeet.StatusCode_USER_NOT_FOUND:  {},
+	plugnmeet.StatusCode_CONFLICT:        {},
+}
+
+// sendAuthErrorJsonResponse sends a failed CommonResponse for the /auth endpoints.
+// An integrator acts on the domain outcomes above, so they answer HTTP 200 and the
+// failure is carried by status/status_code only; every other code keeps the HTTP
+// mapping of sendCommonErrorJsonResponse.
+func sendAuthErrorJsonResponse(c fiber.Ctx, msg string, code plugnmeet.StatusCode) error {
+	text, key := callerMsgWithKey(c, msg)
+	if _, ok := authDomainOutcomeCodes[code]; ok {
+		return utils.SendCommonProtoJsonResponse(c, false, text, code, derefMsgKey(key))
+	}
+	return utils.SendCommonErrorJsonResponse(c, text, code, derefMsgKey(key))
+}
+
 // sendCommonProtoJsonResponse sends a CommonResponse as protojson.
 func sendCommonProtoJsonResponse(c fiber.Ctx, status bool, msg string, code plugnmeet.StatusCode) error {
 	text, key := callerMsgWithKey(c, msg)

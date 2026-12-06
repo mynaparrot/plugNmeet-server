@@ -128,6 +128,82 @@ func TestCallerMsgWithKeyFormatting(t *testing.T) {
 	})
 }
 
+// TestAuthErrorJsonResponse pins the /auth transport policy: the expected domain
+// outcomes answer HTTP 200 with status:false and keep the curated msg/msg_key
+// envelope, every other code keeps the mapping of the common error sender.
+func TestAuthErrorJsonResponse(t *testing.T) {
+	tests := []struct {
+		name       string
+		msg        string
+		code       plugnmeet.StatusCode
+		wantStatus int
+	}{
+		{name: "not found", msg: config.ErrRecordingNotFound.Error(), code: plugnmeet.StatusCode_NOT_FOUND, wantStatus: http.StatusOK},
+		{name: "room not found", msg: config.ErrRoomNotFound.Error(), code: plugnmeet.StatusCode_ROOM_NOT_FOUND, wantStatus: http.StatusOK},
+		{name: "room not active", msg: config.ErrRoomNotActive.Error(), code: plugnmeet.StatusCode_ROOM_NOT_ACTIVE, wantStatus: http.StatusOK},
+		{name: "user not found", msg: config.ErrRoomUserNotFound.Error(), code: plugnmeet.StatusCode_USER_NOT_FOUND, wantStatus: http.StatusOK},
+		{name: "max participants", msg: config.ErrAuthMaxParticipants.Error(), code: plugnmeet.StatusCode_CONFLICT, wantStatus: http.StatusOK},
+		{name: "upload in progress", msg: config.ErrFileUploadInProgress.Error(), code: plugnmeet.StatusCode_CONFLICT, wantStatus: http.StatusOK},
+		{name: "invalid parameters", msg: config.ErrRoomInvalidRequest.Error(), code: plugnmeet.StatusCode_INVALID_PARAMETERS, wantStatus: http.StatusBadRequest},
+		{name: "invalid api key", msg: config.ErrAuthS2SApiKeyInvalid.Error(), code: plugnmeet.StatusCode_INVALID_API_KEY, wantStatus: http.StatusUnauthorized},
+		{name: "user blocked", msg: config.ErrAuthUserBlocked.Error(), code: plugnmeet.StatusCode_USER_BLOCKED, wantStatus: http.StatusForbidden},
+		{name: "permission denied", msg: config.ErrRoomOnlyAdmin.Error(), code: plugnmeet.StatusCode_PERMISSION_DENIED, wantStatus: http.StatusForbidden},
+		{name: "internal error", msg: config.ErrRoomUnexpectedError.Error(), code: plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, wantStatus: http.StatusInternalServerError},
+		{name: "unknown code", msg: "redis: connection refused", code: plugnmeet.StatusCode_UNKNOWN_STATUS, wantStatus: http.StatusInternalServerError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wantText, wantKey := config.IntegratorMsgAndKey(tt.msg)
+			if tt.wantStatus == http.StatusOK && wantText == config.MsgIntegratorUnexpected {
+				t.Fatalf("%q has no curated integrator text", tt.msg)
+			}
+			// integrator: curated English plus the key in msg_key
+			checkAuthErrorResponse(t, tt.msg, tt.code, true, tt.wantStatus, wantText, wantKey)
+			// browser caller: the i18n key stays msg and no msg_key is set
+			checkAuthErrorResponse(t, tt.msg, tt.code, false, tt.wantStatus, tt.msg, "")
+		})
+	}
+}
+
+func checkAuthErrorResponse(t *testing.T, msg string, code plugnmeet.StatusCode, asIntegrator bool, wantStatus int, wantMsg, wantMsgKey string) {
+	t.Helper()
+
+	handler := func(c fiber.Ctx) error {
+		return sendAuthErrorJsonResponse(c, msg, code)
+	}
+	app := newCallerTestApp(handler, asIntegrator)
+	resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/test", nil))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("http status = %d, want %d", resp.StatusCode, wantStatus)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read body: %v", err)
+	}
+	res := new(plugnmeet.CommonResponse)
+	if err = protojson.Unmarshal(body, res); err != nil {
+		t.Fatalf("failed to decode CommonResponse: %v", err)
+	}
+	if res.GetStatus() {
+		t.Fatalf("status = true, want false (body %q)", body)
+	}
+	if res.GetStatusCode() != code {
+		t.Fatalf("status_code = %v, want %v", res.GetStatusCode(), code)
+	}
+	if res.GetMsg() != wantMsg {
+		t.Errorf("msg = %q, want %q", res.GetMsg(), wantMsg)
+	}
+	if res.GetMsgKey() != wantMsgKey {
+		t.Errorf("msg_key = %q, want %q", res.GetMsgKey(), wantMsgKey)
+	}
+}
+
 // TestRoomCreateInvalidRequestClassification proves the same handler answers a
 // client caller with an i18n key and an integrator with curated English. The
 // Auth API handlers answer with a protojson body, hence the JSON decoding.

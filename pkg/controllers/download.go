@@ -41,8 +41,7 @@ func downloadTokenErrorResponse(c fiber.Ctx, res *hooks.DownloadHookData, status
 	}
 }
 
-// serveDownloadHookResult turns a successful verification into the browser
-// response: a redirect, or the verified local file.
+// serveDownloadHookResult turns a successful verification into the browser response: a redirect, or the verified local file.
 func serveDownloadHookResult(c fiber.Ctx, res *hooks.DownloadHookData, log *logrus.Entry) error {
 	if res == nil {
 		log.Error("download verification returned no result")

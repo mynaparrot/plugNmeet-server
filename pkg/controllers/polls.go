@@ -78,17 +78,17 @@ func (pc *PollsController) HandleCreatePollAuth(c fiber.Ctx) error {
 	req := new(plugnmeet.CreatePollReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
 		pc.logger.WithError(err).Warnln("failed to unmarshal create poll request")
-		return sendCommonProtoJsonResponse(c, false, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	if req.RoomId == "" {
-		return sendCommonProtoJsonResponse(c, false, config.ErrRoomIdRequired.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendAuthErrorJsonResponse(c, config.ErrRoomIdRequired.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	// same running-session check as HandleUploadWhiteboardFile
 	res, _, _ := pc.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{RoomId: req.RoomId})
 	if !res.GetIsActive() {
-		return sendCommonProtoJsonResponse(c, false, res.GetMsg(), res.GetStatusCode())
+		return sendAuthErrorJsonResponse(c, res.GetMsg(), res.GetStatusCode())
 	}
 
 	if req.UserId == "" {
@@ -97,9 +97,8 @@ func (pc *PollsController) HandleCreatePollAuth(c fiber.Ctx) error {
 
 	pollId, err := pc.PollModel.CreatePoll(req)
 	if err != nil {
-		// the model answers with the poll sentinels, unknown errors fall back to
-		// the generic integrator message
-		return sendCommonProtoJsonResponse(c, false, err.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		// the model answers with the poll sentinels, unknown errors fall back to the generic integrator message
+		return sendAuthErrorJsonResponse(c, err.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
 
 	msg, msgKey := callerMsgWithKey(c, config.MsgSuccess)

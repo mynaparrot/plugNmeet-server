@@ -61,7 +61,7 @@ func (rc *RoomController) HandleIsRoomActive(c fiber.Ctx) error {
 	res, _, _ := rc.RoomModel.IsRoomActive(req)
 	if !res.GetStatus() {
 		// a room that exists but is not active is a normal answer, not a failure
-		return sendCommonErrorJsonResponse(c, res.GetMsg(), res.GetStatusCode())
+		return sendAuthErrorJsonResponse(c, res.GetMsg(), res.GetStatusCode())
 	}
 	// the model answers with the client success key, integrators get plain English
 	res.Msg, res.MsgKey = callerMsgWithKey(c, res.GetMsg())
@@ -77,7 +77,7 @@ func (rc *RoomController) HandleGetActiveRoomInfo(c fiber.Ctx) error {
 
 	status, msg, statusCode, res := rc.RoomModel.GetActiveRoomInfo(c.Context(), req)
 	if !status {
-		return sendCommonErrorJsonResponse(c, msg, statusCode)
+		return sendAuthErrorJsonResponse(c, msg, statusCode)
 	}
 
 	text, msgKey := callerMsgWithKey(c, msg)
@@ -120,7 +120,7 @@ func (rc *RoomController) HandleEndRoom(c fiber.Ctx) error {
 
 	status, msg, statusCode := rc.RoomModel.EndRoom(c.Context(), req)
 	if !status {
-		return sendCommonErrorJsonResponse(c, msg, statusCode)
+		return sendAuthErrorJsonResponse(c, msg, statusCode)
 	}
 	return sendCommonProtoJsonResponse(c, status, msg, statusCode)
 }
@@ -134,7 +134,7 @@ func (rc *RoomController) HandleEndRoomInsightsServices(c fiber.Ctx) error {
 
 	status, msg, statusCode := rc.RoomModel.EndRoomInsightsServices(c.Context(), req)
 	if !status {
-		return sendCommonErrorJsonResponse(c, msg, statusCode)
+		return sendAuthErrorJsonResponse(c, msg, statusCode)
 	}
 	return sendCommonProtoJsonResponse(c, status, msg, statusCode)
 }
@@ -172,12 +172,12 @@ func (rc *RoomController) HandleBroadcastToRoom(c fiber.Ctx) error {
 
 	res, _, _ := rc.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{RoomId: req.RoomId})
 	if !res.GetIsActive() {
-		return sendCommonErrorJsonResponse(c, res.GetMsg(), res.GetStatusCode())
+		return sendAuthErrorJsonResponse(c, res.GetMsg(), res.GetStatusCode())
 	}
 
 	statusCode, err := rc.RoomModel.BroadcastToRoom(req)
 	if err != nil {
-		return sendCommonErrorJsonResponse(c, err.Error(), statusCode)
+		return sendAuthErrorJsonResponse(c, err.Error(), statusCode)
 	}
 
 	return sendCommonProtoJsonResponse(c, true, config.MsgSuccess, plugnmeet.StatusCode_SUCCESS)
