@@ -75,68 +75,6 @@ func TestMergePreassignedBreakoutRoomsSupersedesContent(t *testing.T) {
 	}
 }
 
-func TestAppendBreakoutAIContext(t *testing.T) {
-	tests := []struct {
-		name          string
-		basePrompt    string
-		globalContext string
-		roomContext   string
-		want          string
-	}{
-		{
-			name:       "no context keeps the parent prompt",
-			basePrompt: "You are a tutor.",
-			want:       "You are a tutor.",
-		},
-		{
-			name:          "no context trims the parent prompt",
-			basePrompt:    "  You are a tutor.  ",
-			globalContext: "  ",
-			want:          "You are a tutor.",
-		},
-		{
-			name:          "global context only",
-			basePrompt:    "You are a tutor.",
-			globalContext: "Lesson: fractions",
-			want:          "You are a tutor.\n\nBreakout Session Context:\nLesson: fractions",
-		},
-		{
-			name:        "room context only",
-			basePrompt:  "You are a tutor.",
-			roomContext: "Learner: Ana",
-			want:        "You are a tutor.\n\nBreakout Session Context:\nLearner: Ana",
-		},
-		{
-			name:          "per-user context wins over the global context",
-			basePrompt:    "You are a tutor.",
-			globalContext: "Lesson: fractions",
-			roomContext:   "Learner: Ana",
-			want:          "You are a tutor.\n\nBreakout Session Context:\nLearner: Ana",
-		},
-		{
-			name:          "blank per-user context falls back to the global context",
-			basePrompt:    "You are a tutor.",
-			globalContext: "Lesson: fractions",
-			roomContext:   "  ",
-			want:          "You are a tutor.\n\nBreakout Session Context:\nLesson: fractions",
-		},
-		{
-			name:          "no parent prompt",
-			globalContext: "Lesson: fractions",
-			want:          "Breakout Session Context:\nLesson: fractions",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := appendBreakoutAIContext(tt.basePrompt, tt.globalContext, tt.roomContext)
-			if got != tt.want {
-				t.Fatalf("appendBreakoutAIContext() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestPerUserAIBreakoutRoomCarriesPreviousSessionContext(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -293,7 +231,10 @@ func TestApplyBreakoutChildRoomFeatures(t *testing.T) {
 	}
 }
 
-func TestPrepareAIAgentBreakoutChildKeepsParentPrompt(t *testing.T) {
+// TestPrepareAIAgentBreakoutChildKeepsThePromptPure locks in that the session
+// context of a child never lands in its system prompt or metadata: the prompt
+// stays the host instruction and CreateBreakoutRooms keeps the context in Redis.
+func TestPrepareAIAgentBreakoutChildKeepsThePromptPure(t *testing.T) {
 	// the create loop marks the shared child metadata as a breakout room first
 	meta := &plugnmeet.RoomMetadata{IsBreakoutRoom: true, RoomFeatures: &plugnmeet.RoomCreateFeatures{
 		AllowWebcams:     true,
@@ -314,19 +255,15 @@ func TestPrepareAIAgentBreakoutChildKeepsParentPrompt(t *testing.T) {
 	// the create loop captures the parent features once, before any child exists
 	parentAiFeatures := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
 
-	prepareAIAgentBreakoutChild(parentAiFeatures, meta, "user-1", "Lesson: fractions", "Learner: Ana")
+	prepareAIAgentBreakoutChild(parentAiFeatures, meta, "user-1")
 	first := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
-	prepareAIAgentBreakoutChild(parentAiFeatures, meta, "user-2", "Lesson: fractions", "Learner: Ben")
+	prepareAIAgentBreakoutChild(parentAiFeatures, meta, "user-2")
 	second := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
 
-	// the per-user context wins, so the global context is dropped for each child
-	wantFirst := "You are a tutor.\n\nBreakout Session Context:\nLearner: Ana"
-	if first.GetSystemPrompt() != wantFirst {
-		t.Fatalf("first child prompt = %q, want %q", first.GetSystemPrompt(), wantFirst)
-	}
-	wantSecond := "You are a tutor.\n\nBreakout Session Context:\nLearner: Ben"
-	if second.GetSystemPrompt() != wantSecond {
-		t.Fatalf("second child prompt = %q, want %q (it must not inherit the first child's context)", second.GetSystemPrompt(), wantSecond)
+	for name, features := range map[string]*plugnmeet.InsightsAIAgentFeatures{"first": first, "second": second} {
+		if got := features.GetSystemPrompt(); got != "You are a tutor." {
+			t.Errorf("%s child prompt = %q, want the pure host instruction", name, got)
+		}
 	}
 
 	for userId, features := range map[string]*plugnmeet.InsightsAIAgentFeatures{"user-1": first, "user-2": second} {
@@ -400,7 +337,7 @@ func TestPrepareAIAgentBreakoutChildAutoStart(t *testing.T) {
 				InsightsFeatures: &plugnmeet.InsightsFeatures{AiAgentFeatures: tt.parent},
 			}}
 
-			prepareAIAgentBreakoutChild(tt.parent, meta, "user-1", "", "")
+			prepareAIAgentBreakoutChild(tt.parent, meta, "user-1")
 
 			assertAIAgentSessionRoomFeatures(t, meta)
 			child := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()

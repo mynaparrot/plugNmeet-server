@@ -2,17 +2,27 @@ package models
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/redis/go-redis/v9"
+	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/mynaparrot/plugnmeet-server/pkg/dbmodels"
+	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
+	dbservice "github.com/mynaparrot/plugnmeet-server/pkg/services/db"
 	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 )
 
@@ -305,5 +315,129 @@ func TestAIAgentBreakoutUserInfo(t *testing.T) {
 	}
 	if info := m.aiAgentBreakoutUserInfo("unknown-parent", room.Id, ""); info != nil {
 		t.Fatalf("breakout learner = %+v, want none without a record", info)
+	}
+}
+
+// newAIAgentArtifactTestModel wires an artifact model onto an in-memory database
+// and a temporary artifact directory, with a parent room and its breakout child.
+func newAIAgentArtifactTestModel(t *testing.T) (*ArtifactModel, *dbmodels.RoomInfo, *dbmodels.RoomInfo) {
+	t.Helper()
+
+	ctx := context.Background()
+	dsn := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
+	gdb, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
+	if err != nil {
+		t.Fatalf("failed to open sqlite test db: %v", err)
+	}
+	createTestSchemaFromInstallDump(t, gdb, "room_info", "room_artifacts")
+	ds := dbservice.New(dbservice.Args{Ctx: ctx, Db: gdb, Logger: logrus.New()})
+
+	parent := createTestRoomRow(t, gdb, "parent-room", false, "")
+	child := createTestRoomRow(t, gdb, "parent-room-learner-1", true, helpers.FormatBreakoutParentRoomRef(parent.RoomId, parent.ID))
+
+	dir := t.TempDir()
+	m := &ArtifactModel{
+		ctx: ctx,
+		app: &config.AppConfig{ArtifactsSettings: &config.ArtifactsSettings{StoragePath: &dir}},
+		ds:  ds,
+		log: logrus.New().WithField("model", "artifact"),
+	}
+	return m, parent, child
+}
+
+func aiAgentTranscriptTestSummary() *plugnmeet.AIAgentSessionSummary {
+	return &plugnmeet.AIAgentSessionSummary{
+		UserInfo: &plugnmeet.RoomArtifactUserInfo{UserId: "learner-1", Name: optionalString("Ana")},
+	}
+}
+
+// TestCreateAIAgentTranscriptArtifact locks in that the transcript is written as
+// an artifact of the parent room, that the learner is named both in the file and
+// in the metadata, and that an empty session writes no file.
+func TestCreateAIAgentTranscriptArtifact(t *testing.T) {
+	m, parent, child := newAIAgentArtifactTestModel(t)
+	log := logrus.NewEntry(logrus.New())
+
+	entries := []insightsstore.AISessionTranscriptEntry{
+		{Sequence: 1, Role: "participant", Text: "what is a fraction?"},
+		{Sequence: 2, Role: "assistant", Text: "a part of a whole"},
+	}
+	summary := aiAgentTranscriptTestSummary()
+	artifact, err := m.CreateAIAgentTranscriptArtifact(child.ID, child.RoomId, child.Sid, summary, nil, entries, log)
+	if err != nil {
+		t.Fatalf("CreateAIAgentTranscriptArtifact() error = %v", err)
+	}
+	if artifact == nil {
+		t.Fatal("transcript artifact is nil, want one for a recorded session")
+	}
+
+	// breakout sessions report under their parent room
+	if artifact.RoomId != parent.RoomId || artifact.RoomTableID != parent.ID {
+		t.Errorf("artifact room = %q/%d, want the parent %q/%d", artifact.RoomId, artifact.RoomTableID, parent.RoomId, parent.ID)
+	}
+	if artifact.Type != dbmodels.RoomArtifactType(plugnmeet.RoomArtifactType_AI_AGENT_TRANSCRIPT) {
+		t.Errorf("artifact type = %v, want AI_AGENT_TRANSCRIPT", artifact.Type)
+	}
+
+	metadata := new(plugnmeet.RoomArtifactMetadata)
+	if err = protojson.Unmarshal([]byte(artifact.Metadata), metadata); err != nil {
+		t.Fatalf("unmarshal metadata: %v", err)
+	}
+	if metadata.GetUserInfo().GetUserId() != "learner-1" {
+		t.Errorf("metadata user_info = %v, want the learner", metadata.GetUserInfo())
+	}
+	if !metadata.GetOccurredInBreakoutRoom() || metadata.GetSourceRoomTableId() != child.ID {
+		t.Errorf("provenance = %v/%d, want the breakout session %d", metadata.GetOccurredInBreakoutRoom(), metadata.GetSourceRoomTableId(), child.ID)
+	}
+
+	content, err := os.ReadFile(filepath.Join(*m.app.ArtifactsSettings.StoragePath, metadata.GetFileInfo().GetFilePath()))
+	if err != nil {
+		t.Fatalf("read transcript file: %v", err)
+	}
+	transcript := new(plugnmeet.AIAgentTranscript)
+	if err = protojson.Unmarshal(content, transcript); err != nil {
+		t.Fatalf("unmarshal transcript: %v", err)
+	}
+	// user_info is field 3 of the artifact, so it must always be emitted
+	if transcript.GetUserInfo().GetUserId() != "learner-1" {
+		t.Errorf("transcript user_info = %v, want the learner", transcript.GetUserInfo())
+	}
+	if transcript.GetSession().GetRoomId() != child.RoomId || len(transcript.GetEntries()) != len(entries) {
+		t.Errorf("transcript = %v, want the breakout session and both entries", transcript.GetSession())
+	}
+
+	// a session without a recorded line writes no empty file
+	if empty, err := m.CreateAIAgentTranscriptArtifact(child.ID, child.RoomId, child.Sid, summary, nil, nil, log); err != nil || empty != nil {
+		t.Fatalf("CreateAIAgentTranscriptArtifact() = %v/%v, want nil/nil without entries", empty, err)
+	}
+}
+
+// TestCreateAIAgentSessionSummaryArtifactLinksTheTranscript locks in that the
+// summary artifact points at the transcript of its session.
+func TestCreateAIAgentSessionSummaryArtifactLinksTheTranscript(t *testing.T) {
+	m, parent, child := newAIAgentArtifactTestModel(t)
+	log := logrus.NewEntry(logrus.New())
+
+	transcriptId := "transcript-artifact-1"
+	summary := aiAgentTranscriptTestSummary()
+	summary.TranscriptArtifactId = &transcriptId
+
+	artifact, err := m.CreateAIAgentSessionSummaryArtifact(child.ID, child.RoomId, child.Sid, summary, nil, 0, 0, "", log)
+	if err != nil {
+		t.Fatalf("CreateAIAgentSessionSummaryArtifact() error = %v", err)
+	}
+	if artifact.RoomId != parent.RoomId || artifact.RoomTableID != parent.ID {
+		t.Errorf("artifact room = %q/%d, want the parent %q/%d", artifact.RoomId, artifact.RoomTableID, parent.RoomId, parent.ID)
+	}
+
+	metadata := new(plugnmeet.RoomArtifactMetadata)
+	if err = protojson.Unmarshal([]byte(artifact.Metadata), metadata); err != nil {
+		t.Fatalf("unmarshal metadata: %v", err)
+	}
+	if metadata.GetReferenceArtifactId() != transcriptId {
+		t.Errorf("reference_artifact_id = %q, want %q", metadata.GetReferenceArtifactId(), transcriptId)
+	}
+	if metadata.GetUserInfo().GetUserId() != "learner-1" {
+		t.Errorf("metadata user_info = %v, want the learner", metadata.GetUserInfo())
 	}
 }

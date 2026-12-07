@@ -327,7 +327,13 @@ func (m *BreakoutRoomModel) admitWaitingAISessionUser(ctx context.Context, paren
 		"method": "admitWaitingAISessionUser",
 	})
 
-	childRoomId, err := m.EnsurePerUserAIBreakoutRoom(ctx, parentRoomId, userId, w.user.GetName(), w.metadata.GetPreviousSessionContext())
+	// the context was kept out of the broadcast metadata, so it is read from Redis
+	prevCtx, err := m.rs.GetAIAgentPreviousSessionContext(ctx, parentRoomId, userId)
+	if err != nil {
+		log.WithError(err).Warn("failed to read the previous session context")
+	}
+
+	childRoomId, err := m.EnsurePerUserAIBreakoutRoom(ctx, parentRoomId, userId, w.user.GetName(), prevCtx)
 	if err != nil {
 		return err
 	}

@@ -162,6 +162,14 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 		}
 	}
 
+	// previous_session_context is server-side state: the NATS bucket is broadcast
+	// to every participant, so the payload is kept in Redis and stripped before
+	// the user is added to the room.
+	prevSessionCtx := strings.TrimSpace(g.GetUserInfo().GetUserMetadata().GetPreviousSessionContext())
+	if prevSessionCtx != "" {
+		g.UserInfo.UserMetadata.PreviousSessionContext = nil
+	}
+
 	// a 1-on-1 AI agent room is owned by the agent, whoever joins it
 	lockAIAgentRoomWorkspace(meta, g)
 
@@ -172,7 +180,7 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 	// Step 9: a per-user AI session runs in the participant's own 1-on-1 room,
 	// so the token must target that room instead of the parent lobby.
 	if !backToMainRoom {
-		perUserRoomId, perUserErr := m.perUserAISessionRoom(ctx, g, meta, m.breakoutModel.EnsurePerUserAIBreakoutRoom, log)
+		perUserRoomId, perUserErr := m.perUserAISessionRoom(ctx, g, meta, prevSessionCtx, m.breakoutModel.EnsurePerUserAIBreakoutRoom, log)
 		if perUserErr != nil {
 			log.WithError(perUserErr).Errorln("failed to prepare the per-user AI session room")
 			// a full session is user-facing; any other failure is operational and
@@ -203,6 +211,14 @@ func (m *UserModel) GetPNMJoinToken(ctx context.Context, g *plugnmeet.GenerateTo
 				log.WithError(err).Errorln("failed to get per-user room info")
 				return plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, "", config.ErrUserUnexpectedError
 			}
+		}
+	}
+
+	// the agent of the session room reads its copy of the context from Redis; a
+	// participant still queued in the parent lobby keeps it there until admitted
+	if prevSessionCtx != "" {
+		if err := m.rs.SaveAIAgentPreviousSessionContext(ctx, g.RoomId, g.GetUserInfo().GetUserId(), prevSessionCtx); err != nil {
+			log.WithError(err).Warnln("failed to save the previous session context")
 		}
 	}
 
@@ -292,7 +308,7 @@ type ensurePerUserRoomFn func(ctx context.Context, parentRoomId, userId, userNam
 
 // perUserAISessionRoom returns the participant's own 1-on-1 AI room of an auto
 // per-user session, or an empty id when the participant joins the requested room.
-func (m *UserModel) perUserAISessionRoom(ctx context.Context, g *plugnmeet.GenerateTokenReq, meta *plugnmeet.RoomMetadata, ensure ensurePerUserRoomFn, log *logrus.Entry) (string, error) {
+func (m *UserModel) perUserAISessionRoom(ctx context.Context, g *plugnmeet.GenerateTokenReq, meta *plugnmeet.RoomMetadata, prevSessionCtx string, ensure ensurePerUserRoomFn, log *logrus.Entry) (string, error) {
 	aiFeatures := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
 	if !insightsservice.IsAutoPerUserAISessionRoom(aiFeatures) || meta.GetIsBreakoutRoom() {
 		return "", nil
@@ -307,7 +323,7 @@ func (m *UserModel) perUserAISessionRoom(ctx context.Context, g *plugnmeet.Gener
 		// the admin stays in the main room; their own room is only prepared ahead
 		// of time, so a failure here must not block the join
 		if adminAISessionPreCreate(aiFeatures, userId) {
-			if _, err := ensure(ctx, parentRoomId, userId, g.GetUserInfo().GetName(), g.GetUserInfo().GetUserMetadata().GetPreviousSessionContext()); err != nil {
+			if _, err := ensure(ctx, parentRoomId, userId, g.GetUserInfo().GetName(), prevSessionCtx); err != nil {
 				log.WithError(err).Warnln("failed to pre-create the admin's 1-on-1 AI session room")
 			}
 		}
@@ -315,19 +331,19 @@ func (m *UserModel) perUserAISessionRoom(ctx context.Context, g *plugnmeet.Gener
 	}
 
 	if aiFeatures.GetSessionMode() == plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER {
-		return m.openPerUserAISessionRoom(ctx, g, parentRoomId, ensure, log)
+		return m.openPerUserAISessionRoom(ctx, g, parentRoomId, prevSessionCtx, ensure, log)
 	}
 
 	if err := m.addUserToParentRoom(g, parentRoomId, log); err != nil {
 		return "", err
 	}
 
-	return ensure(ctx, parentRoomId, userId, g.GetUserInfo().GetName(), g.GetUserInfo().GetUserMetadata().GetPreviousSessionContext())
+	return ensure(ctx, parentRoomId, userId, g.GetUserInfo().GetName(), prevSessionCtx)
 }
 
 // openPerUserAISessionRoom gives the participant their own room of an open
 // per-user AI session, or queues them in the parent room until a slot frees up.
-func (m *UserModel) openPerUserAISessionRoom(ctx context.Context, g *plugnmeet.GenerateTokenReq, parentRoomId string, ensure ensurePerUserRoomFn, log *logrus.Entry) (string, error) {
+func (m *UserModel) openPerUserAISessionRoom(ctx context.Context, g *plugnmeet.GenerateTokenReq, parentRoomId, prevSessionCtx string, ensure ensurePerUserRoomFn, log *logrus.Entry) (string, error) {
 	userId := g.GetUserInfo().GetUserId()
 
 	// an already open child room is a rejoin and wins over the queue
@@ -343,7 +359,7 @@ func (m *UserModel) openPerUserAISessionRoom(ctx context.Context, g *plugnmeet.G
 	}
 	g.UserInfo.UserMetadata.WaitForApproval = false
 
-	childRoomId, err := ensure(ctx, parentRoomId, userId, g.UserInfo.GetName(), g.UserInfo.UserMetadata.GetPreviousSessionContext())
+	childRoomId, err := ensure(ctx, parentRoomId, userId, g.UserInfo.GetName(), prevSessionCtx)
 	if err != nil {
 		if errors.Is(err, config.ErrAIAgentSessionsFull) {
 			log.Info("no AI session slot is free, queueing this user")

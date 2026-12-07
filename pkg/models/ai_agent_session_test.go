@@ -1266,3 +1266,26 @@ func assertAIAgentSessionRoomFeatures(t *testing.T, meta *plugnmeet.RoomMetadata
 		t.Errorf("locks = %v, want the webcam and screen share disabled via room features, not locked", locks)
 	}
 }
+
+// TestPreviousSessionContextReachesTheInstruction locks in that the context the
+// model loads becomes the memory block of the boundary, for plain text and for a
+// continuation JSON alike.
+func TestPreviousSessionContextReachesTheInstruction(t *testing.T) {
+	boundary := insightsservice.BoundaryConfigFromFeatures(agentFeatures(true, modeControlled, controlledConfig("learner-1")))
+	boundary.PreviousSessionSummary = aiSessionTestPrevCtx
+
+	instruction := insightsservice.BuildLockedSystemInstruction(boundary)
+	if !strings.Contains(instruction, aiSessionTestPrevCtx) {
+		t.Errorf("instruction is missing the previous session context: %s", instruction)
+	}
+	if !strings.Contains(instruction, "PREVIOUS SESSION SUMMARY") {
+		t.Error("instruction is missing the previous session summary block")
+	}
+
+	// an AIAgentSummaryContinuation JSON becomes the operational memory block
+	boundary.PreviousSessionSummary = `{"previous_session_context_prompt":"Stopped at exercise 3 of the fractions worksheet","exact_stopping_point":"exercise 3"}`
+	instruction = insightsservice.BuildLockedSystemInstruction(boundary)
+	if !strings.Contains(instruction, "Stopped at exercise 3 of the fractions worksheet") {
+		t.Errorf("instruction is missing the continuation memory: %s", instruction)
+	}
+}

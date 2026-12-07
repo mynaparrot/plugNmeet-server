@@ -56,7 +56,7 @@ func TestPerUserAISessionRoomAdminStaysInMainRoom(t *testing.T) {
 		UserInfo: &plugnmeet.UserInfo{UserId: "admin-1", Name: "Admin", IsAdmin: true},
 	}
 
-	roomId, err := new(UserModel).perUserAISessionRoom(context.Background(), req, meta, nil, logrus.NewEntry(logrus.New()))
+	roomId, err := new(UserModel).perUserAISessionRoom(context.Background(), req, meta, "", nil, logrus.NewEntry(logrus.New()))
 	if err != nil {
 		t.Fatalf("perUserAISessionRoom() error = %v, want nil", err)
 	}
@@ -193,6 +193,7 @@ func newAISessionTestEnv(t *testing.T) *aiSessionTestEnv {
 		logger:      logger.WithField("model", "breakout_room"),
 	}
 	userModel := &UserModel{
+		rs:            rs,
 		natsService:   natsService,
 		breakoutModel: breakoutModel,
 		logger:        logger.WithField("model", "user"),
@@ -275,6 +276,9 @@ func (e *aiSessionTestEnv) seedChildRoom(t *testing.T, userId string) string {
 	return childRoomId
 }
 
+// aiSessionTestPrevCtx is the context the join captures and stores in Redis.
+const aiSessionTestPrevCtx = "Learner: fractions"
+
 func newAISessionJoinRequest(userId string) *plugnmeet.GenerateTokenReq {
 	return &plugnmeet.GenerateTokenReq{
 		RoomId: aiSessionTestParentId,
@@ -282,7 +286,7 @@ func newAISessionJoinRequest(userId string) *plugnmeet.GenerateTokenReq {
 			UserId: userId,
 			Name:   "Ana",
 			UserMetadata: &plugnmeet.UserMetadata{
-				PreviousSessionContext: new("Learner: fractions"),
+				PreviousSessionContext: optionalString(aiSessionTestPrevCtx),
 			},
 		},
 	}
@@ -309,7 +313,7 @@ func TestOpenPerUserAISessionDirectJoin(t *testing.T) {
 		return perUserAIBreakoutRoomId(parentRoomId, userId), nil
 	}
 
-	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, ensure, aiSessionTestLog())
+	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, aiSessionTestPrevCtx, ensure, aiSessionTestLog())
 	if err != nil {
 		t.Fatalf("perUserAISessionRoom() error = %v, want nil", err)
 	}
@@ -336,7 +340,7 @@ func TestOpenPerUserAISessionQueuesWhenSessionsFull(t *testing.T) {
 		return "", config.ErrAIAgentSessionsFull
 	}
 
-	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, ensure, aiSessionTestLog())
+	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, aiSessionTestPrevCtx, ensure, aiSessionTestLog())
 	if err != nil {
 		t.Fatalf("perUserAISessionRoom() error = %v, want nil", err)
 	}
@@ -347,9 +351,6 @@ func TestOpenPerUserAISessionQueuesWhenSessionsFull(t *testing.T) {
 	md := req.GetUserInfo().GetUserMetadata()
 	if !md.GetWaitForApproval() {
 		t.Error("wait_for_approval = false, want the participant queued")
-	}
-	if md.GetPreviousSessionContext() != "Learner: fractions" {
-		t.Errorf("previous session context = %q, want it preserved while queueing", md.GetPreviousSessionContext())
 	}
 }
 
@@ -362,7 +363,7 @@ func TestControlledUsersSessionStillFailsWhenFull(t *testing.T) {
 		return "", config.ErrAIAgentSessionsFull
 	}
 
-	_, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, ensure, aiSessionTestLog())
+	_, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, aiSessionTestPrevCtx, ensure, aiSessionTestLog())
 	if !errors.Is(err, config.ErrAIAgentSessionsFull) {
 		t.Fatalf("perUserAISessionRoom() error = %v, want %v", err, config.ErrAIAgentSessionsFull)
 	}
@@ -382,7 +383,7 @@ func TestOpenPerUserAISessionQueuesBehindWaitingUsers(t *testing.T) {
 		return "", nil
 	}
 
-	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, ensure, aiSessionTestLog())
+	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, aiSessionTestPrevCtx, ensure, aiSessionTestLog())
 	if err != nil {
 		t.Fatalf("perUserAISessionRoom() error = %v, want nil", err)
 	}
@@ -405,7 +406,7 @@ func TestOpenPerUserAISessionRejoinWinsOverQueue(t *testing.T) {
 		return childRoomId, nil
 	}
 
-	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, ensure, aiSessionTestLog())
+	roomId, err := env.userModel.perUserAISessionRoom(context.Background(), req, meta, aiSessionTestPrevCtx, ensure, aiSessionTestLog())
 	if err != nil {
 		t.Fatalf("perUserAISessionRoom() error = %v, want nil", err)
 	}
@@ -569,10 +570,9 @@ func TestWaitingQueueIgnoresNormalRooms(t *testing.T) {
 
 func TestAdmittedUserMetadataClearsQueueInfo(t *testing.T) {
 	src := &plugnmeet.UserMetadata{
-		WaitForApproval:        true,
-		IsPresenter:            true,
-		WaitingQueueInfo:       &plugnmeet.WaitingQueueInfo{Position: 2, TotalWaiting: 4, EstimatedWaitSeconds: 1800},
-		PreviousSessionContext: new("Learner: fractions"),
+		WaitForApproval:  true,
+		IsPresenter:      true,
+		WaitingQueueInfo: &plugnmeet.WaitingQueueInfo{Position: 2, TotalWaiting: 4, EstimatedWaitSeconds: 1800},
 	}
 
 	got := admittedUserMetadata(src)
@@ -584,9 +584,6 @@ func TestAdmittedUserMetadataClearsQueueInfo(t *testing.T) {
 	}
 	if got.GetWaitingQueueInfo() != nil {
 		t.Errorf("waiting queue info = %v, want it cleared once the participant is admitted", got.GetWaitingQueueInfo())
-	}
-	if got.GetPreviousSessionContext() != "Learner: fractions" {
-		t.Error("previous session context was lost")
 	}
 	if src.GetWaitingQueueInfo() == nil || !src.GetWaitForApproval() {
 		t.Error("the source metadata must stay untouched")

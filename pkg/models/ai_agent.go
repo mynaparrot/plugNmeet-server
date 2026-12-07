@@ -35,14 +35,16 @@ const (
 	aiAgentKeyDelegate      = "delegate"
 	aiAgentKeyPrevPresenter = "prev_presenter"
 
-	aiAgentLockTTL           = 30 * time.Second
-	aiAgentLockRefresh       = 15 * time.Second
-	aiAgentEmptyRoomGrace    = 20 * time.Second
-	aiAgentCleanupTimeout    = 10 * time.Second
+	aiAgentLockTTL        = 30 * time.Second
+	aiAgentLockRefresh    = 15 * time.Second
+	aiAgentEmptyRoomGrace = 20 * time.Second
+	// aiAgentCleanupTimeout holds the transcript write and the LLM summary, which
+	// has its own 90s retry budget.
+	aiAgentCleanupTimeout    = 120 * time.Second
 	aiAgentPollContextBudget = 5 * time.Second
-	// aiAgentRoomCloseTimeout covers writing the session summary and ending the
-	// breakout room of a finished 1-on-1 session.
-	aiAgentRoomCloseTimeout = 2 * time.Minute
+	// aiAgentRoomCloseTimeout covers writing the transcript and summary artifacts
+	// and ending the breakout room of a finished 1-on-1 session.
+	aiAgentRoomCloseTimeout = 3 * time.Minute
 
 	// Stop reasons that end a per-user 1-on-1 session for good.
 	aiAgentStopReasonEmptyRoom = "empty_room"

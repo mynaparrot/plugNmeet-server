@@ -60,7 +60,7 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 	if !hasSession {
 		// The knowledge prefetch and the pre-session image reading both spend
 		// tokens before the learner arrives, so either one alone is billed.
-		if m.artifactModel != nil && roomTableId > 0 && telemetry != nil &&
+		if roomTableId > 0 && telemetry != nil &&
 			(telemetry.SummaryInputTokens > 0 || telemetry.SummaryOutputTokens > 0 ||
 				telemetry.VisionInputTokens > 0 || telemetry.VisionOutputTokens > 0) {
 			if err := m.artifactModel.CreateAIAgentTokenUsageArtifact(roomTableId, roomId, roomSid, telemetry, m.logger); err != nil {
@@ -83,10 +83,25 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 	// class or a breakout room by who actually spoke, not by user id.
 	m.resolveSpeechEvaluationNames(roomId, summary)
 
-	var promptTokens, completionTokens uint32
-	summarizeModel := m.synthesizeSessionSummary(cleanupCtx, roomId, summary, telemetry, &promptTokens, &completionTokens, log)
+	transcriptEntries, terr := m.redisService.GetAIAgentTranscriptEntries(cleanupCtx, roomId)
+	if terr != nil {
+		log.WithError(terr).Debug("could not read the ai agent transcript")
+	}
 
-	if m.artifactModel != nil && roomTableId > 0 {
+	// The transcript is persisted first, so the record of the session survives a
+	// failed or timed out model call, and the summary can link to it.
+	if roomTableId > 0 {
+		if transcriptArtifact, err := m.artifactModel.CreateAIAgentTranscriptArtifact(roomTableId, roomId, roomSid, summary, telemetry, transcriptEntries, m.logger); err != nil {
+			log.WithError(err).Error("failed to create the ai agent transcript artifact")
+		} else if transcriptArtifact != nil {
+			summary.TranscriptArtifactId = &transcriptArtifact.ArtifactId
+		}
+	}
+
+	var promptTokens, completionTokens uint32
+	summarizeModel := m.synthesizeSessionSummary(cleanupCtx, roomId, summary, telemetry, transcriptEntries, &promptTokens, &completionTokens, log)
+
+	if roomTableId > 0 {
 		if _, err := m.artifactModel.CreateAIAgentSessionSummaryArtifact(roomTableId, roomId, roomSid, summary, telemetry, promptTokens, completionTokens, summarizeModel, m.logger); err != nil {
 			log.WithError(err).Error("failed to create the ai agent session summary artifact")
 		}
@@ -295,7 +310,7 @@ func aiAgentBreakoutUserId(parentRoomId, roomId string) string {
 
 // synthesizeSessionSummary lets the configured model refine the deterministic
 // summary; the returned model name is the one that produced the summary.
-func (m *AIAgentModel) synthesizeSessionSummary(ctx context.Context, roomId string, summary *plugnmeet.AIAgentSessionSummary, telemetry *insightsstore.AIAgentSessionTelemetry, promptTokens, completionTokens *uint32, log *logrus.Entry) string {
+func (m *AIAgentModel) synthesizeSessionSummary(ctx context.Context, roomId string, summary *plugnmeet.AIAgentSessionSummary, telemetry *insightsstore.AIAgentSessionTelemetry, entries []insightsstore.AISessionTranscriptEntry, promptTokens, completionTokens *uint32, log *logrus.Entry) string {
 	if summary == nil {
 		return ""
 	}
@@ -322,7 +337,9 @@ func (m *AIAgentModel) synthesizeSessionSummary(ctx context.Context, roomId stri
 		return ""
 	}
 
-	p, c, err := insightsservice.ApplyLLMSummarySynthesis(ctx, provider, summarizeModel, summary, telemetry)
+	// The transcript lets the model read the tool actions of the workspace
+	// surfaces, not only the speech.
+	p, c, err := insightsservice.ApplyLLMSummarySynthesisWithTranscript(ctx, provider, summarizeModel, summary, telemetry, entries)
 	*promptTokens, *completionTokens = p, c
 	if err != nil {
 		log.WithError(err).Debug("the llm summary synthesis failed, keeping the local summary")

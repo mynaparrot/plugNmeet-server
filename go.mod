@@ -17,8 +17,8 @@ require (
 	github.com/jordic/lti v0.0.0-20160211051708-2c756eacbab9
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
-	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261207085647-b0eefec83ee5
-	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261205181933-1f45626a8924
+	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261207173636-b0d4e9582cbc
+	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261207173526-dcc4acb08388
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.4.18
@@ -85,7 +85,7 @@ require (
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-sqlite3 v1.14.22 // indirect
-	github.com/modelcontextprotocol/go-sdk v1.9.0 // indirect
+	github.com/modelcontextprotocol/go-sdk v1.9.1 // indirect
 	github.com/molecule-man/go-brrr v1.3.1 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect

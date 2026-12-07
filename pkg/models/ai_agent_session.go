@@ -115,6 +115,13 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		// learner even when the earlier lookups came back empty.
 		learner = insightsservice.AIAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, delegate))
 	}
+	// The memory of an earlier session is context only, so it is read from the
+	// server-side store where the join kept it.
+	if prevCtx, err := m.redisService.GetAIAgentPreviousSessionContext(ctx, roomId, learner.UserID); err != nil {
+		log.WithError(err).Debug("could not read the previous session context")
+	} else {
+		boundary.PreviousSessionSummary = prevCtx
+	}
 	displayName := boundary.AgentDisplayName
 
 	payload := &insights.InsightsTaskPayload{

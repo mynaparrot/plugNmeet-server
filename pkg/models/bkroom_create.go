@@ -159,6 +159,8 @@ func (m *BreakoutRoomModel) CreateBreakoutRooms(userCtx context.Context, r *plug
 	// only an auto per-user AI session turns a child into a 1-on-1 session room;
 	// an admin-created AI breakout room of a normal session is a regular breakout
 	isPerUserAISession := r.GetEnableAiAgent() && insightsservice.IsAutoPerUserAISessionRoom(parentAiFeatures)
+	// the server-side AI agent state of the children lives as long as a session may run
+	aiCtxTTL := insightsservice.AIAgentCustomProviderTTL(parentAiFeatures.GetMaxSessionSeconds())
 
 	// disable few features
 	meta.RoomFeatures.WaitingRoomFeatures.IsActive = false
@@ -245,7 +247,7 @@ func (m *BreakoutRoomModel) CreateBreakoutRooms(userCtx context.Context, r *plug
 		bRoom.RoomId = bRoomId
 		meta.RoomTitle = room.Title
 		if r.EnableAiAgent {
-			prepareAIAgentBreakoutChild(parentAiFeatures, meta, room.Users[0].Id, r.GetAiAgentContext(), room.GetAiAgentContext())
+			prepareAIAgentBreakoutChild(parentAiFeatures, meta, room.Users[0].Id)
 		}
 		bRoom.Metadata = meta
 		// The child inherits the parent's server-side AI agent configuration
@@ -254,7 +256,14 @@ func (m *BreakoutRoomModel) CreateBreakoutRooms(userCtx context.Context, r *plug
 		// them. One MGet + one pipeline clone the provider credentials, the
 		// external MCP servers and their warmed tools to the child room.
 		if r.EnableAiAgent {
-			m.rs.CopyAIAgentRoomConfig(userCtx, r.RoomId, bRoom.RoomId, insightsservice.AIAgentCustomProviderTTL(parentAiFeatures.GetMaxSessionSeconds()))
+			m.rs.CopyAIAgentRoomConfig(userCtx, r.RoomId, bRoom.RoomId, aiCtxTTL)
+			// the context of the session is server-side state like the provider
+			// credentials, so the child's metadata carries no part of it
+			if ctxText := firstNonEmptyString(room.GetAiAgentContext(), r.GetAiAgentContext()); ctxText != "" {
+				if err := m.rs.SaveAIAgentPreviousSessionContext(userCtx, bRoom.RoomId, room.Users[0].GetId(), ctxText); err != nil {
+					roomLog.WithError(err).Warn("failed to save the ai agent context of the breakout room")
+				}
+			}
 		}
 		// Step 6: capture the returned roomSid so it flows into the Redis hash,
 		// the create response, and downstream listRooms/myRooms consumers.
@@ -469,8 +478,10 @@ func applyBreakoutChildRoomFeatures(meta *plugnmeet.RoomMetadata, r *plugnmeet.C
 // prepareAIAgentBreakoutChild narrows the shared child metadata down to the one
 // participant this 1-on-1 room is created for. parentAiFeatures is the parent
 // room's configuration, captured before the create loop, so every child starts
-// from it instead of inheriting the context of an earlier child.
-func prepareAIAgentBreakoutChild(parentAiFeatures *plugnmeet.InsightsAIAgentFeatures, meta *plugnmeet.RoomMetadata, userId, globalContext, roomContext string) {
+// from it instead of inheriting the context of an earlier child. The system
+// prompt stays the host instruction: the context of the session is kept in Redis
+// by CreateBreakoutRooms.
+func prepareAIAgentBreakoutChild(parentAiFeatures *plugnmeet.InsightsAIAgentFeatures, meta *plugnmeet.RoomMetadata, userId string) {
 	insightsFeatures := meta.GetRoomFeatures().GetInsightsFeatures()
 	if parentAiFeatures == nil || insightsFeatures == nil {
 		return
@@ -478,7 +489,6 @@ func prepareAIAgentBreakoutChild(parentAiFeatures *plugnmeet.InsightsAIAgentFeat
 
 	// clone so every child room keeps its own participant list and prompt
 	features := proto.Clone(parentAiFeatures).(*plugnmeet.InsightsAIAgentFeatures)
-	features.SystemPrompt = appendBreakoutAIContext(features.GetSystemPrompt(), globalContext, roomContext)
 	features.IsAllow = true
 	features.IsEnabled = false
 	features.ActiveSessionId = nil
@@ -495,23 +505,6 @@ func prepareAIAgentBreakoutChild(parentAiFeatures *plugnmeet.InsightsAIAgentFeat
 	}
 	insightsFeatures.AiAgentFeatures = features
 	applyAIAgentSessionRoomFeatures(meta)
-}
-
-// appendBreakoutAIContext preserves the parent's system prompt and appends the extra context of a 1-on-1 breakout session.
-// A per-user context wins over the global one; without any extra context the prompt is returned unchanged.
-func appendBreakoutAIContext(basePrompt, globalContext, roomContext string) string {
-	basePrompt = strings.TrimSpace(basePrompt)
-	ctx := firstNonEmptyString(roomContext, globalContext)
-	if ctx == "" {
-		return basePrompt
-	}
-
-	section := "Breakout Session Context:\n" + ctx
-	if basePrompt == "" {
-		return section
-	}
-
-	return basePrompt + "\n\n" + section
 }
 
 // EnsurePerUserAIBreakoutRoom returns the participant's own 1-on-1 AI breakout
@@ -572,7 +565,8 @@ func (m *BreakoutRoomModel) EnsurePerUserAIBreakoutRoom(ctx context.Context, par
 
 // perUserAIBreakoutRoom builds the single 1-on-1 room of one participant. The
 // participant's previous session context, when present, becomes the room's AI
-// agent context and therefore wins over the global context of the parent.
+// agent context and therefore wins over the global context of the parent; it is
+// stored in Redis for the child room, never in the child's metadata.
 func perUserAIBreakoutRoom(userId, userName, previousSessionContext string) *plugnmeet.BreakoutRoom {
 	room := &plugnmeet.BreakoutRoom{
 		Id:    userId,

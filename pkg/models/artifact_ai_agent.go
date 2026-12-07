@@ -14,6 +14,65 @@ import (
 	"github.com/mynaparrot/plugnmeet-server/pkg/dbmodels"
 )
 
+// CreateAIAgentTranscriptArtifact writes the session transcript as a downloadable
+// file artifact of the parent room. It runs before the model synthesizes the
+// summary, so a summarization timeout can never lose the record of the session.
+func (m *ArtifactModel) CreateAIAgentTranscriptArtifact(roomTableId uint64, roomId, roomSid string, summary *plugnmeet.AIAgentSessionSummary, telemetry *insightsstore.AIAgentSessionTelemetry, entries []insightsstore.AISessionTranscriptEntry, log *logrus.Entry) (*dbmodels.RoomArtifact, error) {
+	log = log.WithField("method", "CreateAIAgentTranscriptArtifact")
+
+	transcript := insightsservice.BuildAIAgentTranscript(roomId, roomSid, summary, telemetry, entries)
+	// the transcript always names the learner, also when no summary was written yet
+	transcript.UserInfo = insightsservice.AIAgentSummaryUserInfo(summary)
+	if len(transcript.GetEntries()) == 0 {
+		// nothing was recorded, so no empty transcript is written
+		return nil, nil
+	}
+
+	roomInfo, err := m.ds.GetRoomInfoByTableId(roomTableId)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get room info for room %d: %w", roomTableId, err)
+	}
+	if roomInfo == nil {
+		return nil, fmt.Errorf("room not found for room %d", roomTableId)
+	}
+
+	ownerRoomId, ownerRoomSid, ownerTableId, isBreakout, oerr := m.resolveAIAgentArtifactOwner(roomInfo, roomId, roomSid, roomTableId)
+	if oerr != nil {
+		log.WithError(oerr).Error("failed to resolve the parent room, keeping the ai agent transcript in the breakout room")
+		ownerRoomId, ownerRoomSid, ownerTableId, isBreakout = roomId, roomSid, roomTableId, false
+	}
+
+	content, err := insightsservice.MarshalAIAgentTranscript(transcript)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal the ai agent transcript: %w", err)
+	}
+
+	fileName := fmt.Sprintf("ai_agent_transcript_%s-%d.json", roomSid, time.Now().UnixMilli())
+	relativePath, absolutePath, err := m.buildPath(fileName, ownerRoomId, plugnmeet.RoomArtifactType_AI_AGENT_TRANSCRIPT)
+	if err != nil {
+		return nil, err
+	}
+	if err = os.WriteFile(absolutePath, content, 0644); err != nil {
+		return nil, fmt.Errorf("failed to write the ai agent transcript file: %w", err)
+	}
+
+	fileMetadata := &plugnmeet.RoomArtifactMetadata{
+		FileInfo: &plugnmeet.RoomArtifactFileInfo{
+			FilePath: relativePath,
+			FileSize: int64(len(content)),
+			MimeType: "application/json",
+		},
+	}
+	m.setUsageArtifactProvenance(fileMetadata, roomInfo.ID, isBreakout)
+	fileMetadata.UserInfo = insightsservice.AIAgentSummaryUserInfo(summary)
+	artifact, err := m.createAndSaveArtifact(ownerRoomId, ownerRoomSid, ownerTableId, plugnmeet.RoomArtifactType_AI_AGENT_TRANSCRIPT, fileMetadata, true, log)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the ai agent transcript artifact: %w", err)
+	}
+
+	return artifact, nil
+}
+
 // CreateAIAgentSessionSummaryArtifact writes the summary JSON as a downloadable
 // file artifact, then records the session's token usage next to it.
 func (m *ArtifactModel) CreateAIAgentSessionSummaryArtifact(roomTableId uint64, roomId, roomSid string, summary *plugnmeet.AIAgentSessionSummary, telemetry *insightsstore.AIAgentSessionTelemetry, summaryPromptTokens, summaryCompletionTokens uint32, summarizeModel string, log *logrus.Entry) (*dbmodels.RoomArtifact, error) {
@@ -69,6 +128,8 @@ func (m *ArtifactModel) CreateAIAgentSessionSummaryArtifact(roomTableId uint64, 
 	}
 	m.setUsageArtifactProvenance(fileMetadata, roomInfo.ID, isBreakout)
 	fileMetadata.UserInfo = insightsservice.AIAgentSummaryUserInfo(summary)
+	// link the summary to the transcript that was written before the synthesis
+	fileMetadata.ReferenceArtifactId = optionalString(summary.GetTranscriptArtifactId())
 	fileArtifact, err := m.createAndSaveArtifact(ownerRoomId, ownerRoomSid, ownerTableId, plugnmeet.RoomArtifactType_AI_AGENT_SESSION_SUMMARY, fileMetadata, true, log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create the ai agent session summary artifact: %w", err)

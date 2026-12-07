@@ -45,7 +45,9 @@ func (s *DatabaseService) IsAllowToDeleteArtifact(artifactType plugnmeet.RoomArt
 	switch artifactType {
 	case plugnmeet.RoomArtifactType_MEETING_ANALYTICS,
 		plugnmeet.RoomArtifactType_MEETING_SUMMARY,
-		plugnmeet.RoomArtifactType_SPEECH_TRANSCRIPTION:
+		plugnmeet.RoomArtifactType_SPEECH_TRANSCRIPTION,
+		plugnmeet.RoomArtifactType_AI_AGENT_SESSION_SUMMARY,
+		plugnmeet.RoomArtifactType_AI_AGENT_TRANSCRIPT:
 		return true
 	}
 
