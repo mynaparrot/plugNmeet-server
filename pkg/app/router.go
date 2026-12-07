@@ -324,7 +324,7 @@ func (r *Router) registerInsightsAiAPIRoutes(api fiber.Router) {
 	aiMeetingSummarization.Post("/end", r.ctrl.InsightsController.HandleEndAIMeetingSummarization)
 
 	// agentic AI routers
-	aiAgent := api.Group("/aiAgent")
+	aiAgent := insights.Group("/aiAgent")
 
 	aiAgent.Post("/start", r.ctrl.AIAgentController.HandleStart)
 	aiAgent.Post("/stop", r.ctrl.AIAgentController.HandleStop)

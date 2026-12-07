@@ -214,7 +214,7 @@ var (
 	ErrRecordingMaxStorageExceeded = errors.New("recording.errors.max-storage-capacity-exceeded")
 )
 
-// AI agent errors are returned to clients by the /api/aiAgent endpoints; their
+// AI agent errors are returned to clients by the /api/insights/aiAgent endpoints; their
 // values are i18n keys the client resolves via t(), never operational error text.
 // The insights service raises them, so they are aliased here to keep both
 // errors.Is checks against the very same value.
