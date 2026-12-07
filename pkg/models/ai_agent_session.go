@@ -61,8 +61,21 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		log.WithError(err).Warn("ai agent activation refused")
 		return err
 	}
-	if _, ok := insightsservice.GetActiveAIAgent(roomId); ok {
-		return nil
+	if agent, ok := m.hostedAgent(roomId); ok {
+		if !isAgentStopping(agent) {
+			return nil
+		}
+		// A restart right after a stop waits for the running teardown, which still
+		// holds the lock, the participant and the stored state of the old session.
+		log.Debug("waiting for the stopping ai agent to finish")
+		select {
+		case <-agent.Done():
+		case <-time.After(aiAgentStartWaitTimeout):
+			log.Warn("the stopping ai agent did not finish in time")
+			return config.ErrAIAgentGeneric
+		case <-ctx.Done():
+			return config.ErrAIAgentGeneric
+		}
 	}
 
 	// Leader election per room, shared with the rest of the insights machinery.
@@ -73,8 +86,18 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		return config.ErrAIAgentGeneric
 	}
 	if !acquired {
-		log.Debug("another server hosts the ai agent for this room")
-		return nil
+		if m.IsAgentActive(ctx, roomId) {
+			log.Debug("another server hosts the ai agent for this room")
+			return nil
+		}
+		acquired, err = m.waitForLeadership(ctx, roomId, redisLock, log)
+		if err != nil {
+			return err
+		}
+		if !acquired {
+			log.Debug("another server hosts the ai agent for this room")
+			return nil
+		}
 	}
 	started := false
 	defer func() {
@@ -88,6 +111,8 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		log.WithError(err).Warn("room info is not available")
 		return config.ErrRoomNotFound
 	}
+	currentSid := roomInfo.GetRoomSid()
+
 	account, serviceConfig, isCustomProvider, err := m.resolveAIAgentProvider(ctx, roomId)
 	if err != nil || account == nil {
 		log.WithError(err).Error("ai_agent service is not configured")
@@ -202,6 +227,10 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 			MaxMinutes: features.GetAvatar().GetMaxAvatarMinutes(),
 		}
 	}
+	avatarProvider := ""
+	if avatar != nil {
+		avatarProvider = string(avatar.Provider)
+	}
 
 	agent, err := insightsservice.NewAIAgent(&insightsservice.AIAgentArgs{
 		Ctx:               m.ctx,
@@ -225,7 +254,13 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		Avatar:            avatar,
 		EstimateCost:      m.artifactModel.EstimateAIAgentLiveCost,
 		OnStopped: func(reason string) {
-			m.afterAgentStopped(roomId, reason)
+			// The identity of this session travels with the cleanup, so a late stop
+			// can never touch the session that replaced it.
+			m.afterAgentStopped(roomId, reason, &aiAgentSession{
+				AgentUserId:    agentUserId,
+				Name:           displayName,
+				AvatarProvider: avatarProvider,
+			})
 		},
 	})
 	if err != nil {
@@ -240,13 +275,13 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 	}
 	started = true
 
-	m.storeState(roomId, agent)
+	m.storeState(roomId, currentSid, agent)
 	m.AcquirePresenterForAgent(m.ctx, roomId, agentUserId)
 	// The agent owns both surfaces for the session: the participant always starts
 	// in view-only mode, even when the room was created with unlocked defaults.
 	_ = m.setWorkspaceLockForRoom(roomId, workspaceWhiteboard, true)
 	_ = m.setWorkspaceLockForRoom(roomId, workspaceSharedNotepad, true)
-	go m.superviseAgent(agent, redisLock)
+	go m.superviseAgent(agent, redisLock, currentSid)
 
 	log.WithField("agentUserId", agent.AgentUserID()).Info("ai agent started")
 	return nil
@@ -256,10 +291,14 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 // no-op when no agent runs in the room.
 func (m *AIAgentModel) Stop(ctx context.Context, roomId, reason string) error {
 	if agent, ok := m.hostedAgent(roomId); ok {
+		// Marked before the teardown, so a start that waits for this session sees it ending instead of a live one.
+		m.updateStoredRuntimeState(roomId, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED, agent.SessionID())
 		agent.Stop(reason)
 		return nil
 	}
-	if !m.IsAgentActive(ctx, roomId) {
+	// The stored state may already be STOPPED or gone while another node still  holds the room's lock,
+	// so the lock decides whether a stop has to travel.
+	if !m.agentIsUp(ctx, roomId) {
 		return nil
 	}
 	// Another node hosts the session, so it has to stop it. The stop waits for
@@ -269,7 +308,7 @@ func (m *AIAgentModel) Stop(ctx context.Context, roomId, reason string) error {
 		Task:   aiAgentClusterTaskStop,
 		RoomId: roomId,
 		Reason: reason,
-	}, aiAgentClusterRequestTimeout); err != nil {
+	}, aiAgentClusterStopTimeout); err != nil {
 		if errors.Is(err, config.ErrAIAgentNotRunning) {
 			// no node hosts the session anymore, so there is nothing left to stop
 			return nil
@@ -520,12 +559,17 @@ func isWebPImage(data []byte) bool {
 	return len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP"
 }
 
-func (m *AIAgentModel) storeState(roomId string, agent *insightsservice.AIAgent) {
+func (m *AIAgentModel) storeState(roomId, roomSid string, agent *insightsservice.AIAgent) {
+	// An agent that stopped while it was starting would leave a LISTENING state behind that no cleanup ever removes.
+	if isAgentStopping(agent) {
+		return
+	}
 	state := &aiAgentRoomState{
 		SessionId:      agent.SessionID(),
 		AgentUserId:    agent.AgentUserID(),
 		AgentName:      agent.AgentName(),
 		StartedAt:      time.Now().UnixMilli(),
+		RoomSid:        roomSid,
 		State:          plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING,
 		AvatarProvider: agent.AvatarProvider(),
 	}
@@ -534,21 +578,30 @@ func (m *AIAgentModel) storeState(roomId string, agent *insightsservice.AIAgent)
 		m.logger.WithError(err).Error("could not encode the ai agent state")
 		return
 	}
-	if err := m.rds.Set(m.ctx, aiAgentKey(roomId, aiAgentKeyState), encoded, 0).Err(); err != nil {
+	if err := m.rds.Set(m.ctx, aiAgentKey(roomId, aiAgentKeyState), encoded, aiAgentStateTTL).Err(); err != nil {
 		m.logger.WithError(err).Warn("could not store the ai agent state")
 	}
 }
 
 // updateStoredRuntimeState mirrors a runtime state change into the shared store.
 // Only the hosting node tracks the live state in memory, so every other node
-// reads the pause and resume of a session from here.
-func (m *AIAgentModel) updateStoredRuntimeState(roomId string, state plugnmeet.AIAgentRuntimeState) {
+// reads the pause and resume of a session from here. The optional sessionId keeps
+// a late update from overwriting the session that replaced it.
+func (m *AIAgentModel) updateStoredRuntimeState(roomId string, state plugnmeet.AIAgentRuntimeState, sessionId ...string) {
 	current, err := m.readState(m.ctx, roomId)
 	if err != nil {
 		m.logger.WithError(err).Warn("could not read the ai agent state")
 		return
 	}
 	if current == nil || current.State == state {
+		return
+	}
+	// A finished session stays finished: a late pause or resume must not revive it.
+	if current.State == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED &&
+		state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		return
+	}
+	if len(sessionId) > 0 && sessionId[0] != "" && current.SessionId != sessionId[0] {
 		return
 	}
 
@@ -558,28 +611,43 @@ func (m *AIAgentModel) updateStoredRuntimeState(roomId string, state plugnmeet.A
 		m.logger.WithError(err).Error("could not encode the ai agent state")
 		return
 	}
-	if err := m.rds.Set(m.ctx, aiAgentKey(roomId, aiAgentKeyState), encoded, 0).Err(); err != nil {
+	if err := m.rds.Set(m.ctx, aiAgentKey(roomId, aiAgentKeyState), encoded, aiAgentStateTTL).Err(); err != nil {
 		m.logger.WithError(err).Warn("could not store the ai agent state")
 	}
 }
 
 // superviseAgent keeps the leadership lock fresh and releases it on teardown.
-func (m *AIAgentModel) superviseAgent(agent *insightsservice.AIAgent, lock *redisservice.Lock) {
+// The lock is given back the moment the session ends, so the next start of the
+// room is never blocked by a stop that is still winding down.
+func (m *AIAgentModel) superviseAgent(agent *insightsservice.AIAgent, lock *redisservice.Lock, roomSid string) {
 	ticker := time.NewTicker(aiAgentLockRefresh)
 	defer ticker.Stop()
+	defer func() { _ = lock.Unlock(m.ctx) }()
 
 	for {
 		select {
 		case <-agent.Done():
-			if err := lock.Unlock(m.ctx); err != nil {
-				m.logger.WithError(err).Warn("could not release the ai agent lock")
-			}
 			return
 		case <-ticker.C:
+			// Someone else owns the teardown, so nothing is refreshed anymore.
+			if isAgentStopping(agent) {
+				return
+			}
+			// The room instance changed, so this session has no room left to talk to.
+			if currentSid := m.currentRoomSid(agent.RoomID()); !isRoomSidMatch(roomSid, currentSid) {
+				m.logger.WithFields(logrus.Fields{
+					"roomId":      agent.RoomID(),
+					"roomSid":     roomSid,
+					"currentSid":  currentSid,
+					"agentUserId": agent.AgentUserID(),
+				}).Warn("the ai agent room instance changed, stopping")
+				go agent.Stop("room_replaced")
+				return
+			}
 			if err := lock.Refresh(m.ctx); err != nil {
 				m.logger.WithError(err).Warn("lost the ai agent leadership, stopping")
-				agent.Stop("leadership_lost")
-				continue
+				go agent.Stop("leadership_lost")
+				return
 			}
 			// Keeps the live cost current between speech turns, e.g. the avatar duration of a silent session.
 			agent.FlushTelemetry()
@@ -587,20 +655,50 @@ func (m *AIAgentModel) superviseAgent(agent *insightsservice.AIAgent, lock *redi
 	}
 }
 
+// aiAgentSession is the identity of one started agent session, carried into the
+// cleanup so it only ever touches the session it belongs to.
+type aiAgentSession struct {
+	AgentUserId    string
+	Name           string
+	AvatarProvider string
+}
+
 // afterAgentStopped cleans the room's session state once the agent has stopped.
-func (m *AIAgentModel) afterAgentStopped(roomId, reason string) {
+func (m *AIAgentModel) afterAgentStopped(roomId, reason string, session *aiAgentSession) {
 	m.logger.WithFields(logrus.Fields{"roomId": roomId, "reason": reason}).Info("ai agent stopped")
 	m.cancelStopTimer(roomId)
 
 	ctx, cancel := context.WithTimeout(m.ctx, aiAgentCleanupTimeout)
 	defer cancel()
 
-	if state, err := m.readState(ctx, roomId); err == nil && state != nil {
-		m.removeAgentParticipant(roomId, state.AgentUserId, state.AgentName)
-		if state.AvatarProvider != "" {
-			m.removeAgentAvatarTwin(roomId, state.AgentUserId)
-		}
+	state, err := m.readState(ctx, roomId)
+	if err != nil {
+		m.logger.WithError(err).Warn("could not read the ai agent state")
 	}
+	agentUserId, agentName, avatarProvider := "", "", ""
+	if session != nil {
+		agentUserId, agentName, avatarProvider = session.AgentUserId, session.Name, session.AvatarProvider
+	}
+	if agentUserId == "" && state != nil {
+		agentUserId, agentName, avatarProvider = state.AgentUserId, state.AgentName, state.AvatarProvider
+	}
+	// The stopped session leaves with its own identity, not with whatever the
+	// shared state holds by now.
+	m.removeAgentParticipant(roomId, agentUserId, agentName)
+	if avatarProvider != "" {
+		m.removeAgentAvatarTwin(roomId, agentUserId)
+	}
+
+	// A late cleanup of a replaced session keeps everything the newer one owns.
+	if state != nil && agentUserId != "" && state.AgentUserId != "" && state.AgentUserId != agentUserId {
+		m.logger.WithFields(logrus.Fields{
+			"roomId":         roomId,
+			"stoppedAgentId": agentUserId,
+			"storedAgentId":  state.AgentUserId,
+		}).Info("keeping the ai agent session that replaced the stopped one")
+		return
+	}
+
 	m.RestorePreviousPresenter(ctx, roomId)
 	// The external MCP configuration and its warmed tools stay in Redis: a stop
 	// is often temporary (pause, empty-room grace) and the same room may restart
@@ -688,12 +786,93 @@ func (m *AIAgentModel) closeBreakoutRoomAfterStop(roomId, reason string) {
 // IsAgentActive reports whether an agent session is running in the room, either
 // on this server or on another one.
 func (m *AIAgentModel) IsAgentActive(ctx context.Context, roomId string) bool {
-	if _, ok := insightsservice.GetActiveAIAgent(roomId); ok {
+	// A stopping agent is no longer active: its teardown already runs and a start
+	// has to wait for it instead of reporting a session that is going away.
+	if agent, ok := m.hostedAgent(roomId); ok && !isAgentStopping(agent) {
 		return true
 	}
 	state, err := m.readState(ctx, roomId)
 
-	return err == nil && state != nil
+	return err == nil && isLiveRoomState(state, m.currentRoomSid(roomId))
+}
+
+// currentRoomSid returns the LiveKit sid of the room's current instance, or an
+// empty string when the room information is not available.
+func (m *AIAgentModel) currentRoomSid(roomId string) string {
+	if m.natsService == nil {
+		return ""
+	}
+	info, err := m.natsService.GetRoomInfo(roomId)
+	if err != nil || info == nil {
+		return ""
+	}
+	return info.GetRoomSid()
+}
+
+// isRoomSidMatch reports whether a state of the given sid still belongs to the
+// room's current instance. An unknown sid on either side cannot be compared, so
+// it matches.
+func isRoomSidMatch(stateSid, currentSid string) bool {
+	return stateSid == "" || currentSid == "" || stateSid == currentSid
+}
+
+// isAgentStopping reports whether the agent already started its teardown. Stop
+// switches the runtime state to STOPPED before it does any work, so the state
+// shows a stopping agent before its Done channel closes.
+func isAgentStopping(agent *insightsservice.AIAgent) bool {
+	if agent == nil {
+		return false
+	}
+	select {
+	case <-agent.Done():
+		return true
+	default:
+	}
+
+	return agent.Status().GetState().GetState() == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED
+}
+
+// isLiveRoomState reports whether the stored state describes a session that is
+// still running in the room's current instance.
+func isLiveRoomState(state *aiAgentRoomState, currentSid string) bool {
+	return state != nil &&
+		state.State != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED &&
+		isRoomSidMatch(state.RoomSid, currentSid)
+}
+
+// waitForLeadership waits out a session that is still stopping, still starting on
+// another node, or a lock left behind by a replaced room instance. It reports
+// whether this node may start the agent; false with a nil error means another node
+// runs it, and an error means nothing runs and the start failed.
+func (m *AIAgentModel) waitForLeadership(ctx context.Context, roomId string, lock *redisservice.Lock, log *logrus.Entry) (bool, error) {
+	retry := time.NewTicker(aiAgentStartRetryStep)
+	defer retry.Stop()
+	deadline := time.NewTimer(aiAgentStartWaitTimeout)
+	defer deadline.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false, config.ErrAIAgentGeneric
+		case <-deadline.C:
+			log.Warn("could not take over the ai agent leadership")
+			return false, config.ErrAIAgentGeneric
+		case <-retry.C:
+			// A session that appears here is the answer: another node started it, or
+			// the stopping one is gone and its lock is about to be released.
+			if m.IsAgentActive(ctx, roomId) {
+				return false, nil
+			}
+			acquired, err := lock.TryLock(ctx)
+			if err != nil {
+				log.WithError(err).Error("leader election failed")
+				return false, config.ErrAIAgentGeneric
+			}
+			if acquired {
+				return true, nil
+			}
+		}
+	}
 }
 
 // agentIsUp reports whether an agent runs in the room or is still starting there,

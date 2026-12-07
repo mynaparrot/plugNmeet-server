@@ -280,18 +280,7 @@ func (r *Router) registerAPIRoutes() {
 	whiteboard.Post("/pdf-export/merge", r.ctrl.FileController.HandleWhiteboardPdfExportMerge)
 
 	// insights AI routers
-	r.registerInsightsRegisterAPIRoutes(api)
-
-	// AI agent (virtual teacher) controls
-	aiAgent := api.Group("/aiAgent")
-	aiAgent.Post("/start", r.ctrl.AIAgentController.HandleStart)
-	aiAgent.Post("/stop", r.ctrl.AIAgentController.HandleStop)
-	aiAgent.Get("/status", r.ctrl.AIAgentController.HandleStatus)
-	aiAgent.Post("/status", r.ctrl.AIAgentController.HandleStatus)
-	aiAgent.Post("/sendContext", r.ctrl.AIAgentController.HandleSendContext)
-	aiAgent.Post("/pause", r.ctrl.AIAgentController.HandlePause)
-	aiAgent.Post("/resume", r.ctrl.AIAgentController.HandleResume)
-	aiAgent.Post("/redelegate", r.ctrl.AIAgentController.HandleRedelegate)
+	r.registerInsightsAiAPIRoutes(api)
 
 	// for resumable.js need both GET and POST  methods.
 	// https://github.com/23/resumable.js#how-do-i-set-it-up-with-my-server
@@ -307,7 +296,7 @@ func (r *Router) registerAPIRoutes() {
 	api.All("/getRoomFilesByType", r.ctrl.FileController.HandleGetRoomFilesByType)
 }
 
-func (r *Router) registerInsightsRegisterAPIRoutes(api fiber.Router) {
+func (r *Router) registerInsightsAiAPIRoutes(api fiber.Router) {
 	insights := api.Group("/insights")
 	insights.Post("/supportedLangs", r.ctrl.InsightsController.HandleGetSupportedLangs)
 
@@ -333,4 +322,16 @@ func (r *Router) registerInsightsRegisterAPIRoutes(api fiber.Router) {
 	aiMeetingSummarization := ai.Group("/meetingSummarization")
 	aiMeetingSummarization.Post("/configure", r.ctrl.InsightsController.HandleAIMeetingSummarizationConfig)
 	aiMeetingSummarization.Post("/end", r.ctrl.InsightsController.HandleEndAIMeetingSummarization)
+
+	// agentic AI routers
+	aiAgent := api.Group("/aiAgent")
+
+	aiAgent.Post("/start", r.ctrl.AIAgentController.HandleStart)
+	aiAgent.Post("/stop", r.ctrl.AIAgentController.HandleStop)
+	aiAgent.Get("/status", r.ctrl.AIAgentController.HandleStatus)
+	aiAgent.Post("/status", r.ctrl.AIAgentController.HandleStatus)
+	aiAgent.Post("/sendContext", r.ctrl.AIAgentController.HandleSendContext)
+	aiAgent.Post("/pause", r.ctrl.AIAgentController.HandlePause)
+	aiAgent.Post("/resume", r.ctrl.AIAgentController.HandleResume)
+	aiAgent.Post("/redelegate", r.ctrl.AIAgentController.HandleRedelegate)
 }

@@ -14,6 +14,8 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
+	redisservice "github.com/mynaparrot/plugnmeet-server/pkg/services/redis"
 	"github.com/sirupsen/logrus"
 )
 
@@ -1287,5 +1289,125 @@ func TestPreviousSessionContextReachesTheInstruction(t *testing.T) {
 	instruction = insightsservice.BuildLockedSystemInstruction(boundary)
 	if !strings.Contains(instruction, "Stopped at exercise 3 of the fractions worksheet") {
 		t.Errorf("instruction is missing the continuation memory: %s", instruction)
+	}
+}
+
+// shorterLockRefresh makes the supervisor tick fast, so the tests never wait for
+// the production interval.
+func shorterLockRefresh(t *testing.T) {
+	t.Helper()
+
+	previous := aiAgentLockRefresh
+	aiAgentLockRefresh = 10 * time.Millisecond
+	t.Cleanup(func() { aiAgentLockRefresh = previous })
+}
+
+// takeTestLock takes the room's leadership lock, as a starting session would.
+func takeTestLock(t *testing.T, m *AIAgentModel, roomId string) *redisservice.Lock {
+	t.Helper()
+
+	lock := m.redisService.NewLock(aiAgentLockKey(roomId), aiAgentLockTTL)
+	acquired, err := lock.TryLock(context.Background())
+	if err != nil || !acquired {
+		t.Fatalf("TryLock() = %v, %v, want the lock", acquired, err)
+	}
+
+	return lock
+}
+
+// waitForLockRelease waits until the room's leadership lock is gone.
+func waitForLockRelease(t *testing.T, m *AIAgentModel, roomId string) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		exists, err := m.rds.Exists(context.Background(), aiAgentLockKey(roomId)).Result()
+		if err == nil && exists == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the ai agent lock was not released")
+}
+
+// TestSuperviseAgentStopsRefreshingAStoppingAgent proves that a stop releases the
+// leadership lock at once, so the next start of the room is never blocked by a
+// teardown that is still running.
+func TestSuperviseAgentStopsRefreshingAStoppingAgent(t *testing.T) {
+	m := newAIAgentTestModel(newAIAgentTestRedis(t))
+	agent := newHostedTestAgent(t, clusterTestRoomId)
+	lock := takeTestLock(t, m, clusterTestRoomId)
+
+	shorterLockRefresh(t)
+	go m.superviseAgent(agent.agent, lock, "")
+
+	agent.stop("host_stopped")
+	waitForLockRelease(t, m, clusterTestRoomId)
+}
+
+// TestSuperviseAgentStopsTheAgentOfAReplacedRoomInstance proves that a session
+// whose room instance is gone stops itself instead of talking into a dead room.
+func TestSuperviseAgentStopsTheAgentOfAReplacedRoomInstance(t *testing.T) {
+	m := testModelWithJetStream(t, &memoryJetStream{entries: map[string][]byte{
+		natsservice.RoomInfoKeyPrefix + natsservice.RoomSidKey: []byte("sid-current"),
+	}})
+	agent := newHostedTestAgent(t, clusterTestRoomId)
+	lock := takeTestLock(t, m, clusterTestRoomId)
+
+	shorterLockRefresh(t)
+	go m.superviseAgent(agent.agent, lock, "sid-replaced")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if reasons := agent.stopReasons(); len(reasons) > 0 {
+			if reasons[0] != "room_replaced" {
+				t.Fatalf("stop reason = %q, want room_replaced", reasons[0])
+			}
+			waitForLockRelease(t, m, clusterTestRoomId)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the agent of the replaced room instance was not stopped")
+}
+
+// TestAfterAgentStoppedKeepsTheNewerSession proves that the cleanup of a stopped
+// session never wipes the state, the delegate or the participant of the session
+// that replaced it.
+func TestAfterAgentStoppedKeepsTheNewerSession(t *testing.T) {
+	const roomId = "room-replaced"
+	const newerAgentId = "pnm_agent-ai_agent-new"
+	const stoppedAgentId = "pnm_agent-ai_agent-stopped"
+
+	js := &memoryJetStream{entries: map[string][]byte{}}
+	m := testModelWithJetStream(t, js)
+	storeRoomState(t, m, roomId, &aiAgentRoomState{
+		SessionId:   "session-2",
+		AgentUserId: newerAgentId,
+		AgentName:   "Agent",
+		State:       plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING,
+	})
+	if err := m.rds.Set(context.Background(), aiAgentTestKey(roomId, aiAgentKeyDelegate), "learner-1", 0).Err(); err != nil {
+		t.Fatalf("store delegate: %v", err)
+	}
+
+	m.afterAgentStopped(roomId, "host_stopped", &aiAgentSession{AgentUserId: stoppedAgentId, Name: "Agent"})
+
+	state, err := m.readState(context.Background(), roomId)
+	if err != nil || state == nil {
+		t.Fatalf("readState() = %v, %v, want the state of the newer session", state, err)
+	}
+	if state.SessionId != "session-2" || state.AgentUserId != newerAgentId {
+		t.Fatalf("state = %+v, want the newer session kept", state)
+	}
+	if delegate, err := m.rds.Get(context.Background(), aiAgentTestKey(roomId, aiAgentKeyDelegate)).Result(); err != nil || delegate != "learner-1" {
+		t.Fatalf("delegate = %q, %v, want the newer session's delegate kept", delegate, err)
+	}
+	if js.publishedWith(newerAgentId) {
+		t.Fatalf("the newer session's agent %q was taken out of the room", newerAgentId)
+	}
+	// the stopped session still leaves with its own identity
+	if !js.publishedWith(stoppedAgentId) {
+		t.Fatalf("the stopped session's agent %q was not taken out of the room", stoppedAgentId)
 	}
 }

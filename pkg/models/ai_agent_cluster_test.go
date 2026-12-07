@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/fake"
 	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
@@ -123,6 +124,24 @@ func (b *clusterTestBus) recordLocked(subject string, data []byte) {
 		return
 	}
 	b.published = append(b.published, task)
+}
+
+// waitForStopReason waits for the teardown of the hosting node, which runs beside
+// the cluster subscription so it never blocks the other tasks.
+func waitForStopReason(t *testing.T, agent *hostedTestAgent, reason string) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if reasons := agent.stopReasons(); len(reasons) > 0 {
+			if reasons[0] != reason {
+				t.Fatalf("stop reasons = %v, want %q", reasons, reason)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the agent was not stopped with %q", reason)
 }
 
 // lastTask returns the task that was recorded most recently, if any.
@@ -255,10 +274,7 @@ func TestClusterEmptyRoomStopCancelsTheHostingStopTimer(t *testing.T) {
 	newClusterTestBus(t, caller, host)
 
 	caller.stopEmptyRoom(clusterTestRoomId)
-
-	if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != aiAgentStopReasonEmptyRoom {
-		t.Fatalf("stop reasons = %v, want one %q", reasons, aiAgentStopReasonEmptyRoom)
-	}
+	waitForStopReason(t, agent, aiAgentStopReasonEmptyRoom)
 	if len(host.stopTimers) != 0 {
 		t.Errorf("hosting node timers = %d, want the grace timer cancelled", len(host.stopTimers))
 	}
@@ -567,10 +583,7 @@ func TestStopForRoomEndCancelsTheStopTimerOnEveryNode(t *testing.T) {
 	newClusterTestBus(t, caller, host)
 
 	caller.StopForRoomEnd(context.Background(), clusterTestRoomId)
-
-	if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != "room_ended" {
-		t.Fatalf("stop reasons = %v, want one %q", reasons, "room_ended")
-	}
+	waitForStopReason(t, agent, "room_ended")
 	if len(caller.stopTimers) != 0 || len(host.stopTimers) != 0 {
 		t.Fatalf("pending timers = %d on the caller, %d on the host, want none", len(caller.stopTimers), len(host.stopTimers))
 	}
@@ -586,5 +599,98 @@ func TestClusterTaskIsIgnoredByANodeWithoutTheRoom(t *testing.T) {
 
 	if got := agent.state(); got == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_PAUSED {
 		t.Errorf("agent state = %v, want it left alone for another room", got)
+	}
+}
+
+// TestClusterStopRelaysWhileTheLockIsHeld proves that a stop still reaches the
+// node holding the room's lock when the shared state is already STOPPED or gone.
+func TestClusterStopRelaysWhileTheLockIsHeld(t *testing.T) {
+	cases := []struct {
+		name  string
+		state *aiAgentRoomState
+	}{
+		{
+			name:  "stopped state",
+			state: &aiAgentRoomState{SessionId: "session-1", AgentUserId: "agent-1", State: plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED},
+		},
+		{name: "no state"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rc := newAIAgentTestRedis(t)
+			host, agent := hostingNodeOn(t, rc)
+			caller := newAIAgentTestModel(rc)
+			caller.stopTimers = make(map[string]*time.Timer)
+			caller.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) { return nil, false }
+			if tc.state != nil {
+				storeRoomState(t, caller, clusterTestRoomId, tc.state)
+			}
+			// the hosting node still holds the leadership lock
+			if err := rc.Set(ctx, aiAgentLockKey(clusterTestRoomId), "holder", time.Minute).Err(); err != nil {
+				t.Fatalf("take lock: %v", err)
+			}
+			newClusterTestBus(t, caller, host)
+
+			if err := caller.Stop(ctx, clusterTestRoomId, "host_stopped"); err != nil {
+				t.Fatalf("Stop() = %v, want nil", err)
+			}
+			if reasons := agent.stopReasons(); len(reasons) != 1 || reasons[0] != "host_stopped" {
+				t.Fatalf("stop reasons = %v, want one host_stopped", reasons)
+			}
+		})
+	}
+}
+
+// TestClusterSlowStopDoesNotBlockOtherTasks proves that a stop which spends its
+// time in the teardown leaves the subscription callback free, so the pause and
+// resume of another session are still served.
+func TestClusterSlowStopDoesNotBlockOtherTasks(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+
+	host := newAIAgentTestModel(newAIAgentTestRedis(t))
+	host.stopTimers = make(map[string]*time.Timer)
+	agent, err := insightsservice.NewTestAIAgent(clusterTestRoomId, fake.NewSession(), func(string) { <-release })
+	if err != nil {
+		t.Fatalf("NewTestAIAgent: %v", err)
+	}
+	host.activeAgentLookup = func(roomId string) (*insightsservice.AIAgent, bool) {
+		return agent, roomId == clusterTestRoomId
+	}
+	replies := make(chan []byte, 4)
+	host.clusterPublish = func(subject string, data []byte) error {
+		if subject != insights.AIAgentNatsChannel {
+			replies <- data
+		}
+		return nil
+	}
+
+	stopTask, err := json.Marshal(&aiAgentClusterTaskPayload{Task: aiAgentClusterTaskStop, RoomId: clusterTestRoomId, Reason: "host_stopped"})
+	if err != nil {
+		t.Fatalf("marshal stop task: %v", err)
+	}
+	handled := make(chan struct{})
+	go func() {
+		host.HandleIncomingClusterTask(&nats.Msg{Subject: insights.AIAgentNatsChannel, Data: stopTask, Reply: "_INBOX.1"})
+		close(handled)
+	}()
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stop task blocked the cluster subscription")
+	}
+
+	// a second task published while the teardown still runs is served, not queued
+	pauseTask, err := json.Marshal(&aiAgentClusterTaskPayload{Task: aiAgentClusterTaskPause, RoomId: clusterTestRoomId})
+	if err != nil {
+		t.Fatalf("marshal pause task: %v", err)
+	}
+	host.HandleIncomingClusterTask(&nats.Msg{Subject: insights.AIAgentNatsChannel, Data: pauseTask, Reply: "_INBOX.2"})
+	select {
+	case <-replies:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pause task was not answered while the stop was running")
 	}
 }

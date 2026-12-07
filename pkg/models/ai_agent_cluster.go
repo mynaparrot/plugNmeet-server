@@ -94,10 +94,19 @@ func (m *AIAgentModel) HandleIncomingClusterTask(msg *nats.Msg) {
 		if payload.CancelTimer {
 			m.cancelStopTimer(payload.RoomId)
 		}
-		if agent, ok := m.hostedAgent(payload.RoomId); ok {
+		agent, ok := m.hostedAgent(payload.RoomId)
+		if !ok {
+			return
+		}
+		// Marked before the teardown, so a start that waits for this session sees
+		// it ending instead of a live one.
+		m.updateStoredRuntimeState(payload.RoomId, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED, agent.SessionID())
+		// The teardown writes the transcript and the summary, so it must not hold the
+		// subscription callback that the other cluster tasks arrive on.
+		go func() {
 			agent.Stop(payload.Reason)
 			reply(nil)
-		}
+		}()
 	case aiAgentClusterTaskPause:
 		if agent, ok := m.hostedAgent(payload.RoomId); ok {
 			reply(m.pauseHostedAgent(payload.RoomId, agent))

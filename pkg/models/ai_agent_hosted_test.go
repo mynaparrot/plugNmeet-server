@@ -1,6 +1,7 @@
 package models
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-insights/providers/fake"
@@ -21,6 +22,7 @@ const agentTestStopReason = "test_done"
 type hostedTestAgent struct {
 	agent   *insightsservice.AIAgent
 	session *fake.Session
+	mu      sync.Mutex
 	stops   []string
 }
 
@@ -29,6 +31,9 @@ func newHostedTestAgent(t *testing.T, roomId string) *hostedTestAgent {
 
 	hosted := &hostedTestAgent{session: fake.NewSession()}
 	agent, err := insightsservice.NewTestAIAgent(roomId, hosted.session, func(reason string) {
+		// The stop may run beside the test, so the reasons are recorded under a lock.
+		hosted.mu.Lock()
+		defer hosted.mu.Unlock()
 		hosted.stops = append(hosted.stops, reason)
 	})
 	if err != nil {
@@ -44,7 +49,12 @@ func newHostedTestAgent(t *testing.T, roomId string) *hostedTestAgent {
 func (h *hostedTestAgent) stop(reason string) { h.agent.Stop(reason) }
 
 // stopReasons returns the reasons the agent was ended with.
-func (h *hostedTestAgent) stopReasons() []string { return h.stops }
+func (h *hostedTestAgent) stopReasons() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return append([]string(nil), h.stops...)
+}
 
 // state returns the runtime state the agent reports.
 func (h *hostedTestAgent) state() plugnmeet.AIAgentRuntimeState {

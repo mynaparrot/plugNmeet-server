@@ -36,8 +36,17 @@ const (
 	aiAgentKeyPrevPresenter = "prev_presenter"
 
 	aiAgentLockTTL        = 30 * time.Second
-	aiAgentLockRefresh    = 15 * time.Second
 	aiAgentEmptyRoomGrace = 20 * time.Second
+	// aiAgentStateTTL expires the shared session state as a safety net: a node that
+	// dies before cleaning up would otherwise report a running agent forever.
+	aiAgentStateTTL = 4 * time.Hour
+	// aiAgentStartWaitTimeout bounds how long a start waits for a stopping, still
+	// starting or replaced session to settle before it gives up.
+	aiAgentStartWaitTimeout = 5 * time.Second
+	aiAgentStartRetryStep   = 100 * time.Millisecond
+	// aiAgentClusterStopTimeout covers the teardown of a session on the hosting
+	// node, which writes the transcript and the summary.
+	aiAgentClusterStopTimeout = 15 * time.Second
 	// aiAgentCleanupTimeout holds the transcript write and the LLM summary, which
 	// has its own 90s retry budget.
 	aiAgentCleanupTimeout    = 120 * time.Second
@@ -55,6 +64,10 @@ const (
 	aiAgentClientToolErrorRunes  = 1024
 	aiAgentClientToolOutputRunes = 64 * 1024
 )
+
+// aiAgentLockRefresh is when the supervisor renews the leadership lock. A variable
+// so the tests can shorten the interval.
+var aiAgentLockRefresh = 15 * time.Second
 
 // Client API routes are submitted by the Admin's browser through the
 // client_api_submit tool so that the request is validated by the auth router.
@@ -81,6 +94,9 @@ type aiAgentRoomState struct {
 	StartedAt   int64                         `json:"started_at"`
 	State       plugnmeet.AIAgentRuntimeState `json:"state"`
 	Reason      string                        `json:"reason,omitempty"`
+	// RoomSid is the LiveKit sid of the room instance the session was started in,
+	// so a state left behind by a replaced room never reports the new one active.
+	RoomSid string `json:"room_sid,omitempty"`
 	// AvatarProvider is set when the session runs a realtime avatar, whose bot
 	// participant has to leave LiveKit with the agent.
 	AvatarProvider string `json:"avatar_provider,omitempty"`

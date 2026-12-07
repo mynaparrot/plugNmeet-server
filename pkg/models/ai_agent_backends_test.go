@@ -1,6 +1,7 @@
 package models
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -398,12 +399,26 @@ func TestResolveSpeechUsers(t *testing.T) {
 	}
 }
 
-// memoryJetStream serves and stores the key-value entries of one room bucket.
+// memoryJetStream serves and stores the key-value entries of one room bucket and
+// records the broadcasts that pass through it.
 type memoryJetStream struct {
 	jetstream.JetStream
-	mu       sync.Mutex
-	entries  map[string][]byte
-	revision atomic.Uint64
+	mu        sync.Mutex
+	entries   map[string][]byte
+	published [][]byte
+	revision  atomic.Uint64
+}
+
+// publishedWith reports whether a broadcast carried the given text.
+func (j *memoryJetStream) publishedWith(text string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, data := range j.published {
+		if bytes.Contains(data, []byte(text)) {
+			return true
+		}
+	}
+	return false
 }
 
 // value returns the stored value for key.
@@ -422,7 +437,11 @@ func (j *memoryJetStream) CreateOrUpdateKeyValue(context.Context, jetstream.KeyV
 	return memoryKV{js: j}, nil
 }
 
-func (j *memoryJetStream) Publish(context.Context, string, []byte, ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+func (j *memoryJetStream) Publish(_ context.Context, _ string, data []byte, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.published = append(j.published, append([]byte(nil), data...))
+
 	return &jetstream.PubAck{}, nil
 }
 
@@ -572,7 +591,7 @@ func storedRoomMetadata(t *testing.T, js *memoryJetStream) *plugnmeet.RoomMetada
 
 func TestAfterAgentStoppedUnlocksTheWorkspace(t *testing.T) {
 	m, js := newWorkspaceUnlockTestModel(t, lockedWorkspaceRoom())
-	m.afterAgentStopped("room-1", "user_stopped")
+	m.afterAgentStopped("room-1", "user_stopped", nil)
 
 	locks := storedRoomMetadata(t, js).GetDefaultLockSettings()
 	if locks.GetLockWhiteboard() || locks.GetLockSharedNotepad() {
@@ -584,7 +603,7 @@ func TestAfterAgentStoppedKeepsTheWorkspaceLockedWhenTheRoomCloses(t *testing.T)
 	for _, reason := range []string{aiAgentStopReasonEmptyRoom, aiAgentStopReasonBudget} {
 		t.Run(reason, func(t *testing.T) {
 			m, js := newWorkspaceUnlockTestModel(t, lockedWorkspaceRoom())
-			m.afterAgentStopped("room-1", reason)
+			m.afterAgentStopped("room-1", reason, nil)
 
 			locks := storedRoomMetadata(t, js).GetDefaultLockSettings()
 			if !locks.GetLockWhiteboard() || !locks.GetLockSharedNotepad() {

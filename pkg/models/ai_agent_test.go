@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -301,6 +302,38 @@ func newOfflineNatsService() *natsservice.NatsService {
 		Js:     offlineJetStream{},
 		Logger: logrus.New(),
 	})
+}
+
+// testModelWithJetStream returns a model whose NATS service serves the entries of
+// js, so a test can pin the room info and read the broadcasts back.
+func testModelWithJetStream(t *testing.T, js *memoryJetStream) *AIAgentModel {
+	t.Helper()
+
+	ttl := 2 * time.Hour
+	m := newAIAgentTestModel(newAIAgentTestRedis(t))
+	m.stopTimers = make(map[string]*time.Timer)
+	m.activeAgentLookup = func(string) (*insightsservice.AIAgent, bool) { return nil, false }
+	m.natsService = natsservice.New(natsservice.Args{
+		Ctx:    memoryJetStreamContext(t),
+		App:    &config.AppConfig{NatsInfo: config.NatsInfo{DefaultTTL: &ttl}},
+		Js:     js,
+		Logger: logrus.New(),
+	})
+
+	return m
+}
+
+// storeRoomState records the shared session state the fleet reads.
+func storeRoomState(t *testing.T, m *AIAgentModel, roomId string, state *aiAgentRoomState) {
+	t.Helper()
+
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+	if err := m.rds.Set(context.Background(), aiAgentTestKey(roomId, aiAgentKeyState), raw, 0).Err(); err != nil {
+		t.Fatalf("store state: %v", err)
+	}
 }
 
 // offlineJetStream stands in for the JetStream client in unit tests, which run
@@ -1057,5 +1090,60 @@ func TestCustomProviderGPTLiveDelegationDefault(t *testing.T) {
 	}
 	if got := serviceCfg.GetOptionsString("summarize_model", ""); got != aiAgentCustomOpenAITextModel {
 		t.Errorf("summarize model = %q, want the openai default", got)
+	}
+}
+
+// TestIsAgentActiveIgnoresAStoppedOrReplacedRoomState proves that a session that
+// ended, or that belongs to a room instance LiveKit already replaced, never
+// reports a running agent.
+func TestIsAgentActiveIgnoresAStoppedOrReplacedRoomState(t *testing.T) {
+	const roomId = "room-active"
+	currentSid := "sid-current"
+
+	cases := []struct {
+		name  string
+		state *aiAgentRoomState
+		want  bool
+	}{
+		{
+			name:  "running session of the current room",
+			state: &aiAgentRoomState{SessionId: "s1", AgentUserId: "agent-1", RoomSid: currentSid, State: plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING},
+			want:  true,
+		},
+		{
+			name:  "paused session of the current room",
+			state: &aiAgentRoomState{SessionId: "s1", AgentUserId: "agent-1", RoomSid: currentSid, State: plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_PAUSED},
+			want:  true,
+		},
+		{
+			name:  "stopped session",
+			state: &aiAgentRoomState{SessionId: "s1", AgentUserId: "agent-1", RoomSid: currentSid, State: plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED},
+			want:  false,
+		},
+		{
+			name:  "session of a replaced room instance",
+			state: &aiAgentRoomState{SessionId: "s1", AgentUserId: "agent-1", RoomSid: "sid-replaced", State: plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING},
+			want:  false,
+		},
+		{
+			name:  "no stored state",
+			state: nil,
+			want:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testModelWithJetStream(t, &memoryJetStream{entries: map[string][]byte{
+				natsservice.RoomInfoKeyPrefix + natsservice.RoomSidKey: []byte(currentSid),
+			}})
+			if tc.state != nil {
+				storeRoomState(t, m, roomId, tc.state)
+			}
+
+			if got := m.IsAgentActive(context.Background(), roomId); got != tc.want {
+				t.Fatalf("IsAgentActive() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
