@@ -171,6 +171,7 @@ func TestRecordAITextChatUsageAndCostPricingPrecedence(t *testing.T) {
 
 	tests := []struct {
 		name     string
+		provider insights.ProviderType
 		roomId   string
 		taskType insights.AITaskType
 		model    string
@@ -249,22 +250,81 @@ func TestRecordAITextChatUsageAndCostPricingPrecedence(t *testing.T) {
 			wantIn:  0.35,
 			wantOut: 0.70,
 		},
+		{
+			name:     "the default keyword prices the built-in chat model",
+			roomId:   "room-cost-built-in-chat",
+			taskType: insights.AITaskTypeChat,
+			model:    "default",
+			options:  map[string]interface{}{"chat_model": "default"},
+			pricing: map[string]insights.ModelPricing{
+				"gemini-3.8-flash": rate(3.50, 10.50),
+				"default":          rate(9.00, 9.00),
+			},
+			wantIn:  3.50,
+			wantOut: 10.50,
+		},
+		{
+			name:     "a blank chat model prices the built-in chat model",
+			roomId:   "room-cost-blank-chat",
+			taskType: insights.AITaskTypeChat,
+			options:  map[string]interface{}{},
+			pricing: map[string]insights.ModelPricing{
+				"gemini-3.8-flash": rate(3.50, 10.50),
+				"default":          rate(9.00, 9.00),
+			},
+			wantIn:  3.50,
+			wantOut: 10.50,
+		},
+		{
+			name:     "a blank summarize model prices the built-in summarize model",
+			roomId:   "room-cost-blank-summarize",
+			taskType: insights.AITaskTypeSummarize,
+			options:  map[string]interface{}{},
+			pricing: map[string]insights.ModelPricing{
+				"gemini-3.8-flash": rate(0.35, 0.70),
+				"default":          rate(9.00, 9.00),
+			},
+			wantIn:  0.35,
+			wantOut: 0.70,
+		},
+		{
+			name:     "the openai default keyword prices gpt-5.4",
+			provider: insights.ProviderOpenAI,
+			roomId:   "room-cost-openai-chat",
+			taskType: insights.AITaskTypeChat,
+			model:    "default",
+			options:  map[string]interface{}{"chat_model": "default"},
+			pricing: map[string]insights.ModelPricing{
+				"gpt-5.4": rate(2.50, 15.00),
+				"default": rate(9.00, 9.00),
+			},
+			wantIn:  2.50,
+			wantOut: 15.00,
+		},
+		{
+			name:     "the role key wins over the built-in model and the default",
+			roomId:   "room-cost-role-over-built-in",
+			taskType: insights.AITaskTypeChat,
+			model:    "default",
+			options:  map[string]interface{}{"chat_model": "default"},
+			pricing: map[string]insights.ModelPricing{
+				"chat_model":       rate(3.50, 10.50),
+				"gemini-3.8-flash": rate(0.75, 3.75),
+				"default":          rate(9.00, 9.00),
+			},
+			wantIn:  3.50,
+			wantOut: 10.50,
+		},
 	}
 
 	rc := newAIAgentTestRedis(t)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := newInsightsTestModel(rc)
-			m.appConfig = &config.AppConfig{Insights: &insights.InsightsConfig{
-				Enabled: true,
-				Services: map[insights.ServiceType]*insights.ServiceConfig{
-					insights.ServiceTypeAITextChat: {
-						Provider: insights.ProviderGoogle,
-						Options:  tt.options,
-						Pricing:  tt.pricing,
-					},
-				},
-			}}
+			provider := tt.provider
+			if provider == "" {
+				provider = insights.ProviderGoogle
+			}
+			m := newInsightsServiceTestModel(t, rc, provider, insights.ServiceTypeAITextChat, tt.options, tt.pricing)
 
 			m.recordAITextChatUsageAndCost(m.ctx, tt.roomId, "user-1", tt.taskType, tt.model, promptTokens, completionTokens, promptTokens+completionTokens)
 
@@ -288,6 +348,29 @@ func newInsightsTestModel(rc redis.UniversalClient) *InsightsModel {
 		redisService: aiAgent.redisService,
 		logger:       aiAgent.logger,
 	}
+}
+
+// newInsightsServiceTestModel configures one priced insights service of a room's model.
+func newInsightsServiceTestModel(t *testing.T, rc redis.UniversalClient, provider insights.ProviderType, serviceType insights.ServiceType, options map[string]interface{}, pricing map[string]insights.ModelPricing) *InsightsModel {
+	t.Helper()
+
+	m := newInsightsTestModel(rc)
+	m.appConfig = &config.AppConfig{Insights: &insights.InsightsConfig{
+		Enabled: true,
+		Providers: map[insights.ProviderType][]insights.ProviderAccount{
+			provider: {{ID: "account-1"}},
+		},
+		Services: map[insights.ServiceType]*insights.ServiceConfig{
+			serviceType: {
+				Provider: provider,
+				ID:       "account-1",
+				Options:  options,
+				Pricing:  pricing,
+			},
+		},
+	}}
+
+	return m
 }
 
 // chatOnlyProvider hides the tool support of a provider, so the fallback path of

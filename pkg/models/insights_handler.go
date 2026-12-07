@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -268,39 +267,31 @@ func (s *InsightsModel) ExecuteChatTranslation(ctx context.Context, req *plugnme
 		return nil, err
 	}
 
-	result, err := s.ActivateTextTask(ctx, insights.ServiceTypeTranslation, options)
+	taskResult, err := s.ActivateTextTask(ctx, insights.ServiceTypeTranslation, options)
 	if err != nil {
 		return nil, err
 	}
 
-	charCount := utf8.RuneCountInString(opts.Text)
-	if err := s.redisService.UpdateChatTranslationUsage(ctx, roomId, userId, charCount); err != nil {
-		s.logger.WithError(err).Error("failed to update chat translation usage")
-	}
-	s.addLiveChatTranslationCost(ctx, roomId, charCount)
-
-	res := &plugnmeet.InsightsTranslateTextRes{
-		Status: true,
-		Msg:    "success",
-		Result: result.(*plugnmeet.InsightsTextTranslationResult),
-	}
-	return res, nil
+	return s.chatTranslationResponse(ctx, roomId, userId, opts.Text, taskResult)
 }
 
-// addLiveChatTranslationCost adds the price of the translated characters to the
-// room's live cost; a service without a pricing block books nothing.
-func (s *InsightsModel) addLiveChatTranslationCost(ctx context.Context, roomId string, charCount int) {
-	if charCount <= 0 {
-		return
+// chatTranslationResponse answers the client with the translations of one request
+// and books it exactly once: its characters always, and its tokens instead of a
+// character charge when the provider reported a usage.
+func (s *InsightsModel) chatTranslationResponse(ctx context.Context, roomId, userId, text string, taskResult interface{}) (*plugnmeet.InsightsTranslateTextRes, error) {
+	result, usage := insightsservice.ChatTranslationTaskResult(taskResult)
+	if result == nil {
+		return nil, fmt.Errorf("empty translation result")
 	}
-	pricing, err := s.appConfig.Insights.GetServiceModelPricing(insights.ServiceTypeTranslation, "default")
-	if err != nil || pricing.PricePerMillionCharacters <= 0 {
-		return
-	}
-	delta := (float64(charCount) / 1000000.0) * pricing.PricePerMillionCharacters
-	if err := s.redisService.IncrInsightsLiveCost(ctx, roomId, insightsstore.LiveCostFieldChatTranslation, delta); err != nil {
-		s.logger.WithError(err).Error("failed to update chat translation live cost")
-	}
+
+	insightsservice.BookChatTranslationUsage(ctx, s.appConfig.Insights, s.redisService.Store, roomId, userId,
+		utf8.RuneCountInString(text), usage, s.logger)
+
+	return &plugnmeet.InsightsTranslateTextRes{
+		Status: true,
+		Msg:    "success",
+		Result: result,
+	}, nil
 }
 
 func (s *InsightsModel) ChatEndTranslation(roomId string) error {

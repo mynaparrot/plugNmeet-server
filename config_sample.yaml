@@ -377,6 +377,13 @@ insights:
     #   pricing:
     #     default:
     #       price_per_hour: 0.60
+    #     # The inline translation of the transcripts bills per token, at the
+    #     # translate role first, then the model it ran on. Without it the tokens
+    #     # are recorded but charged nothing.
+    #     # translate_model:
+    #       # input_price_per_million_tokens: 0.10
+    #       # cached_input_price_per_million_tokens: 0.025
+    #       # output_price_per_million_tokens: 0.40
 
     translation:
       provider: "azure"
@@ -389,6 +396,8 @@ insights:
 
     # Google Gemini: text translation for the translation service and for the
     # multi-language output of a transcription.
+    # A migration from Azure must add token rates: Google and OpenAI report
+    # token usage, so character-only pricing leaves it uncharged.
     # translation:
     #   provider: "google"
     #   id: "default-gemini-creds"

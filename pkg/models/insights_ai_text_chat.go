@@ -421,9 +421,13 @@ func (s *InsightsModel) recordAITextChatUsageAndCost(ctx context.Context, roomId
 		s.logger.WithError(err).Error("failed to update ai text chat usage")
 	}
 
-	// Pricing uses the task role, then the concrete model, with default as the resolver fallback.
+	// Pricing uses the task role, then the requested model and the model that
+	// actually runs, with default as the resolver fallback. A blank or "default"
+	// requested model is skipped, so it never shadows the built-in one.
 	roleKey := string(taskType) + "_model"
-	pricing, err := s.appConfig.Insights.GetServiceModelPricing(insights.ServiceTypeAITextChat, roleKey, strings.TrimSpace(modelName))
+	requestedModel := insights.ResolveOptionDefault(modelName, "")
+	effectiveModel := insightsservice.EffectiveModel(s.appConfig.Insights, insights.ServiceTypeAITextChat, roleKey)
+	pricing, err := s.appConfig.Insights.GetServiceModelPricing(insights.ServiceTypeAITextChat, roleKey, requestedModel, effectiveModel)
 	if err != nil {
 		return
 	}

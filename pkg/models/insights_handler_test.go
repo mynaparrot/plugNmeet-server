@@ -3,7 +3,7 @@ package models
 import (
 	"context"
 	"fmt"
-	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +18,8 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/mynaparrot/plugnmeet-server/pkg/dbmodels"
 	dbservice "github.com/mynaparrot/plugnmeet-server/pkg/services/db"
@@ -191,5 +193,106 @@ func TestStopRoomInsightsServicesDisablesInsightsAndClearsLiveCost(t *testing.T)
 	}
 	if stored.IsRunning != 1 {
 		t.Error("the room was marked as not running, but only its insights services had to stop")
+	}
+}
+
+// A provider that reports its usage is booked by its tokens once, while the
+// translated characters stay the metrics of the room.
+func TestChatTranslationResponseBooksTokensOnce(t *testing.T) {
+	m := newInsightsServiceTestModel(t, newAIAgentTestRedis(t), insights.ProviderGoogle, insights.ServiceTypeTranslation, nil,
+		map[string]insights.ModelPricing{
+			"translate_model": {
+				InputPricePerMillionTokens:       0.10,
+				CachedInputPricePerMillionTokens: 0.025,
+				OutputPricePerMillionTokens:      0.40,
+			},
+			// A token-billed request must never be charged per character too.
+			"default": {PricePerMillionCharacters: 10},
+		})
+	ctx := context.Background()
+	result := &plugnmeet.InsightsTextTranslationResult{SourceText: "good morning", Translations: map[string]string{"es": "buenos días"}}
+	taskResult := &insights.TextTranslationResult{
+		Result: result,
+		Usage: &insights.TextTranslationUsage{
+			Model:             "gemini-3.1-flash-lite",
+			InputTokens:       1000000,
+			CachedInputTokens: 250000,
+			OutputTokens:      100000,
+		},
+	}
+
+	res, err := m.chatTranslationResponse(ctx, "room-1", "user-1", "good morning", taskResult)
+	if err != nil {
+		t.Fatalf("chatTranslationResponse() error = %v", err)
+	}
+	if res.GetResult() != result {
+		t.Errorf("result = %v, want the provider result", res.GetResult())
+	}
+
+	liveCosts, err := m.redisService.GetInsightsLiveCost(ctx, "room-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 750k uncached input at 0.10, 250k cached at 0.025 and 100k output at 0.40.
+	if got, want := liveCosts[insightsstore.LiveCostFieldChatTranslation], 0.12125; math.Abs(got-want) > 1e-9 {
+		t.Errorf("live chat translation cost = %v, want the token price %v", got, want)
+	}
+
+	usageMap, err := m.redisService.GetChatTranslationRoomUsage(ctx, "room-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usageMap["user-1"] != 12 || usageMap[insightsstore.TotalUsageField] != 12 {
+		t.Errorf("character metrics = %v, want the 12 translated characters", usageMap)
+	}
+	if usageMap[insightsstore.ChatTranslationUsageRequests] != 1 {
+		t.Errorf("requests = %d, want 1", usageMap[insightsstore.ChatTranslationUsageRequests])
+	}
+
+	metadata, totalChars := insightsservice.BuildChatTranslationUsageMetadata(m.appConfig.Insights, usageMap, m.logger)
+	if totalChars != 12 {
+		t.Errorf("total chars = %d, want 12", totalChars)
+	}
+	if metadata.GetTokenUsage() == nil {
+		t.Errorf("the artifact of a token-billed room must report its tokens: %v", metadata)
+	}
+}
+
+// A provider without a usage report, like Azure, keeps the character price.
+func TestChatTranslationResponseChargesCharactersWithoutUsage(t *testing.T) {
+	m := newInsightsServiceTestModel(t, newAIAgentTestRedis(t), insights.ProviderAzure, insights.ServiceTypeTranslation, nil,
+		map[string]insights.ModelPricing{
+			"default": {PricePerMillionCharacters: 10},
+		})
+	ctx := context.Background()
+	result := &plugnmeet.InsightsTextTranslationResult{SourceText: "good morning", Translations: map[string]string{"es": "buenos días"}}
+
+	res, err := m.chatTranslationResponse(ctx, "room-1", "user-1", "good morning", &insights.TextTranslationResult{Result: result})
+	if err != nil {
+		t.Fatalf("chatTranslationResponse() error = %v", err)
+	}
+	if res.GetResult() != result {
+		t.Errorf("result = %v, want the provider result", res.GetResult())
+	}
+
+	liveCosts, err := m.redisService.GetInsightsLiveCost(ctx, "room-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := liveCosts[insightsstore.LiveCostFieldChatTranslation], 12.0/1000000*10; math.Abs(got-want) > 1e-9 {
+		t.Errorf("live chat translation cost = %v, want the character price %v", got, want)
+	}
+
+	usageMap, err := m.redisService.GetChatTranslationRoomUsage(ctx, "room-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usageMap[insightsstore.ChatTranslationUsageTokenPriced] != 0 || usageMap[insightsstore.ChatTranslationUsageRequests] != 0 {
+		t.Errorf("usage = %v, want no token record", usageMap)
+	}
+
+	metadata, _ := insightsservice.BuildChatTranslationUsageMetadata(m.appConfig.Insights, usageMap, m.logger)
+	if metadata.GetCharacterCountUsage() == nil {
+		t.Errorf("the artifact of a character-priced room must report its characters: %v", metadata)
 	}
 }
