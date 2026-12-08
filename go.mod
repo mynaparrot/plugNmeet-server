@@ -17,7 +17,7 @@ require (
 	github.com/jordic/lti v0.0.0-20160211051708-2c756eacbab9
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
-	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261207202152-0150b47cc1e8
+	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261208124333-5565ff2645a5
 	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261207173526-dcc4acb08388
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats.go v1.56.0
