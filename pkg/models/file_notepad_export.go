@@ -126,16 +126,16 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 		return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileInvalidRequest
 	}
 
-	html := req.GetHtml()
-	if html == "" || strings.TrimSpace(html) == "" {
+	getHtml := req.GetHtml()
+	if getHtml == "" || strings.TrimSpace(getHtml) == "" {
 		return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileInvalidRequest
 	}
-	if len(html) > notepadExportMaxHTMLBytes {
-		log.WithField("htmlBytes", len(html)).Warnln("notepad export payload is too large")
+	if len(getHtml) > notepadExportMaxHTMLBytes {
+		log.WithField("htmlBytes", len(getHtml)).Warnln("notepad export payload is too large")
 		return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileTooLarge
 	}
 
-	fragment, err := sanitizeNotepadHTML(html)
+	fragment, err := sanitizeNotepadHTML(getHtml)
 	if err != nil {
 		if errors.Is(err, errNotepadPayloadTooLarge) {
 			log.Warnln("notepad export embedded images exceed the budget")
@@ -209,9 +209,13 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 			RoomId:       roomId,
 			InputPath:    finalPath,
 		}
-		if _, err := m.app.Hooks.RunUploadHook(uploadHookData, log); err != nil {
+		res, err := m.app.Hooks.RunUploadHook(uploadHookData, log)
+		if err != nil {
 			log.WithError(err).Errorln("notepad export upload hook pipeline failed")
 			return nil, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, config.ErrFileUploadFailed
+		}
+		if res != nil && res.OutputPath != "" {
+			relativePath = res.OutputPath
 		}
 	}
 
@@ -329,8 +333,8 @@ func notepadExportStoredName(baseName, extension string) string {
 // form control. Only an input of type checkbox inside a list item is converted;
 // any other form markup is still removed by the sanitizer.
 func notepadChecklistMarkers(fragment string) string {
-	context := &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
-	nodes, err := html.ParseFragment(strings.NewReader(fragment), context)
+	c := &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
+	nodes, err := html.ParseFragment(strings.NewReader(fragment), c)
 	if err != nil {
 		return fragment
 	}
