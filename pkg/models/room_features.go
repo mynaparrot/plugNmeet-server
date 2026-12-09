@@ -60,6 +60,25 @@ func (m *RoomModel) aiAgentControlsWorkspace(roomId string, roomMeta *plugnmeet.
 	return m.aiAgentModel != nil && m.aiAgentModel.IsAgentActive(m.ctx, roomId)
 }
 
+// IsAgentControllingWorkspace reports whether an AI agent currently owns the
+// whiteboard and shared notepad of the room, so a manual client change must be
+// rejected.
+func (m *RoomModel) IsAgentControllingWorkspace(roomId string) bool {
+	roomMeta, err := m.natsService.GetRoomMetadataStruct(roomId)
+	if err != nil || roomMeta == nil {
+		return false
+	}
+	return m.IsAgentControllingWorkspaceWithMetadata(roomId, roomMeta)
+}
+
+// IsAgentControllingWorkspaceWithMetadata is IsAgentControllingWorkspace with the room metadata already loaded.
+func (m *RoomModel) IsAgentControllingWorkspaceWithMetadata(roomId string, roomMeta *plugnmeet.RoomMetadata) bool {
+	if roomMeta == nil {
+		return false
+	}
+	return m.aiAgentControlsWorkspace(roomId, roomMeta)
+}
+
 func (m *RoomModel) EnableRoomSipDialIn(r *plugnmeet.EnableSipDialInReq) (plugnmeet.StatusCode, error) {
 	log := m.logger.WithFields(logrus.Fields{
 		"room_id":           r.RoomId,

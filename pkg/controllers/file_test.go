@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -97,5 +99,48 @@ func TestUploadWhiteboardFileCallerMessages(t *testing.T) {
 				t.Fatalf("msg_key should be unset, got %q", res.GetMsgKey())
 			}
 		})
+	}
+}
+
+// TestCanExportNotepadNeedsAUser guards the notepad export gate: an
+// unauthenticated call is rejected before any room lookup and never reaches the
+// public chat.
+func TestCanExportNotepadNeedsAUser(t *testing.T) {
+	fc := &FileController{}
+	allowed, publicChat, roomMeta := fc.canExportNotepad("room-1", "")
+	if allowed || publicChat || roomMeta != nil {
+		t.Errorf("canExportNotepad() = (%v, %v, %v), want (false, false, nil)", allowed, publicChat, roomMeta)
+	}
+}
+
+// TestWhiteboardConversionErrorResponseMapsFileTooLarge guards the convert
+// endpoint contract: a file above the conversion limit is a client error, not an
+// internal server failure.
+func TestWhiteboardConversionErrorResponseMapsFileTooLarge(t *testing.T) {
+	fc := &FileController{}
+	handler := func(c fiber.Ctx) error {
+		return fc.whiteboardConversionErrorResponse(c, config.ErrFileTooLarge, logrus.New().WithField("test", "file-too-large"))
+	}
+
+	body := postCallerTestApp(t, handler, false, "")
+	res := new(plugnmeet.CommonResponse)
+	if err := protojson.Unmarshal([]byte(body), res); err != nil {
+		t.Fatalf("failed to decode CommonResponse: %v", err)
+	}
+	if res.GetStatusCode() != plugnmeet.StatusCode_INVALID_PARAMETERS {
+		t.Errorf("status code = %v, want %v", res.GetStatusCode(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
+	if res.GetMsg() != config.ErrFileTooLarge.Error() {
+		t.Errorf("msg = %q, want %q", res.GetMsg(), config.ErrFileTooLarge.Error())
+	}
+}
+
+// TestCanExportWhiteboardPdfNeedsAUser guards the shared whiteboard PDF export
+// gate: an unauthenticated call is rejected before any room lookup happens, so
+// the presenter path and its error response stay the only entry point.
+func TestCanExportWhiteboardPdfNeedsAUser(t *testing.T) {
+	fc := &FileController{}
+	if fc.canExportWhiteboardPdf("room-1", "") {
+		t.Error("an empty user id must never be allowed to export the whiteboard pdf")
 	}
 }
