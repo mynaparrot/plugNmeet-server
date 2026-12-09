@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
@@ -20,6 +21,10 @@ import (
 	"go.uber.org/fx"
 	"google.golang.org/protobuf/proto"
 )
+
+// whiteboardConvertWait bounds how long a convert endpoint waits for the conversion itself;
+// past it the conversion continues in the background.
+const whiteboardConvertWait = 50 * time.Second
 
 // FileController holds dependencies for file-related handlers.
 type FileController struct {
@@ -223,34 +228,55 @@ func (fc *FileController) HandleConvertWhiteboardFile(c fiber.Ctx) error {
 	}
 	log := fc.logger.WithField("method", "HandleConvertWhiteboardFile")
 
-	// We'll give 50 seconds to complete the task
-	ctx, cancel := context.WithTimeout(c.Context(), 50*time.Second)
+	ctx, cancel := context.WithTimeout(c.Context(), whiteboardConvertWait)
 	defer cancel()
 
 	res, err := fc.FileModel.ConvertAndBroadcastWhiteboardFile(ctx, req.RoomId, req.RoomSid, req.FilePath, &requestedUserId, nil, log)
 	if err != nil {
-		if errors.Is(err, config.ErrConversionTimeout) {
-			// not a failure: the conversion keeps running in the background and the
-			// converted file will be announced once it is ready
-			return sendCommonProtoJsonResponse(c, true, config.MsgFileConversionStarted, plugnmeet.StatusCode_SUCCESS)
-		}
-		if errors.Is(err, config.ErrInvalidFilePath) {
-			log.WithError(err).Warnln("invalid whiteboard file path")
-			return sendCommonErrorJsonResponse(c, config.ErrFileInvalidPath.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
-		}
-		if errors.Is(err, config.ErrFileNotFound) {
-			log.WithError(err).Warnln("whiteboard file not found")
-			return sendCommonErrorJsonResponse(c, config.ErrFilePathNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
-		}
-		if errors.Is(err, config.ErrFileTypeNotAllowed) {
-			log.WithError(err).Warnln("whiteboard file type is not allowed")
-			return sendCommonErrorJsonResponse(c, config.ErrFileTypeNotAllowed.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
-		}
-		log.WithError(err).Errorln("whiteboard file conversion failed")
-		return sendCommonErrorJsonResponse(c, config.ErrFileUnexpected.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+		return fc.whiteboardConversionErrorResponse(c, err, log)
 	}
 
 	return c.JSON(res)
+}
+
+// whiteboardConversionErrorResponse maps a whiteboard file conversion failure to the response of the convert endpoints.
+func (fc *FileController) whiteboardConversionErrorResponse(c fiber.Ctx, err error, log *logrus.Entry) error {
+	if errors.Is(err, config.ErrConversionTimeout) {
+		// not a failure: the conversion keeps running in the background and the
+		// converted file will be announced once it is ready
+		return sendCommonProtoJsonResponse(c, true, config.MsgFileConversionStarted, plugnmeet.StatusCode_SUCCESS)
+	}
+	if errors.Is(err, config.ErrInvalidFilePath) {
+		log.WithError(err).Warnln("invalid whiteboard file path")
+		return sendCommonErrorJsonResponse(c, config.ErrFileInvalidPath.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
+	if errors.Is(err, config.ErrFileNotFound) {
+		log.WithError(err).Warnln("whiteboard file not found")
+		return sendCommonErrorJsonResponse(c, config.ErrFilePathNotFound.Error(), plugnmeet.StatusCode_NOT_FOUND)
+	}
+	if errors.Is(err, config.ErrFileTypeNotAllowed) {
+		log.WithError(err).Warnln("whiteboard file type is not allowed")
+		return sendCommonErrorJsonResponse(c, config.ErrFileTypeNotAllowed.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
+	log.WithError(err).Errorln("whiteboard file conversion failed")
+	return sendCommonErrorJsonResponse(c, config.ErrFileUnexpected.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+}
+
+// canExportWhiteboardPdf reports whether userId may export the whiteboard PDF:
+// the room presenter, or the human participant of a 1-on-1 AI agent session room,
+// where the agent is the presenter and that participant stands in for it.
+func (fc *FileController) canExportWhiteboardPdf(roomId, userId string) bool {
+	if userId == "" {
+		return false
+	}
+	if fc.NatsService.IsUserPresenter(roomId, userId) {
+		return true
+	}
+	roomMeta, err := fc.NatsService.GetRoomMetadataStruct(roomId)
+	if err != nil || roomMeta == nil {
+		return false
+	}
+	return models.IsAgenticWorkspaceExportParticipant(roomMeta, userId)
 }
 
 func (fc *FileController) HandleWhiteboardPdfExportSliceUpload(c fiber.Ctx) error {
@@ -269,8 +295,8 @@ func (fc *FileController) HandleWhiteboardPdfExportSliceUpload(c fiber.Ctx) erro
 		return sendCommonErrorJsonResponse(c, acState.GetMsg(), acState.GetStatusCode())
 	}
 
-	// only the presenter can upload whiteboard PDF export slices
-	if req.UserId == "" || !fc.NatsService.IsUserPresenter(req.RoomId, req.UserId) {
+	// only the presenter or the eligible 1-on-1 session participant can upload whiteboard PDF export slices
+	if !fc.canExportWhiteboardPdf(req.RoomId, req.UserId) {
 		return sendCommonErrorJsonResponse(c, config.ErrFileOnlyPresenter.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
 	}
 
@@ -301,8 +327,8 @@ func (fc *FileController) HandleWhiteboardPdfExportMerge(c fiber.Ctx) error {
 		return utils.SendCommonErrorProtobufResponse(c, acState.GetMsg(), acState.GetStatusCode())
 	}
 
-	// only the presenter can merge whiteboard PDF export
-	if requestedUserId == "" || !fc.NatsService.IsUserPresenter(req.RoomId, requestedUserId) {
+	// only the presenter or the eligible 1-on-1 session participant can merge whiteboard PDF export
+	if !fc.canExportWhiteboardPdf(req.RoomId, requestedUserId) {
 		return utils.SendCommonErrorProtobufResponse(c, config.ErrFileOnlyPresenter.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
 	}
 
@@ -311,6 +337,115 @@ func (fc *FileController) HandleWhiteboardPdfExportMerge(c fiber.Ctx) error {
 		return utils.SendCommonErrorProtobufResponse(c, err.Error(), statusCode)
 	}
 	return utils.SendProtobufResponse(c, res)
+}
+
+// canExportNotepad reports whether userId may export the shared notepad: an admin who is also the current presenter of
+// a normal room, or the human participant of a 1-on-1 AI agent session room. It also reports whether the export belongs
+// in the room wide public chat, which is only true for a normal room; an agent session room delivers the file to
+// its participant directly.
+func (fc *FileController) canExportNotepad(roomId, userId string) (allowed, publicChat bool) {
+	if userId == "" {
+		return false, false
+	}
+	roomMeta, err := fc.NatsService.GetRoomMetadataStruct(roomId)
+	if err != nil || roomMeta == nil {
+		return false, false
+	}
+	isAdmin := false
+	if userInfo, err := fc.NatsService.GetUserInfo(roomId, userId); err == nil {
+		isAdmin = userInfo.GetIsAdmin()
+	}
+	if !models.CanExportNotepad(roomMeta, userId, fc.NatsService.IsUserPresenter(roomId, userId), isAdmin) {
+		return false, false
+	}
+	return true, !insightsservice.IsOneOnOneAIAgentRoom(roomMeta)
+}
+
+// HandleNotepadExport converts the shared notepad HTML fragment of a client
+// into a room file of the requested format.
+func (fc *FileController) HandleNotepadExport(c fiber.Ctx) error {
+	req := new(plugnmeet.NotepadExportReq)
+	if err := proto.Unmarshal(c.Body(), req); err != nil {
+		fc.logger.WithError(err).Warnln("failed to unmarshal notepad export request")
+		return utils.SendCommonErrorProtobufResponse(c, config.ErrFileInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
+
+	roomId := fiber.Locals[string](c, "roomId")
+	roomSid := fiber.Locals[string](c, "roomSid")
+	requestedUserId := fiber.Locals[string](c, "requestedUserId")
+
+	acState, _, _ := fc.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{RoomId: roomId})
+	if !acState.GetIsActive() {
+		return utils.SendCommonErrorProtobufResponse(c, acState.GetMsg(), acState.GetStatusCode())
+	}
+
+	allowed, publicChat := fc.canExportNotepad(roomId, requestedUserId)
+	if !allowed {
+		return utils.SendCommonErrorProtobufResponse(c, config.ErrFileNotepadExportNotAllowed.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
+	}
+
+	ctx, cancel := context.WithTimeout(c.Context(), models.NotepadExportTimeout)
+	defer cancel()
+
+	res, statusCode, err := fc.FileModel.ExportNotepad(ctx, req, roomId, roomSid, requestedUserId, publicChat)
+	if err != nil {
+		return utils.SendCommonErrorProtobufResponse(c, err.Error(), statusCode)
+	}
+
+	return utils.SendProtobufResponse(c, res)
+}
+
+// HandleNotepadExportToWhiteboard turns the shared notepad of a normal room into whiteboard pages.
+// Only an admin who is also the current presenter may hand the notepad over, and only while no AI agent owns the workspace;
+// the notepad of an agent session room never reaches the whiteboard this way. The notepad PDF stays an internal intermediate:
+// it is neither registered as a room file nor announced in the public chat. The conversion registers the resulting pages
+// as an ordinary whiteboard file and announces it, but never selects it on the board.
+func (fc *FileController) HandleNotepadExportToWhiteboard(c fiber.Ctx) error {
+	req := new(plugnmeet.NotepadExportReq)
+	if err := proto.Unmarshal(c.Body(), req); err != nil {
+		fc.logger.WithError(err).Warnln("failed to unmarshal notepad whiteboard export request")
+		return sendCommonErrorJsonResponse(c, config.ErrFileInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
+
+	roomId := fiber.Locals[string](c, "roomId")
+	roomSid := fiber.Locals[string](c, "roomSid")
+	requestedUserId := fiber.Locals[string](c, "requestedUserId")
+
+	acState, _, _ := fc.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{RoomId: roomId})
+	if !acState.GetIsActive() {
+		return sendCommonErrorJsonResponse(c, acState.GetMsg(), acState.GetStatusCode())
+	}
+
+	allowed, publicChat := fc.canExportNotepad(roomId, requestedUserId)
+	if !models.CanHandoffNotepadToWhiteboard(allowed, publicChat, fc.RoomModel.IsAgentControllingWorkspace(roomId)) {
+		return sendCommonErrorJsonResponse(c, config.ErrFileNotepadExportNotAllowed.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
+	}
+
+	log := fc.logger.WithFields(logrus.Fields{
+		"method": "HandleNotepadExportToWhiteboard",
+		"roomId": roomId,
+		"userId": requestedUserId,
+	})
+
+	exportCtx, cancelExport := context.WithTimeout(c.Context(), models.NotepadExportTimeout)
+	defer cancelExport()
+
+	exported, statusCode, err := fc.FileModel.ExportNotepadForConversion(exportCtx, req, roomId, roomSid, requestedUserId)
+	if err != nil {
+		log.WithError(err).Warnln("failed to render the notepad for the whiteboard")
+		return sendCommonErrorJsonResponse(c, err.Error(), statusCode)
+	}
+
+	ctx, cancel := context.WithTimeout(c.Context(), whiteboardConvertWait)
+	defer cancel()
+
+	// the exported notepad pdf was never uploaded, so it must not go through the download hook
+	res, err := fc.FileModel.ConvertLocalAndBroadcastWhiteboardFile(ctx, roomId, roomSid, exported.GetFilePath(), &requestedUserId, nil, log)
+	if err != nil {
+		return fc.whiteboardConversionErrorResponse(c, err, log)
+	}
+
+	return c.JSON(res)
 }
 
 func (fc *FileController) HandleGetRoomFilesByType(c fiber.Ctx) error {

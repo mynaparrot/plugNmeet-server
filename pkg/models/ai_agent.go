@@ -456,8 +456,25 @@ func containsUserId(ids []string, userId string) bool {
 	return false
 }
 
-// PrepareRoomCustomProvider moves the host-supplied provider credentials out of
-// the room metadata and into server-side Redis only.
+// IsAgenticWorkspaceExportParticipant reports whether userId may act on behalf of the workspace of a 1-on-1 AI agent session room.
+// The agent is that room's presenter, so only its human participant stands in for it when exporting, and
+// never an observer (an admin included) or an internal agent identity.
+//
+// A controlled-users session room names its participant in a fixed roster, while
+// an open-per-user one has no roster at all: anyone human in it owns a session.
+func IsAgenticWorkspaceExportParticipant(meta *plugnmeet.RoomMetadata, userId string) bool {
+	if userId == "" || config.IsUserIdInternal(userId) || !insightsservice.IsOneOnOneAIAgentRoom(meta) {
+		return false
+	}
+	aiAgent := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+	if aiAgent.GetSessionMode() == plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER {
+		return true
+	}
+	allowed := insightsservice.AIAgentAllowedParticipantIds(aiAgent)
+	return containsUserId(allowed, userId)
+}
+
+// PrepareRoomCustomProvider moves the host-supplied provider credentials out of the room metadata and into server-side Redis only.
 func (m *AIAgentModel) PrepareRoomCustomProvider(ctx context.Context, roomId string, agentFeatures *plugnmeet.InsightsAIAgentFeatures) {
 	insightsservice.PrepareRoomCustomProvider(ctx, m.store(), roomId, m.logger, agentFeatures)
 }

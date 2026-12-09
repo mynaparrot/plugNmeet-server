@@ -78,6 +78,18 @@ type conversionResult struct {
 // ConvertAndBroadcastWhiteboardFile starts a file conversion and waits for the result up to the context's timeout.
 // If the timeout is exceeded, it returns ErrConversionTimeout, but the background process continues.
 func (m *FileModel) ConvertAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry) (*ConvertWhiteboardFileRes, error) {
+	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, true)
+}
+
+// ConvertLocalAndBroadcastWhiteboardFile converts a file that only exists in the local
+// upload directory of the room, e.g. the intermediate PDF of a notepad export, which is
+// never handed to an upload hook. The download hook is skipped because the file was never
+// uploaded, so remote storage cannot serve it.
+func (m *FileModel) ConvertLocalAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry) (*ConvertWhiteboardFileRes, error) {
+	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, false)
+}
+
+func (m *FileModel) convertAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry, useDownloadHook bool) (*ConvertWhiteboardFileRes, error) {
 	log = m.logger.WithFields(logrus.Fields{
 		"roomId":     roomId,
 		"roomSid":    roomSid,
@@ -91,7 +103,7 @@ func (m *FileModel) ConvertAndBroadcastWhiteboardFile(ctx context.Context, roomI
 		if lock != nil {
 			defer lock.Unlock(context.Background())
 		}
-		res, err := m.processAndBroadcastWhiteboardFile(roomId, roomSid, filePath, requestedUserId, log)
+		res, err := m.processAndBroadcastWhiteboardFile(roomId, roomSid, filePath, requestedUserId, log, useDownloadHook)
 		resultChan <- conversionResult{res, err}
 	}()
 
@@ -129,8 +141,8 @@ func validateLocalRoomFilePath(roomSid, filePath string) (string, error) {
 	return cleanPath, nil
 }
 
-// processAndBroadcastWhiteboardFile contains the original, unmodified conversion logic.
-func (m *FileModel) processAndBroadcastWhiteboardFile(roomId, roomSid, filePath string, requestedUserId *string, log *logrus.Entry) (res *ConvertWhiteboardFileRes, err error) {
+// processAndBroadcastWhiteboardFile converts the file to PDF when needed and broadcasts the result to the room.
+func (m *FileModel) processAndBroadcastWhiteboardFile(roomId, roomSid, filePath string, requestedUserId *string, log *logrus.Entry, useDownloadHook bool) (res *ConvertWhiteboardFileRes, err error) {
 	log = m.logger.WithField("sub-method", "processAndBroadcastWhiteboardFile")
 	log.Infoln("New request to convert and broadcast whiteboard file received")
 
@@ -149,8 +161,9 @@ func (m *FileModel) processAndBroadcastWhiteboardFile(roomId, roomSid, filePath 
 	var fullPath string
 	var mType *mimetype.MIME
 
-	// If hooks are enabled, we need to download the file first.
-	if m.app.Hooks.HasDownloadHook() {
+	// If hooks are enabled, we need to download the file first. A file that was never
+	// uploaded is not in remote storage, so a local caller skips the hook.
+	if useDownloadHook && m.app.Hooks.HasDownloadHook() {
 		req := hooks.DownloadHookData{
 			InputPath:    cleanPath,
 			HookFileType: hooks.HookFileTypeRoomFile,

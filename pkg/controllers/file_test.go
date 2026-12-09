@@ -99,3 +99,24 @@ func TestUploadWhiteboardFileCallerMessages(t *testing.T) {
 		})
 	}
 }
+
+// TestCanExportNotepadNeedsAUser guards the notepad export gate: an
+// unauthenticated call is rejected before any room lookup and never reaches the
+// public chat.
+func TestCanExportNotepadNeedsAUser(t *testing.T) {
+	fc := &FileController{}
+	allowed, publicChat := fc.canExportNotepad("room-1", "")
+	if allowed || publicChat {
+		t.Errorf("canExportNotepad() = (%v, %v), want (false, false)", allowed, publicChat)
+	}
+}
+
+// TestCanExportWhiteboardPdfNeedsAUser guards the shared whiteboard PDF export
+// gate: an unauthenticated call is rejected before any room lookup happens, so
+// the presenter path and its error response stay the only entry point.
+func TestCanExportWhiteboardPdfNeedsAUser(t *testing.T) {
+	fc := &FileController{}
+	if fc.canExportWhiteboardPdf("room-1", "") {
+		t.Error("an empty user id must never be allowed to export the whiteboard pdf")
+	}
+}

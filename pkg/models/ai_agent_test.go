@@ -1147,3 +1147,93 @@ func TestIsAgentActiveIgnoresAStoppedOrReplacedRoomState(t *testing.T) {
 		})
 	}
 }
+
+// The agent is the presenter of its 1-on-1 AI agent session room, so only its
+// human participant may export the workspace; observers and internal identities
+// stay out.
+func TestIsAgenticWorkspaceExportParticipant(t *testing.T) {
+	roomMeta := func(isBreakout, isAllow bool, mode plugnmeet.AIAgentSessionMode, allowed []string) *plugnmeet.RoomMetadata {
+		return &plugnmeet.RoomMetadata{
+			IsBreakoutRoom: isBreakout,
+			RoomFeatures: &plugnmeet.RoomCreateFeatures{
+				InsightsFeatures: &plugnmeet.InsightsFeatures{
+					AiAgentFeatures: &plugnmeet.InsightsAIAgentFeatures{
+						IsAllow:     isAllow,
+						SessionMode: mode,
+						AutoSessionConfig: &plugnmeet.AIAgentAutoSessionConfig{
+							AllowedParticipantIds: allowed,
+						},
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		meta   *plugnmeet.RoomMetadata
+		userId string
+		want   bool
+	}{
+		{
+			name:   "session room allows its named participant",
+			meta:   roomMeta(true, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS, []string{"learner-1"}),
+			userId: "learner-1",
+			want:   true,
+		},
+		{
+			name:   "session room rejects an observing admin",
+			meta:   roomMeta(true, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS, []string{"learner-1"}),
+			userId: "admin-1",
+		},
+		{
+			name:   "session room rejects an empty roster",
+			meta:   roomMeta(true, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS, nil),
+			userId: "learner-1",
+		},
+		{
+			name:   "session room rejects an internal agent identity",
+			meta:   roomMeta(true, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS, []string{"pnm_agent-ai_agent-1"}),
+			userId: "pnm_agent-ai_agent-1",
+		},
+		{
+			name:   "open-per-user session room allows its human participant without a roster",
+			meta:   roomMeta(true, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER, nil),
+			userId: "learner-1",
+			want:   true,
+		},
+		{
+			name:   "open-per-user session room rejects an internal agent identity",
+			meta:   roomMeta(true, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER, nil),
+			userId: "pnm_agent-ai_agent-1",
+		},
+		{
+			name:   "open-per-user parent room is never a session room",
+			meta:   roomMeta(false, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_OPEN_PER_USER, []string{"learner-1"}),
+			userId: "learner-1",
+		},
+		{
+			name:   "agent disabled room is never a session room",
+			meta:   roomMeta(true, false, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS, []string{"learner-1"}),
+			userId: "learner-1",
+		},
+		{
+			name:   "missing user id never qualifies",
+			meta:   roomMeta(true, true, plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS, []string{"learner-1"}),
+			userId: "",
+		},
+		{
+			name:   "missing metadata never qualifies",
+			meta:   nil,
+			userId: "learner-1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsAgenticWorkspaceExportParticipant(tt.meta, tt.userId); got != tt.want {
+				t.Errorf("IsAgenticWorkspaceExportParticipant() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

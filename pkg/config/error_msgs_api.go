@@ -177,7 +177,9 @@ var (
 	ErrFileInvalidPath         = errors.New("file.errors.invalid-path")
 	ErrFilePathNotFound        = errors.New("file.errors.not-found")
 	ErrFileOnlyPresenter       = errors.New("file.errors.only-presenter")
-	ErrFileUnexpected          = errors.New("file.errors.unexpected")
+	// ErrFileNotepadExportNotAllowed denies the notepad export; whiteboard exports keep ErrFileOnlyPresenter.
+	ErrFileNotepadExportNotAllowed = errors.New("file.errors.notepad-export-not-allowed")
+	ErrFileUnexpected              = errors.New("file.errors.unexpected")
 )
 
 // Recording errors are returned to browser clients by the /api recording and
