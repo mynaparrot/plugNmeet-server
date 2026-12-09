@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/facette/natsort"
@@ -35,6 +36,8 @@ const (
 
 	MaxMutoolWorkers    = 4
 	MutoolPageChunkSize = 25
+
+	notepadHandoffMaxPDFPages = 100
 )
 
 // ConvertWhiteboardFileReq represents the request structure for converting a whiteboard file.
@@ -75,10 +78,26 @@ type conversionResult struct {
 	err error
 }
 
+type whiteboardConvertOptions struct {
+	useDownloadHook bool
+	maxPDFPages     int
+	// cleanupSourcePath is the absolute path of a local intermediate that this
+	// conversion owns and removes when it is done. Only the local handoff sets
+	// it; an ordinary conversion never deletes the file it converts.
+	cleanupSourcePath string
+}
+
+func (o whiteboardConvertOptions) validatePageCount(totalPages int) error {
+	if o.maxPDFPages > 0 && totalPages > o.maxPDFPages {
+		return config.ErrFileTooLarge
+	}
+	return nil
+}
+
 // ConvertAndBroadcastWhiteboardFile starts a file conversion and waits for the result up to the context's timeout.
 // If the timeout is exceeded, it returns ErrConversionTimeout, but the background process continues.
 func (m *FileModel) ConvertAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry) (*ConvertWhiteboardFileRes, error) {
-	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, true)
+	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, whiteboardConvertOptions{useDownloadHook: true})
 }
 
 // ConvertLocalAndBroadcastWhiteboardFile converts a file that only exists in the local
@@ -86,10 +105,39 @@ func (m *FileModel) ConvertAndBroadcastWhiteboardFile(ctx context.Context, roomI
 // never handed to an upload hook. The download hook is skipped because the file was never
 // uploaded, so remote storage cannot serve it.
 func (m *FileModel) ConvertLocalAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry) (*ConvertWhiteboardFileRes, error) {
-	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, false)
+	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, whiteboardConvertOptions{
+		useDownloadHook: false,
+		maxPDFPages:     notepadHandoffMaxPDFPages,
+		// The intermediate belongs to this conversion only, so its path is
+		// resolved before the conversion starts: the conversion then owns the
+		// cleanup even when it fails right after the wrapper returned.
+		cleanupSourcePath: m.localIntermediatePath(roomSid, filePath),
+	})
 }
 
-func (m *FileModel) convertAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry, useDownloadHook bool) (*ConvertWhiteboardFileRes, error) {
+// localIntermediatePath resolves the absolute path of a local intermediate that
+// lives inside the upload directory of roomSid. It returns "" when the path is
+// not safe to delete, so a malformed path never causes a removal.
+func (m *FileModel) localIntermediatePath(roomSid, filePath string) string {
+	cleanPath, err := validateLocalRoomFilePath(roomSid, filePath)
+	if err != nil {
+		return ""
+	}
+	if m.app.UploadFileSettings.Path == "" {
+		return ""
+	}
+	base, err := filepath.Abs(m.app.UploadFileSettings.Path)
+	if err != nil {
+		return ""
+	}
+	absPath := filepath.Join(base, filepath.FromSlash(cleanPath))
+	if rel, err := filepath.Rel(base, absPath); err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	return absPath
+}
+
+func (m *FileModel) convertAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry, opts whiteboardConvertOptions) (*ConvertWhiteboardFileRes, error) {
 	log = m.logger.WithFields(logrus.Fields{
 		"roomId":     roomId,
 		"roomSid":    roomSid,
@@ -103,7 +151,9 @@ func (m *FileModel) convertAndBroadcastWhiteboardFile(ctx context.Context, roomI
 		if lock != nil {
 			defer lock.Unlock(context.Background())
 		}
-		res, err := m.processAndBroadcastWhiteboardFile(roomId, roomSid, filePath, requestedUserId, log, useDownloadHook)
+		res, err := m.runConversionWithCleanup(roomId, roomSid, filePath, requestedUserId, log, opts)
+		// The owned intermediate is already removed here, so the caller never
+		// observes a result while the source still exists.
 		resultChan <- conversionResult{res, err}
 	}()
 
@@ -118,6 +168,24 @@ func (m *FileModel) convertAndBroadcastWhiteboardFile(ctx context.Context, roomI
 			"filePath": filePath,
 		}).Infoln("handler timeout reached, conversion will continue in background")
 		return nil, config.ErrConversionTimeout
+	}
+}
+
+// runConversionWithCleanup runs one conversion and removes the local intermediate it owns before
+// returning, on every success and error path. Because the removal happens inside this function,
+// it finishes before the conversion result is handed to the caller.
+func (m *FileModel) runConversionWithCleanup(roomId, roomSid, filePath string, requestedUserId *string, log *logrus.Entry, opts whiteboardConvertOptions) (*ConvertWhiteboardFileRes, error) {
+	if opts.cleanupSourcePath != "" {
+		defer m.removeLocalIntermediate(opts.cleanupSourcePath, log)
+	}
+	return m.processAndBroadcastWhiteboardFile(roomId, roomSid, filePath, requestedUserId, log, opts)
+}
+
+// removeLocalIntermediate removes the source of a local conversion. A missing file is expected and
+// a failed removal is only logged, because the conversion result must not change.
+func (m *FileModel) removeLocalIntermediate(path string, log *logrus.Entry) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.WithError(err).WithField("sourcePath", path).Warnln("failed to remove the intermediate whiteboard conversion source")
 	}
 }
 
@@ -142,7 +210,7 @@ func validateLocalRoomFilePath(roomSid, filePath string) (string, error) {
 }
 
 // processAndBroadcastWhiteboardFile converts the file to PDF when needed and broadcasts the result to the room.
-func (m *FileModel) processAndBroadcastWhiteboardFile(roomId, roomSid, filePath string, requestedUserId *string, log *logrus.Entry, useDownloadHook bool) (res *ConvertWhiteboardFileRes, err error) {
+func (m *FileModel) processAndBroadcastWhiteboardFile(roomId, roomSid, filePath string, requestedUserId *string, log *logrus.Entry, opts whiteboardConvertOptions) (res *ConvertWhiteboardFileRes, err error) {
 	log = m.logger.WithField("sub-method", "processAndBroadcastWhiteboardFile")
 	log.Infoln("New request to convert and broadcast whiteboard file received")
 
@@ -163,7 +231,7 @@ func (m *FileModel) processAndBroadcastWhiteboardFile(roomId, roomSid, filePath 
 
 	// If hooks are enabled, we need to download the file first. A file that was never
 	// uploaded is not in remote storage, so a local caller skips the hook.
-	if useDownloadHook && m.app.Hooks.HasDownloadHook() {
+	if opts.useDownloadHook && m.app.Hooks.HasDownloadHook() {
 		req := hooks.DownloadHookData{
 			InputPath:    cleanPath,
 			HookFileType: hooks.HookFileTypeRoomFile,
@@ -231,6 +299,11 @@ func (m *FileModel) processAndBroadcastWhiteboardFile(roomId, roomSid, filePath 
 	if err != nil {
 		log.WithError(err).Error("failed to count PDF pages")
 		return nil, fmt.Errorf("failed to count PDF pages")
+	}
+
+	if err := opts.validatePageCount(totalPages); err != nil {
+		log.WithField("totalPages", totalPages).Warnln("whiteboard conversion exceeds the page limit")
+		return nil, err
 	}
 
 	if err := convertPDFToImages(m.ctx, convertedFile, outputDir, roomId, totalPages, log); err != nil {
@@ -525,9 +598,36 @@ func (m *FileModel) convertToPDFIfNeeded(filePath, fileName, roomId string, mime
 	return filepath.Join(outputDir, newFile), nil
 }
 
+// newCommandContext puts the command into its own process group and cancels the whole group with
+// SIGKILL, so a converter which spawned helpers (soffice, mutool, shell wrappers) leaves nothing
+// behind when the context is done. The wait delay bounds how long the exec package waits for
+// inherited pipes after the cancellation, so a child that outlives the group cannot block the
+// conversion forever.
+func newCommandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, arg...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			// Nothing was started yet, so there is nothing to signal.
+			return os.ErrProcessDone
+		}
+		// The negative pid signals every member of the group the child leads.
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				// The group is already gone.
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
 // executeCommand runs a command with a timeout and handles common error cases.
 func executeCommand(ctx context.Context, log *logrus.Entry, name string, arg ...string) error {
-	cmd := exec.CommandContext(ctx, name, arg...)
+	cmd := newCommandContext(ctx, name, arg...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			log.Errorf("%s command timed out", name)
@@ -544,7 +644,7 @@ func getPDFPageCount(ctx context.Context, pdfPath string, log *logrus.Entry) (in
 	ctx, cancel := context.WithTimeout(ctx, MutoolTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "mutool", "show", pdfPath, "trailer/Root/Pages/Count")
+	cmd := newCommandContext(ctx, "mutool", "show", pdfPath, "trailer/Root/Pages/Count")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

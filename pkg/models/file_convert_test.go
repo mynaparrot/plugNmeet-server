@@ -6,6 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -184,6 +187,30 @@ func TestValidateLocalRoomFilePath(t *testing.T) {
 	}
 }
 
+// Only the notepad handoff limits the page count; the ordinary whiteboard file
+// conversion keeps its existing unlimited behavior.
+func TestWhiteboardConvertPageLimit(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    whiteboardConvertOptions
+		pages   int
+		wantErr error
+	}{
+		{name: "ordinary conversion is unlimited", opts: whiteboardConvertOptions{}, pages: 100_000},
+		{name: "handoff at the page limit", opts: whiteboardConvertOptions{maxPDFPages: notepadHandoffMaxPDFPages}, pages: 100},
+		{name: "handoff above the page limit", opts: whiteboardConvertOptions{maxPDFPages: notepadHandoffMaxPDFPages}, pages: 101, wantErr: config.ErrFileTooLarge},
+		{name: "zero page limit is unlimited", opts: whiteboardConvertOptions{maxPDFPages: 0}, pages: 101},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.opts.validatePageCount(tt.pages); !errors.Is(err, tt.wantErr) {
+				t.Errorf("validatePageCount(%d) = %v, want %v", tt.pages, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func assertInvalidFilePath(t *testing.T, filePath, got string, err error) {
 	t.Helper()
 	if err == nil {
@@ -266,6 +293,22 @@ func TestLocalWhiteboardConversionSkipsTheDownloadHook(t *testing.T) {
 	if _, err := os.Stat(callFile); !os.IsNotExist(err) {
 		t.Fatalf("the download hook ran for a file that only exists locally: %v", err)
 	}
+	// The conversion owns the intermediate: the caller never sees a result while
+	// the exported notepad PDF is still there.
+	if _, err := os.Stat(uploadedPath(uploadPath, exported.GetFilePath())); !os.IsNotExist(err) {
+		t.Fatalf("the local intermediate was not removed after the conversion: %v", err)
+	}
+
+	// The local handoff removed the intermediate, so the ordinary conversion below
+	// needs a fresh export of the same notepad.
+	exported, statusCode, err = m.ExportNotepadForConversion(context.Background(), req, "room-1", "room-sid-1", "user-1")
+	if err != nil {
+		t.Fatalf("ExportNotepadForConversion() error = %v, status code = %v", err, statusCode)
+	}
+	ordinarySource := uploadedPath(uploadPath, exported.GetFilePath())
+	if _, err := os.Stat(ordinarySource); err != nil {
+		t.Fatalf("the fresh export must exist before the ordinary conversion: %v", err)
+	}
 
 	// The same file through the ordinary conversion must still go through the hook.
 	if _, err := m.ConvertAndBroadcastWhiteboardFile(context.Background(), "room-1", "room-sid-1", exported.GetFilePath(), &requestedUserId, nil, m.logger); err == nil {
@@ -274,4 +317,206 @@ func TestLocalWhiteboardConversionSkipsTheDownloadHook(t *testing.T) {
 	if _, err := os.Stat(callFile); err != nil {
 		t.Fatalf("the download hook was expected to run for the ordinary conversion: %v", err)
 	}
+	// An ordinary conversion never deletes the file it converts.
+	if _, err := os.Stat(ordinarySource); err != nil {
+		t.Fatalf("the ordinary conversion removed its source: %v", err)
+	}
+}
+
+// uploadedPath is the on disk path of a relative upload path of a room.
+func uploadedPath(uploadPath, relativePath string) string {
+	return filepath.Join(uploadPath, filepath.FromSlash(relativePath))
+}
+
+// The cleanup belongs to the conversion, not to the successful path only: a
+// conversion that fails after the wrapper resolved the intermediate still removes it.
+func TestLocalWhiteboardConversionRemovesIntermediateOnError(t *testing.T) {
+	uploadPath := t.TempDir()
+	roomDir := filepath.Join(uploadPath, "room-sid-1")
+	if err := os.MkdirAll(roomDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// A source whose type the conversion rejects right after the path and mime
+	// detection, so no converter binary is involved.
+	sourcePath := filepath.Join(roomDir, "notes-0f1e2d3c.pdf")
+	if err := os.WriteFile(sourcePath, []byte("<html><body>not a pdf</body></html>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &FileModel{
+		ctx: context.Background(),
+		app: &config.AppConfig{
+			UploadFileSettings: config.UploadFileSettings{
+				Path:         uploadPath,
+				AllowedTypes: []string{"pdf"},
+			},
+		},
+		natsService: newOfflineNatsService(),
+		logger:      logrus.New().WithField("model", "file"),
+	}
+
+	requestedUserId := "user-1"
+	_, err := m.ConvertLocalAndBroadcastWhiteboardFile(context.Background(), "room-1", "room-sid-1", "room-sid-1/notes-0f1e2d3c.pdf", &requestedUserId, nil, m.logger)
+	if !errors.Is(err, config.ErrFileTypeNotAllowed) {
+		t.Fatalf("ConvertLocalAndBroadcastWhiteboardFile() error = %v, want config.ErrFileTypeNotAllowed", err)
+	}
+	if _, err := os.Stat(sourcePath); !os.IsNotExist(err) {
+		t.Fatalf("the intermediate was not removed after the failed conversion: %v", err)
+	}
+}
+
+// A path outside the upload directory of the room is not owned by the conversion,
+// so nothing is ever deleted there.
+func TestLocalWhiteboardConversionKeepsForeignPaths(t *testing.T) {
+	uploadPath := t.TempDir()
+	foreignDir := t.TempDir()
+	foreignPath := filepath.Join(foreignDir, "kept.pdf")
+	if err := os.WriteFile(foreignPath, []byte("kept"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &FileModel{
+		ctx: context.Background(),
+		app: &config.AppConfig{
+			UploadFileSettings: config.UploadFileSettings{
+				Path:         uploadPath,
+				AllowedTypes: []string{"pdf"},
+			},
+		},
+		natsService: newOfflineNatsService(),
+		logger:      logrus.New().WithField("model", "file"),
+	}
+
+	requestedUserId := "user-1"
+	// The room sid of the request does not match the leading segment, so the
+	// wrapper rejects the path and never claims it for cleanup.
+	if _, err := m.ConvertLocalAndBroadcastWhiteboardFile(context.Background(), "room-1", "room-sid-1", "other-room/kept.pdf", &requestedUserId, nil, m.logger); !errors.Is(err, config.ErrInvalidFilePath) {
+		t.Fatalf("ConvertLocalAndBroadcastWhiteboardFile() error = %v, want config.ErrInvalidFilePath", err)
+	}
+	if _, err := os.Stat(foreignPath); err != nil {
+		t.Fatalf("a file outside the room upload directory was touched: %v", err)
+	}
+}
+
+// TestExecuteCommandKillsTheProcessTree checks the cancellation contract of a
+// conversion subprocess: the context deadline has to end the wait AND take the
+// children of the direct child down with it.
+func TestExecuteCommandKillsTheProcessTree(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is required to spawn a child process")
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	// The shell starts a long lived child in its own process group, records the
+	// pid and then blocks, so only a process group kill reaches the child.
+	script := "sleep 300 & echo $! > " + pidFile + "; wait"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- executeCommand(ctx, logrus.New().WithField("test", "process-group"), "sh", "-c", script)
+	}()
+
+	childPid := waitForTestChildPid(t, pidFile)
+	// A failed assertion below must still not leak the sleep process.
+	t.Cleanup(func() { _ = syscall.Kill(childPid, syscall.SIGKILL) })
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("executeCommand() did not return after the context deadline")
+	}
+
+	if err == nil {
+		t.Fatal("executeCommand() = nil, want a timeout error")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("executeCommand() error = %v, want a timeout error", err)
+	}
+
+	assertTestProcessGone(t, childPid)
+}
+
+// TestNewCommandContextCancelsTheProcessGroup pins the parts of the cancellation
+// setup itself: the process group, the bounded pipe wait and the process-done
+// errors the exec package expects.
+func TestNewCommandContextCancelsTheProcessGroup(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is required to run the test command")
+	}
+
+	cmd := newCommandContext(context.Background(), "sh", "-c", "exit 0")
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
+		t.Fatal("newCommandContext() did not put the command into its own process group")
+	}
+	if cmd.WaitDelay != 5*time.Second {
+		t.Errorf("WaitDelay = %s, want %s", cmd.WaitDelay, 5*time.Second)
+	}
+	if err := cmd.Cancel(); !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("Cancel() before the command started = %v, want os.ErrProcessDone", err)
+	}
+
+	cmd = newCommandContext(context.Background(), "sh", "-c", "exit 0")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("running the test command failed: %v", err)
+	}
+	if err := cmd.Cancel(); !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("Cancel() after the process exited = %v, want os.ErrProcessDone", err)
+	}
+}
+
+// waitForTestChildPid waits until the test command reported the pid of the child
+// it spawned, so the test never races the shell startup.
+func waitForTestChildPid(t *testing.T, pidFile string) int {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the test command never wrote its child pid into %s", pidFile)
+	return 0
+}
+
+// assertTestProcessGone polls until the pid is gone. A zombie counts as dead,
+// because it no longer runs but may stay visible until it is reaped.
+func assertTestProcessGone(t *testing.T, pid int) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !testProcessRunning(pid) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("child process %d survived the cancellation", pid)
+}
+
+// testProcessRunning reports whether pid is still a live process.
+func testProcessRunning(pid int) bool {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// The state follows the parenthesized command name, which may itself contain
+	// spaces or parentheses.
+	end := strings.LastIndexByte(string(data), ')')
+	if end < 0 || end+2 >= len(data) {
+		return false
+	}
+	switch data[end+2] {
+	case 'Z', 'X', 'x':
+		return false
+	}
+	return true
 }

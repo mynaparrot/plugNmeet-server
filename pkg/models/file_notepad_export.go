@@ -3,8 +3,13 @@ package models
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/microcosm-cc/bluemonday"
@@ -21,6 +27,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/mynaparrot/plugnmeet-server/pkg/helpers"
 	"github.com/sirupsen/logrus"
+	_ "golang.org/x/image/webp"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 )
@@ -35,17 +42,34 @@ const (
 	// notepadExportMaxImageBytes bounds the decoded size of all embedded images.
 	notepadExportMaxImageBytes = 8 << 20
 	notepadExportMaxImageCount = 20
-	// notepadExportMaxConcurrent bounds parallel soffice processes per instance.
+	// notepadExportMaxImagePixels and notepadExportMaxTotalImagePixels bound the
+	// decoded pixel data before any image is fully decoded.
+	notepadExportMaxImagePixels      uint64 = 25_000_000
+	notepadExportMaxTotalImagePixels uint64 = 50_000_000
+	// notepadExportMaxOutputBytes bounds the converted file that is stored.
+	notepadExportMaxOutputBytes = 50 << 20
+	// notepadExportMaxConcurrent bounds parallel notepad export pipelines per
+	// instance.
 	notepadExportMaxConcurrent = 2
+	// notepadExportMaxBaseNameBytes bounds the base name of an export, so every
+	// name derived from it stays inside the 255 byte file name limit:
+	// 240 + '-' + 8 (unique suffix) + '.' + "docx" = 254 bytes.
+	notepadExportMaxBaseNameBytes = 240
 )
 
-// notepadExportSlots is the process wide conversion budget: every export spawns
-// a soffice process, so requests wait for a free slot instead of piling up.
+// notepadExportSlots is the process wide export budget: a request holds a slot
+// for the whole expensive pipeline - the full image decode of the embedded
+// images and the soffice process - so exports wait for a free slot instead of
+// piling up.
 var notepadExportSlots = make(chan struct{}, notepadExportMaxConcurrent)
 
 // errNotepadPayloadTooLarge reports that the embedded images of a fragment
 // exceed the conversion budget.
 var errNotepadPayloadTooLarge = errors.New("notepad export payload too large")
+
+// errNotepadImageInvalid reports that an embedded image is malformed or does not
+// match its declared data URI subtype.
+var errNotepadImageInvalid = errors.New("notepad export image is invalid")
 
 var (
 	notepadPolicyOnce sync.Once
@@ -56,8 +80,9 @@ var (
 	notepadDataImageSrc = regexp.MustCompile(`^data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$`)
 	// notepadHttpLink is what may stay in an a href.
 	notepadHttpLink = regexp.MustCompile(`^https?://[^\s]+$`)
-	// notepadDataImagePattern finds the embedded images of a sanitized fragment.
-	notepadDataImagePattern = regexp.MustCompile(`data:image/(?:png|jpeg|gif|webp);base64,([A-Za-z0-9+/=]+)`)
+	// notepadDataImagePattern finds the declared subtype and payload of the
+	// embedded images of a sanitized fragment.
+	notepadDataImagePattern = regexp.MustCompile(`data:image/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/=]+)`)
 	// notepadSafeColor allows plain colors only, never url() or expressions.
 	notepadSafeColor = regexp.MustCompile(`(?i)^(#([0-9a-f]{3}|[0-9a-f]{6})|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(,\s*(0|1|0?\.\d+)\s*)?\))$`)
 )
@@ -70,6 +95,9 @@ func CanExportNotepad(meta *plugnmeet.RoomMetadata, userId string, isPresenter, 
 	if userId == "" || meta == nil || config.IsUserIdInternal(userId) {
 		return false
 	}
+	if !meta.GetRoomFeatures().GetSharedNotePadFeatures().GetIsAllow() {
+		return false
+	}
 	if insightsservice.IsOneOnOneAIAgentRoom(meta) {
 		return IsAgenticWorkspaceExportParticipant(meta, userId)
 	}
@@ -80,7 +108,11 @@ func CanExportNotepad(meta *plugnmeet.RoomMetadata, userId string, isPresenter, 
 // be turned into whiteboard pages instead of a chat file: the ordinary notepad
 // export gate of a normal room, where publicChat is true and the exporter is an
 // admin who is also the current presenter, while no AI agent owns the workspace.
-func CanHandoffNotepadToWhiteboard(exportAllowed, publicChat, agentControlsWorkspace bool) bool {
+// The room must also allow the whiteboard.
+func CanHandoffNotepadToWhiteboard(meta *plugnmeet.RoomMetadata, exportAllowed, publicChat, agentControlsWorkspace bool) bool {
+	if !meta.GetRoomFeatures().GetWhiteboardFeatures().GetIsAllow() {
+		return false
+	}
 	return exportAllowed && publicChat && !agentControlsWorkspace
 }
 
@@ -135,11 +167,26 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 		return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileTooLarge
 	}
 
+	// The slot is taken before the fragment is sanitized, because validating the
+	// embedded images decodes them completely. Holding it until the deferred
+	// release covers sanitization, validation, conversion, storage and hooks.
+	select {
+	case notepadExportSlots <- struct{}{}:
+		defer func() { <-notepadExportSlots }()
+	case <-ctx.Done():
+		log.Warnln("notepad export gave up waiting for a conversion slot")
+		return nil, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, config.ErrFileUnexpected
+	}
+
 	fragment, err := sanitizeNotepadHTML(getHtml)
 	if err != nil {
 		if errors.Is(err, errNotepadPayloadTooLarge) {
 			log.Warnln("notepad export embedded images exceed the budget")
 			return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileTooLarge
+		}
+		if errors.Is(err, errNotepadImageInvalid) {
+			log.Warnln("notepad export contains an invalid embedded image")
+			return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileInvalidRequest
 		}
 		log.WithError(err).Errorln("failed to sanitize notepad html")
 		return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileInvalidRequest
@@ -147,14 +194,6 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 	if fragment == "" {
 		log.Warnln("notepad export fragment is empty after sanitization")
 		return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileInvalidRequest
-	}
-
-	select {
-	case notepadExportSlots <- struct{}{}:
-		defer func() { <-notepadExportSlots }()
-	case <-ctx.Done():
-		log.Warnln("notepad export gave up waiting for a conversion slot")
-		return nil, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, config.ErrFileUnexpected
 	}
 
 	// Every conversion gets its own workspace and LibreOffice user profile, so
@@ -178,6 +217,15 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 	convertedPath, err := m.convertNotepadDocument(convertCtx, workDir, baseName, extension, sofficeVariant, buildNotepadDocument(fragment), log)
 	if err != nil {
 		log.WithError(err).Errorln("notepad export conversion failed")
+		return nil, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, config.ErrFileUnexpected
+	}
+
+	if err := checkNotepadExportOutputSize(convertedPath); err != nil {
+		if errors.Is(err, config.ErrFileTooLarge) {
+			log.WithField("maxBytes", notepadExportMaxOutputBytes).Warnln("notepad export output is too large")
+			return nil, plugnmeet.StatusCode_INVALID_PARAMETERS, config.ErrFileTooLarge
+		}
+		log.WithError(err).Errorln("failed to inspect the converted notepad file")
 		return nil, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, config.ErrFileUnexpected
 	}
 
@@ -257,8 +305,7 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 	}, plugnmeet.StatusCode_SUCCESS, nil
 }
 
-// convertNotepadDocument writes the document into workDir and converts it with
-// the soffice filter of the requested format.
+// convertNotepadDocument writes the document into workDir and converts it with the soffice filter of the requested format.
 func (m *FileModel) convertNotepadDocument(ctx context.Context, workDir, baseName, extension, variant, document string, log *logrus.Entry) (string, error) {
 	inputPath := filepath.Join(workDir, baseName+".html")
 	if err := os.WriteFile(inputPath, []byte(document), 0600); err != nil {
@@ -312,13 +359,38 @@ func notepadExportMimeType(extension string) string {
 }
 
 // notepadExportBaseName turns the client supplied name into a safe file name
-// without an extension; it never keeps a directory or a path segment.
+// without an extension; it never keeps a directory or a path segment. The name is
+// also bounded here, before any LibreOffice input or output name is formed, so the
+// unique stored name of an export stays inside the file name limit.
 func notepadExportBaseName(fileName string) string {
 	name := strings.TrimSpace(fileName)
 	if name != "" {
 		name = strings.TrimSuffix(name, filepath.Ext(name))
 	}
-	return helpers.MakeSafeFilename(name, true)
+	return truncateNotepadBaseName(helpers.MakeSafeFilename(name, true))
+}
+
+// truncateNotepadBaseName cuts a safe base name to notepadExportMaxBaseNameBytes on a UTF-8 rune
+// boundary. A cut that lands inside a rune drops the partial rune, trailing separators are trimmed
+// and an empty result falls back to a uuid, exactly like MakeSafeFilename does.
+func truncateNotepadBaseName(name string) string {
+	if len(name) <= notepadExportMaxBaseNameBytes {
+		return name
+	}
+
+	truncated := name[:notepadExportMaxBaseNameBytes]
+	for len(truncated) > 0 {
+		r, size := utf8.DecodeLastRuneInString(truncated)
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		truncated = truncated[:len(truncated)-1]
+	}
+
+	if truncated = strings.TrimRight(truncated, " .-"); truncated == "" {
+		return uuid.NewString()
+	}
+	return truncated
 }
 
 // notepadExportStoredName appends a short unique suffix to the on disk name of
@@ -401,8 +473,7 @@ func notepadChecklistState(node *html.Node) (checked, ok bool) {
 	return checked, ok
 }
 
-// sanitizeNotepadHTML reduces a client fragment to default notepad markup and
-// enforces the embedded image budget.
+// sanitizeNotepadHTML reduces a client fragment to default notepad markup and validates the embedded images.
 func sanitizeNotepadHTML(fragment string) (string, error) {
 	sanitized := strings.TrimSpace(notepadSanitizePolicy().Sanitize(notepadChecklistMarkers(fragment)))
 	if sanitized == "" {
@@ -414,22 +485,80 @@ func sanitizeNotepadHTML(fragment string) (string, error) {
 	return sanitized, nil
 }
 
-// checkNotepadImageBudget bounds the number and decoded size of embedded images.
+type notepadEmbeddedImage struct {
+	subtype string
+	data    []byte
+}
+
+// checkNotepadImageBudget bounds the number, decoded size and pixel dimensions
+// of embedded images. Every image is checked from its header before any image is
+// fully decoded, so a cheap total budget violation fails before the expensive
+// decode work starts.
 func checkNotepadImageBudget(sanitized string) error {
 	matches := notepadDataImagePattern.FindAllStringSubmatch(sanitized, notepadExportMaxImageCount+1)
 	if len(matches) > notepadExportMaxImageCount {
 		return errNotepadPayloadTooLarge
 	}
 
-	total := 0
+	images := make([]notepadEmbeddedImage, 0, len(matches))
+	totalBytes := 0
 	for _, match := range matches {
-		if len(match) > 1 {
-			// base64 payload: 4 characters decode to 3 bytes
-			total += len(match[1]) * 3 / 4
+		data, err := base64.StdEncoding.DecodeString(match[2])
+		if err != nil {
+			return fmt.Errorf("%w: invalid base64 payload", errNotepadImageInvalid)
 		}
-		if total > notepadExportMaxImageBytes {
+		if len(data) > notepadExportMaxImageBytes-totalBytes {
 			return errNotepadPayloadTooLarge
 		}
+		totalBytes += len(data)
+		images = append(images, notepadEmbeddedImage{subtype: match[1], data: data})
+	}
+
+	var totalPixels uint64
+	for i, img := range images {
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(img.data))
+		if err != nil {
+			return fmt.Errorf("%w: image %d cannot be read", errNotepadImageInvalid, i)
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 {
+			return fmt.Errorf("%w: image %d has invalid dimensions", errNotepadImageInvalid, i)
+		}
+		if format != img.subtype {
+			return fmt.Errorf("%w: image %d declares %s but is %s", errNotepadImageInvalid, i, img.subtype, format)
+		}
+
+		width, height := uint64(cfg.Width), uint64(cfg.Height)
+		if width > notepadExportMaxImagePixels/height {
+			return errNotepadPayloadTooLarge
+		}
+		pixels := width * height
+		if totalPixels > notepadExportMaxTotalImagePixels-pixels {
+			return errNotepadPayloadTooLarge
+		}
+		totalPixels += pixels
+	}
+
+	for i, img := range images {
+		_, format, err := image.Decode(bytes.NewReader(img.data))
+		if err != nil {
+			return fmt.Errorf("%w: image %d is malformed", errNotepadImageInvalid, i)
+		}
+		if format != img.subtype {
+			return fmt.Errorf("%w: image %d declares %s but is %s", errNotepadImageInvalid, i, img.subtype, format)
+		}
+	}
+
+	return nil
+}
+
+// checkNotepadExportOutputSize rejects a converted file above the storage cap.
+func checkNotepadExportOutputSize(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Size() > notepadExportMaxOutputBytes {
+		return config.ErrFileTooLarge
 	}
 	return nil
 }

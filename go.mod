@@ -28,6 +28,7 @@ require (
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cast v1.10.0
 	go.uber.org/fx v1.24.0
+	golang.org/x/image v0.48.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	google.golang.org/protobuf v1.36.12

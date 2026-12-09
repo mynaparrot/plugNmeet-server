@@ -1,22 +1,31 @@
 package models
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"image"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/sirupsen/logrus"
 )
 
-const testNotepadImage = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AAAwAB/wEB6g2RAAAAAElFTkSuQmCC"
+const testNotepadImage = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAEUlEQVR4nAAEAPv/Av8AAAMAAwkBAvk/Y+MAAAAASUVORK5CYII="
 
 // The fragment comes from the client, so the sanitizer decides what may reach
 // the converter at all.
@@ -150,25 +159,168 @@ func TestSanitizeNotepadHTML(t *testing.T) {
 	}
 }
 
-// The converter must not be handed an unbounded amount of embedded image data.
-func TestCheckNotepadImageBudget(t *testing.T) {
-	image := func(n int) string {
-		return fmt.Sprintf(`<img src="%s">`, testNotepadImage)
-	}
-	fragment := func(count int) string {
-		return strings.Repeat(image(count), count)
-	}
+const testNotepadWebPBase64 = "UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ/Y/+ByKi/wEA"
 
-	if err := checkNotepadImageBudget(fragment(notepadExportMaxImageCount)); err != nil {
+func notepadImageFragment(subtype string, data []byte) string {
+	return fmt.Sprintf(`<img src="data:image/%s;base64,%s">`, subtype, base64.StdEncoding.EncodeToString(data))
+}
+
+func encodedNotepadImage(t *testing.T, format string, width, height int) []byte {
+	t.Helper()
+
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	var buf bytes.Buffer
+	var err error
+	switch format {
+	case "png":
+		err = png.Encode(&buf, img)
+	case "jpeg":
+		err = jpeg.Encode(&buf, img, nil)
+	case "gif":
+		err = gif.Encode(&buf, img, nil)
+	default:
+		t.Fatalf("unsupported test image format %q", format)
+	}
+	if err != nil {
+		t.Fatalf("failed to encode %s test image: %v", format, err)
+	}
+	return buf.Bytes()
+}
+
+// pngIHDR is a PNG without pixel data: enough for DecodeConfig, never for Decode.
+func pngIHDR(width, height uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:], width)
+	binary.BigEndian.PutUint32(ihdr[4:], height)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 6 // RGBA
+
+	_ = binary.Write(&buf, binary.BigEndian, uint32(len(ihdr)))
+	buf.WriteString("IHDR")
+	buf.Write(ihdr)
+	_ = binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(append([]byte("IHDR"), ihdr...)))
+	return buf.Bytes()
+}
+
+// The converter must not be handed an unbounded amount of embedded image data.
+func TestCheckNotepadImageBudgetBoundaries(t *testing.T) {
+	pngFragment := notepadImageFragment("png", encodedNotepadImage(t, "png", 2, 2))
+
+	if err := checkNotepadImageBudget(strings.Repeat(pngFragment, notepadExportMaxImageCount)); err != nil {
 		t.Errorf("checkNotepadImageBudget() at the image count limit = %v, want nil", err)
 	}
-	if err := checkNotepadImageBudget(fragment(notepadExportMaxImageCount + 1)); !errors.Is(err, errNotepadPayloadTooLarge) {
+	if err := checkNotepadImageBudget(strings.Repeat(pngFragment, notepadExportMaxImageCount+1)); !errors.Is(err, errNotepadPayloadTooLarge) {
 		t.Errorf("checkNotepadImageBudget() above the image count limit = %v, want errNotepadPayloadTooLarge", err)
 	}
 
-	oversized := fmt.Sprintf(`<img src="data:image/png;base64,%s">`, strings.Repeat("A", notepadExportMaxImageBytes*4/3+16))
+	oversizedPayload := ((notepadExportMaxImageBytes*4/3+16)/4 + 1) * 4
+	oversized := fmt.Sprintf(`<img src="data:image/png;base64,%s">`, strings.Repeat("A", oversizedPayload))
 	if err := checkNotepadImageBudget(oversized); !errors.Is(err, errNotepadPayloadTooLarge) {
 		t.Errorf("checkNotepadImageBudget() above the size limit = %v, want errNotepadPayloadTooLarge", err)
+	}
+}
+
+func TestCheckNotepadImageBudgetAcceptsSupportedFormats(t *testing.T) {
+	tests := []struct {
+		subtype string
+		data    []byte
+	}{
+		{subtype: "png", data: encodedNotepadImage(t, "png", 2, 3)},
+		{subtype: "jpeg", data: encodedNotepadImage(t, "jpeg", 2, 3)},
+		{subtype: "gif", data: encodedNotepadImage(t, "gif", 2, 3)},
+		{subtype: "webp", data: mustDecodeNotepadBase64(t, testNotepadWebPBase64)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.subtype, func(t *testing.T) {
+			if err := checkNotepadImageBudget(notepadImageFragment(tt.subtype, tt.data)); err != nil {
+				t.Errorf("checkNotepadImageBudget() for a valid %s image = %v, want nil", tt.subtype, err)
+			}
+		})
+	}
+}
+
+func mustDecodeNotepadBase64(t *testing.T, payload string) []byte {
+	t.Helper()
+	data, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		t.Fatalf("failed to decode test base64: %v", err)
+	}
+	return data
+}
+
+func TestCheckNotepadImageBudgetRejectsInvalidImages(t *testing.T) {
+	pngData := encodedNotepadImage(t, "png", 2, 2)
+
+	tests := []struct {
+		name     string
+		fragment string
+		wantErr  error
+	}{
+		{
+			name:     "declared subtype does not match the data",
+			fragment: notepadImageFragment("jpeg", pngData),
+			wantErr:  errNotepadImageInvalid,
+		},
+		{
+			name:     "malformed base64",
+			fragment: `<img src="data:image/png;base64,A">`,
+			wantErr:  errNotepadImageInvalid,
+		},
+		{
+			name:     "truncated after a valid header",
+			fragment: notepadImageFragment("png", pngIHDR(10, 10)),
+			wantErr:  errNotepadImageInvalid,
+		},
+		{
+			name:     "zero dimension",
+			fragment: notepadImageFragment("png", pngIHDR(0, 10)),
+			wantErr:  errNotepadImageInvalid,
+		},
+		{
+			name:     "per image pixel limit",
+			fragment: notepadImageFragment("png", pngIHDR(5001, 5000)),
+			wantErr:  errNotepadPayloadTooLarge,
+		},
+		{
+			name:     "total pixel limit is rejected before any full decode",
+			fragment: strings.Repeat(notepadImageFragment("png", pngIHDR(4000, 4000)), 4),
+			wantErr:  errNotepadPayloadTooLarge,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := checkNotepadImageBudget(tt.fragment); !errors.Is(err, tt.wantErr) {
+				t.Errorf("checkNotepadImageBudget() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckNotepadExportOutputSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "notepad.pdf")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	if err := f.Truncate(notepadExportMaxOutputBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNotepadExportOutputSize(path); err != nil {
+		t.Errorf("checkNotepadExportOutputSize() at the output limit = %v, want nil", err)
+	}
+
+	if err := f.Truncate(notepadExportMaxOutputBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkNotepadExportOutputSize(path); !errors.Is(err, config.ErrFileTooLarge) {
+		t.Errorf("checkNotepadExportOutputSize() above the output limit = %v, want config.ErrFileTooLarge", err)
 	}
 }
 
@@ -201,6 +353,65 @@ func TestNotepadExportBaseName(t *testing.T) {
 				t.Errorf("notepadExportBaseName(%q) = %q, want %q", tt.fileName, got, tt.want)
 			}
 		})
+	}
+}
+
+// A long client supplied name must not reach LibreOffice or the filesystem in a
+// length that breaks the derived names. The cap applies to the base name only and
+// keeps the string valid UTF-8.
+func TestNotepadExportBaseNameLengthCap(t *testing.T) {
+	tests := []struct {
+		name     string
+		fileName string
+	}{
+		{name: "long ascii name", fileName: strings.Repeat("a", 500)},
+		{name: "long multibyte name", fileName: strings.Repeat("界", 200)},
+		{name: "long accented name", fileName: strings.Repeat("é", 250)},
+		{name: "cap splits a rune", fileName: strings.Repeat("a", notepadExportMaxBaseNameBytes-1) + strings.Repeat("界", 50)},
+		{name: "cap leaves a trailing hyphen", fileName: strings.Repeat("a", notepadExportMaxBaseNameBytes-1) + "-" + strings.Repeat("b", 10)},
+		{name: "name at the cap is kept", fileName: strings.Repeat("a", notepadExportMaxBaseNameBytes)},
+	}
+
+	dir := t.TempDir()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := notepadExportBaseName(tt.fileName)
+			if got == "" {
+				t.Fatal("notepadExportBaseName() = empty, want a usable base name")
+			}
+			if len(got) > notepadExportMaxBaseNameBytes {
+				t.Errorf("base name is %d bytes, want at most %d", len(got), notepadExportMaxBaseNameBytes)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("base name %q is not valid UTF-8", got)
+			}
+			if strings.HasSuffix(got, "-") || strings.HasSuffix(got, " ") || strings.HasSuffix(got, ".") {
+				t.Errorf("base name %q ends with a separator", got)
+			}
+
+			for _, extension := range []string{"pdf", "docx"} {
+				stored := notepadExportStoredName(got, extension)
+				if len(stored) > 255 {
+					t.Errorf("stored %s name is %d bytes, want at most 255", extension, len(stored))
+				}
+				// The real filesystem is the final judge of the length.
+				path := filepath.Join(dir, stored)
+				f, err := os.Create(path)
+				if err != nil {
+					t.Fatalf("creating the stored %s name failed: %v", extension, err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatalf("closing the stored %s name failed: %v", extension, err)
+				}
+				if info, err := os.Stat(path); err != nil || info.Name() != stored {
+					t.Fatalf("the stored %s name did not survive the filesystem: %v", extension, err)
+				}
+			}
+		})
+	}
+
+	if got := notepadExportBaseName(strings.Repeat("a", notepadExportMaxBaseNameBytes)); len(got) != notepadExportMaxBaseNameBytes {
+		t.Errorf("a name at the cap is %d bytes, want %d", len(got), notepadExportMaxBaseNameBytes)
 	}
 }
 
@@ -321,6 +532,30 @@ func TestExportNotepadRejectsInvalidRequests(t *testing.T) {
 			userId:  "user-1",
 			wantErr: config.ErrFileTooLarge,
 		},
+		{
+			name:    "malformed embedded image",
+			req:     &plugnmeet.NotepadExportReq{Format: pdf, Html: `<img src="data:image/png;base64,A">`},
+			roomId:  "room-1",
+			roomSid: "room-sid-1",
+			userId:  "user-1",
+			wantErr: config.ErrFileInvalidRequest,
+		},
+		{
+			name:    "embedded image subtype mismatch",
+			req:     &plugnmeet.NotepadExportReq{Format: pdf, Html: notepadImageFragment("jpeg", encodedNotepadImage(t, "png", 2, 2))},
+			roomId:  "room-1",
+			roomSid: "room-sid-1",
+			userId:  "user-1",
+			wantErr: config.ErrFileInvalidRequest,
+		},
+		{
+			name:    "embedded image above the pixel budget",
+			req:     &plugnmeet.NotepadExportReq{Format: pdf, Html: notepadImageFragment("png", pngIHDR(5001, 5000))},
+			roomId:  "room-1",
+			roomSid: "room-sid-1",
+			userId:  "user-1",
+			wantErr: config.ErrFileTooLarge,
+		},
 	}
 
 	for _, tt := range tests {
@@ -345,7 +580,8 @@ func TestCanExportNotepad(t *testing.T) {
 	normalRoom := func() *plugnmeet.RoomMetadata {
 		return &plugnmeet.RoomMetadata{
 			RoomFeatures: &plugnmeet.RoomCreateFeatures{
-				InsightsFeatures: &plugnmeet.InsightsFeatures{},
+				SharedNotePadFeatures: &plugnmeet.SharedNotePadFeatures{IsAllow: true},
+				InsightsFeatures:      &plugnmeet.InsightsFeatures{},
 			},
 		}
 	}
@@ -353,6 +589,7 @@ func TestCanExportNotepad(t *testing.T) {
 		return &plugnmeet.RoomMetadata{
 			IsBreakoutRoom: true,
 			RoomFeatures: &plugnmeet.RoomCreateFeatures{
+				SharedNotePadFeatures: &plugnmeet.SharedNotePadFeatures{IsAllow: true},
 				InsightsFeatures: &plugnmeet.InsightsFeatures{
 					AiAgentFeatures: &plugnmeet.InsightsAIAgentFeatures{
 						IsAllow:     true,
@@ -412,6 +649,33 @@ func TestCanExportNotepad(t *testing.T) {
 			isAdmin:     true,
 		},
 		{
+			name:        "missing room features",
+			meta:        &plugnmeet.RoomMetadata{},
+			userId:      "admin-1",
+			isPresenter: true,
+			isAdmin:     true,
+		},
+		{
+			name: "missing shared notepad feature",
+			meta: &plugnmeet.RoomMetadata{
+				RoomFeatures: &plugnmeet.RoomCreateFeatures{},
+			},
+			userId:      "admin-1",
+			isPresenter: true,
+			isAdmin:     true,
+		},
+		{
+			name: "shared notepad disabled",
+			meta: &plugnmeet.RoomMetadata{
+				RoomFeatures: &plugnmeet.RoomCreateFeatures{
+					SharedNotePadFeatures: &plugnmeet.SharedNotePadFeatures{IsAllow: false},
+				},
+			},
+			userId:      "admin-1",
+			isPresenter: true,
+			isAdmin:     true,
+		},
+		{
 			name:        "internal identity never qualifies",
 			meta:        normalRoom(),
 			userId:      "pnm_agent-ai_agent-1",
@@ -458,23 +722,46 @@ func TestCanExportNotepad(t *testing.T) {
 // The handoff is stricter than an export: it needs the export gate of a normal
 // room, so an agent session room and a workspace the AI agent controls both lose.
 func TestCanHandoffNotepadToWhiteboard(t *testing.T) {
+	meta := func(whiteboard bool) *plugnmeet.RoomMetadata {
+		return &plugnmeet.RoomMetadata{
+			RoomFeatures: &plugnmeet.RoomCreateFeatures{
+				SharedNotePadFeatures: &plugnmeet.SharedNotePadFeatures{IsAllow: true},
+				WhiteboardFeatures:    &plugnmeet.WhiteboardFeatures{IsAllow: whiteboard},
+			},
+		}
+	}
+
 	tests := []struct {
 		name                   string
+		meta                   *plugnmeet.RoomMetadata
 		exportAllowed          bool
 		publicChat             bool
 		agentControlsWorkspace bool
 		want                   bool
 	}{
-		{name: "admin presenter of a normal room", exportAllowed: true, publicChat: true, want: true},
-		{name: "admin only", publicChat: true},
-		{name: "presenter only", publicChat: true},
-		{name: "1-on-1 agent session room", exportAllowed: true},
-		{name: "normal room under agent control", exportAllowed: true, publicChat: true, agentControlsWorkspace: true},
+		{name: "admin presenter of a normal room", meta: meta(true), exportAllowed: true, publicChat: true, want: true},
+		{name: "whiteboard disabled", meta: meta(false), exportAllowed: true, publicChat: true},
+		{
+			name: "whiteboard feature missing",
+			meta: &plugnmeet.RoomMetadata{
+				RoomFeatures: &plugnmeet.RoomCreateFeatures{
+					SharedNotePadFeatures: &plugnmeet.SharedNotePadFeatures{IsAllow: true},
+				},
+			},
+			exportAllowed: true,
+			publicChat:    true,
+		},
+		{name: "room features missing", meta: &plugnmeet.RoomMetadata{}, exportAllowed: true, publicChat: true},
+		{name: "metadata missing", exportAllowed: true, publicChat: true},
+		{name: "admin only", meta: meta(true), publicChat: true},
+		{name: "presenter only", meta: meta(true), publicChat: true},
+		{name: "1-on-1 agent session room", meta: meta(true), exportAllowed: true},
+		{name: "normal room under agent control", meta: meta(true), exportAllowed: true, publicChat: true, agentControlsWorkspace: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := CanHandoffNotepadToWhiteboard(tt.exportAllowed, tt.publicChat, tt.agentControlsWorkspace)
+			got := CanHandoffNotepadToWhiteboard(tt.meta, tt.exportAllowed, tt.publicChat, tt.agentControlsWorkspace)
 			if got != tt.want {
 				t.Errorf("CanHandoffNotepadToWhiteboard() = %v, want %v", got, tt.want)
 			}

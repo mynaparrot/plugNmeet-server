@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	"github.com/sirupsen/logrus"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -105,9 +107,31 @@ func TestUploadWhiteboardFileCallerMessages(t *testing.T) {
 // public chat.
 func TestCanExportNotepadNeedsAUser(t *testing.T) {
 	fc := &FileController{}
-	allowed, publicChat := fc.canExportNotepad("room-1", "")
-	if allowed || publicChat {
-		t.Errorf("canExportNotepad() = (%v, %v), want (false, false)", allowed, publicChat)
+	allowed, publicChat, roomMeta := fc.canExportNotepad("room-1", "")
+	if allowed || publicChat || roomMeta != nil {
+		t.Errorf("canExportNotepad() = (%v, %v, %v), want (false, false, nil)", allowed, publicChat, roomMeta)
+	}
+}
+
+// TestWhiteboardConversionErrorResponseMapsFileTooLarge guards the convert
+// endpoint contract: a file above the conversion limit is a client error, not an
+// internal server failure.
+func TestWhiteboardConversionErrorResponseMapsFileTooLarge(t *testing.T) {
+	fc := &FileController{}
+	handler := func(c fiber.Ctx) error {
+		return fc.whiteboardConversionErrorResponse(c, config.ErrFileTooLarge, logrus.New().WithField("test", "file-too-large"))
+	}
+
+	body := postCallerTestApp(t, handler, false, "")
+	res := new(plugnmeet.CommonResponse)
+	if err := protojson.Unmarshal([]byte(body), res); err != nil {
+		t.Fatalf("failed to decode CommonResponse: %v", err)
+	}
+	if res.GetStatusCode() != plugnmeet.StatusCode_INVALID_PARAMETERS {
+		t.Errorf("status code = %v, want %v", res.GetStatusCode(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
+	if res.GetMsg() != config.ErrFileTooLarge.Error() {
+		t.Errorf("msg = %q, want %q", res.GetMsg(), config.ErrFileTooLarge.Error())
 	}
 }
 

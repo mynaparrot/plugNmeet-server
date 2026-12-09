@@ -258,6 +258,10 @@ func (fc *FileController) whiteboardConversionErrorResponse(c fiber.Ctx, err err
 		log.WithError(err).Warnln("whiteboard file type is not allowed")
 		return sendCommonErrorJsonResponse(c, config.ErrFileTypeNotAllowed.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
+	if errors.Is(err, config.ErrFileTooLarge) {
+		log.WithError(err).Warnln("whiteboard file exceeds the conversion limit")
+		return sendCommonErrorJsonResponse(c, config.ErrFileTooLarge.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
 	log.WithError(err).Errorln("whiteboard file conversion failed")
 	return sendCommonErrorJsonResponse(c, config.ErrFileUnexpected.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 }
@@ -342,23 +346,23 @@ func (fc *FileController) HandleWhiteboardPdfExportMerge(c fiber.Ctx) error {
 // canExportNotepad reports whether userId may export the shared notepad: an admin who is also the current presenter of
 // a normal room, or the human participant of a 1-on-1 AI agent session room. It also reports whether the export belongs
 // in the room wide public chat, which is only true for a normal room; an agent session room delivers the file to
-// its participant directly.
-func (fc *FileController) canExportNotepad(roomId, userId string) (allowed, publicChat bool) {
+// its participant directly. The loaded metadata is returned so callers need not read NATS twice.
+func (fc *FileController) canExportNotepad(roomId, userId string) (allowed, publicChat bool, roomMeta *plugnmeet.RoomMetadata) {
 	if userId == "" {
-		return false, false
+		return false, false, nil
 	}
 	roomMeta, err := fc.NatsService.GetRoomMetadataStruct(roomId)
 	if err != nil || roomMeta == nil {
-		return false, false
+		return false, false, nil
 	}
 	isAdmin := false
 	if userInfo, err := fc.NatsService.GetUserInfo(roomId, userId); err == nil {
 		isAdmin = userInfo.GetIsAdmin()
 	}
 	if !models.CanExportNotepad(roomMeta, userId, fc.NatsService.IsUserPresenter(roomId, userId), isAdmin) {
-		return false, false
+		return false, false, roomMeta
 	}
-	return true, !insightsservice.IsOneOnOneAIAgentRoom(roomMeta)
+	return true, !insightsservice.IsOneOnOneAIAgentRoom(roomMeta), roomMeta
 }
 
 // HandleNotepadExport converts the shared notepad HTML fragment of a client
@@ -379,7 +383,7 @@ func (fc *FileController) HandleNotepadExport(c fiber.Ctx) error {
 		return utils.SendCommonErrorProtobufResponse(c, acState.GetMsg(), acState.GetStatusCode())
 	}
 
-	allowed, publicChat := fc.canExportNotepad(roomId, requestedUserId)
+	allowed, publicChat, _ := fc.canExportNotepad(roomId, requestedUserId)
 	if !allowed {
 		return utils.SendCommonErrorProtobufResponse(c, config.ErrFileNotepadExportNotAllowed.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
 	}
@@ -416,8 +420,8 @@ func (fc *FileController) HandleNotepadExportToWhiteboard(c fiber.Ctx) error {
 		return sendCommonErrorJsonResponse(c, acState.GetMsg(), acState.GetStatusCode())
 	}
 
-	allowed, publicChat := fc.canExportNotepad(roomId, requestedUserId)
-	if !models.CanHandoffNotepadToWhiteboard(allowed, publicChat, fc.RoomModel.IsAgentControllingWorkspace(roomId)) {
+	allowed, publicChat, roomMeta := fc.canExportNotepad(roomId, requestedUserId)
+	if !models.CanHandoffNotepadToWhiteboard(roomMeta, allowed, publicChat, fc.RoomModel.IsAgentControllingWorkspaceWithMetadata(roomId, roomMeta)) {
 		return sendCommonErrorJsonResponse(c, config.ErrFileNotepadExportNotAllowed.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
 	}
 

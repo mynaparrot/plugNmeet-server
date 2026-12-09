@@ -68,6 +68,15 @@ func (m *RoomModel) IsAgentControllingWorkspace(roomId string) bool {
 	if err != nil || roomMeta == nil {
 		return false
 	}
+	return m.IsAgentControllingWorkspaceWithMetadata(roomId, roomMeta)
+}
+
+// IsAgentControllingWorkspaceWithMetadata is IsAgentControllingWorkspace for a
+// caller that already loaded the room metadata.
+func (m *RoomModel) IsAgentControllingWorkspaceWithMetadata(roomId string, roomMeta *plugnmeet.RoomMetadata) bool {
+	if roomMeta == nil {
+		return false
+	}
 	return m.aiAgentControlsWorkspace(roomId, roomMeta)
 }
 
