@@ -17,11 +17,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
+	natsservice "github.com/mynaparrot/plugnmeet-server/pkg/services/nats"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/sirupsen/logrus"
 )
 
@@ -560,7 +564,7 @@ func TestExportNotepadRejectsInvalidRequests(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res, statusCode, err := m.ExportNotepad(context.Background(), tt.req, tt.roomId, tt.roomSid, tt.userId, true)
+			res, statusCode, err := m.ExportNotepad(context.Background(), tt.req, tt.roomId, tt.roomSid, tt.userId, nil)
 			if res != nil {
 				t.Fatalf("ExportNotepad() result = %v, want nil", res)
 			}
@@ -569,6 +573,202 @@ func TestExportNotepadRejectsInvalidRequests(t *testing.T) {
 			}
 			if statusCode != plugnmeet.StatusCode_INVALID_PARAMETERS {
 				t.Errorf("ExportNotepad() status code = %v, want %v", statusCode, plugnmeet.StatusCode_INVALID_PARAMETERS)
+			}
+		})
+	}
+}
+
+// notepadNatsRecorder is the jetstream seam of the notepad export tests: it
+// records the subjects an export publishes to and the room file keys it stores,
+// so a test can prove where the chat message of an export went.
+type notepadNatsRecorder struct {
+	jetstream.JetStream
+	mu        sync.Mutex
+	subjects  []string
+	roomFiles []string
+}
+
+func (r *notepadNatsRecorder) KeyValue(context.Context, string) (jetstream.KeyValue, error) {
+	return notepadRoomFileStore{recorder: r}, nil
+}
+
+func (r *notepadNatsRecorder) CreateOrUpdateKeyValue(context.Context, jetstream.KeyValueConfig) (jetstream.KeyValue, error) {
+	return notepadRoomFileStore{recorder: r}, nil
+}
+
+func (r *notepadNatsRecorder) Publish(_ context.Context, subject string, _ []byte, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.subjects = append(r.subjects, subject)
+
+	return &jetstream.PubAck{}, nil
+}
+
+func (r *notepadNatsRecorder) publishedSubjects() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.subjects...)
+}
+
+func (r *notepadNatsRecorder) storedRoomFiles() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.roomFiles...)
+}
+
+// notepadRoomFileStore keeps the keys an export registers as room file entries.
+type notepadRoomFileStore struct {
+	jetstream.KeyValue
+	recorder *notepadNatsRecorder
+}
+
+func (s notepadRoomFileStore) Put(_ context.Context, key string, _ []byte) (uint64, error) {
+	s.recorder.mu.Lock()
+	defer s.recorder.mu.Unlock()
+	s.recorder.roomFiles = append(s.recorder.roomFiles, key)
+
+	return 1, nil
+}
+
+func newNotepadRecorderNatsService(t *testing.T) (*natsservice.NatsService, *notepadNatsRecorder) {
+	t.Helper()
+
+	recorder := &notepadNatsRecorder{}
+	ttl := 2 * time.Hour
+	natsService := natsservice.New(natsservice.Args{
+		Ctx: memoryJetStreamContext(t),
+		App: &config.AppConfig{NatsInfo: config.NatsInfo{
+			DefaultTTL:     &ttl,
+			RoomStreamName: "pnm-room-stream",
+			Subjects: config.NatsSubjects{
+				SystemPublic:  "pnm.system",
+				SystemPrivate: "pnm.system.private",
+			},
+		}},
+		Js:     recorder,
+		Logger: logrus.New(),
+	})
+
+	return natsService, recorder
+}
+
+// A normal room announces an exported notepad room wide, a 1-on-1 AI agent session
+// room only to the participant that requested it, and both register the file,
+// while a conversion intermediate neither publishes nor registers.
+func TestPublishNotepadExport(t *testing.T) {
+	const (
+		publicSubject  = "pnm.system.room-1.system"
+		privateSubject = "pnm.system.private.room-1.user-1.system"
+	)
+	agentUserId := "user-1"
+
+	tests := []struct {
+		name         string
+		publish      bool
+		recipient    *string
+		wantSubjects []string
+		wantRoomFile bool
+	}{
+		{
+			name:         "normal room publishes room wide",
+			publish:      true,
+			wantSubjects: []string{publicSubject},
+			wantRoomFile: true,
+		},
+		{
+			name:         "agent session room targets the requesting user",
+			publish:      true,
+			recipient:    &agentUserId,
+			wantSubjects: []string{privateSubject},
+			wantRoomFile: true,
+		},
+		{
+			name:         "unpublished conversion",
+			wantSubjects: nil,
+			wantRoomFile: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			natsService, recorder := newNotepadRecorderNatsService(t)
+			m := &FileModel{natsService: natsService, logger: logrus.New().WithField("model", "file")}
+			meta := &plugnmeet.RoomUploadedFileMetadata{
+				FileType: plugnmeet.RoomUploadedFileType_CHAT_FILE,
+				FileId:   "file-1",
+				FileName: "notes.pdf",
+				FilePath: "room-sid-1/notes.pdf",
+				MimeType: "application/pdf",
+			}
+
+			m.publishNotepadExport("room-1", meta, tt.publish, tt.recipient, m.logger)
+
+			if got := recorder.publishedSubjects(); strings.Join(got, ",") != strings.Join(tt.wantSubjects, ",") {
+				t.Errorf("published subjects = %v, want %v", got, tt.wantSubjects)
+			}
+			roomFileKeys := recorder.storedRoomFiles()
+			if (len(roomFileKeys) > 0) != tt.wantRoomFile {
+				t.Fatalf("stored room files = %v, want a registration: %v", roomFileKeys, tt.wantRoomFile)
+			}
+			if tt.wantRoomFile && roomFileKeys[0] != natsservice.FileKeyPrefix+meta.FileId {
+				t.Errorf("stored room file key = %q, want %q", roomFileKeys[0], natsservice.FileKeyPrefix+meta.FileId)
+			}
+		})
+	}
+}
+
+// The export entry point decides the publication: a normal room passes no
+// recipient, an agent session room passes its participant, and both keep the file
+// in the room files so the chat link resolves.
+func TestExportNotepadPublishesToItsRecipient(t *testing.T) {
+	if _, err := exec.LookPath("soffice"); err != nil {
+		t.Skipf("soffice is required to export the notepad")
+	}
+
+	const publicSubject = "pnm.system.room-1.system"
+	agentUserId := "user-1"
+
+	tests := []struct {
+		name         string
+		recipient    *string
+		wantSubjects []string
+	}{
+		{name: "normal room publishes room wide", wantSubjects: []string{publicSubject}},
+		{
+			name:         "agent session room targets the requesting user",
+			recipient:    &agentUserId,
+			wantSubjects: []string{"pnm.system.private.room-1.user-1.system"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			natsService, recorder := newNotepadRecorderNatsService(t)
+			m := &FileModel{
+				app:         &config.AppConfig{UploadFileSettings: config.UploadFileSettings{Path: t.TempDir()}},
+				natsService: natsService,
+				logger:      logrus.New().WithField("model", "file"),
+			}
+			req := &plugnmeet.NotepadExportReq{
+				Format:   plugnmeet.NotepadExportFormat_NOTEPAD_EXPORT_FORMAT_PDF,
+				Html:     `<h1>Agenda</h1><p>one</p>`,
+				FileName: "notes",
+			}
+
+			res, statusCode, err := m.ExportNotepad(context.Background(), req, "room-1", "room-sid-1", "user-1", tt.recipient)
+			if err != nil {
+				t.Fatalf("ExportNotepad() error = %v, status code = %v", err, statusCode)
+			}
+			if !res.GetStatus() {
+				t.Fatalf("ExportNotepad() status = false, want true")
+			}
+
+			if got := recorder.publishedSubjects(); strings.Join(got, ",") != strings.Join(tt.wantSubjects, ",") {
+				t.Errorf("published subjects = %v, want %v", got, tt.wantSubjects)
+			}
+			roomFileKeys := recorder.storedRoomFiles()
+			if len(roomFileKeys) != 1 || roomFileKeys[0] != natsservice.FileKeyPrefix+res.GetFileId() {
+				t.Errorf("stored room files = %v, want %q", roomFileKeys, natsservice.FileKeyPrefix+res.GetFileId())
 			}
 		})
 	}
@@ -780,9 +980,11 @@ func TestExportNotepadForConversionFeedsWhiteboardPipeline(t *testing.T) {
 	}
 
 	uploadPath := t.TempDir()
+	natsService, recorder := newNotepadRecorderNatsService(t)
 	m := &FileModel{
-		app:    &config.AppConfig{UploadFileSettings: config.UploadFileSettings{Path: uploadPath}},
-		logger: logrus.New().WithField("model", "file"),
+		app:         &config.AppConfig{UploadFileSettings: config.UploadFileSettings{Path: uploadPath}},
+		natsService: natsService,
+		logger:      logrus.New().WithField("model", "file"),
 	}
 
 	req := &plugnmeet.NotepadExportReq{
@@ -806,6 +1008,12 @@ func TestExportNotepadForConversionFeedsWhiteboardPipeline(t *testing.T) {
 	pdfPath := filepath.Join(uploadPath, res.GetFilePath())
 	if _, err := os.Stat(pdfPath); err != nil {
 		t.Fatalf("the exported notepad pdf is not on the local upload path: %v", err)
+	}
+	if subjects := recorder.publishedSubjects(); len(subjects) > 0 {
+		t.Fatalf("the conversion published %v, want no chat message", subjects)
+	}
+	if keys := recorder.storedRoomFiles(); len(keys) > 0 {
+		t.Fatalf("the conversion registered %v, want no room file", keys)
 	}
 
 	log := m.logger

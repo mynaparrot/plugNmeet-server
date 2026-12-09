@@ -81,9 +81,8 @@ type conversionResult struct {
 type whiteboardConvertOptions struct {
 	useDownloadHook bool
 	maxPDFPages     int
-	// cleanupSourcePath is the absolute path of a local intermediate that this
-	// conversion owns and removes when it is done. Only the local handoff sets
-	// it; an ordinary conversion never deletes the file it converts.
+	// cleanupSourcePath is the absolute path of a local intermediate this conversion owns and removes;
+	// only the local handoff sets it.
 	cleanupSourcePath string
 }
 
@@ -100,24 +99,19 @@ func (m *FileModel) ConvertAndBroadcastWhiteboardFile(ctx context.Context, roomI
 	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, whiteboardConvertOptions{useDownloadHook: true})
 }
 
-// ConvertLocalAndBroadcastWhiteboardFile converts a file that only exists in the local
-// upload directory of the room, e.g. the intermediate PDF of a notepad export, which is
-// never handed to an upload hook. The download hook is skipped because the file was never
-// uploaded, so remote storage cannot serve it.
+// ConvertLocalAndBroadcastWhiteboardFile converts a file that only exists in the local upload directory of
+// the room, e.g. the intermediate PDF of a notepad export; the download hook is skipped because it was never uploaded.
 func (m *FileModel) ConvertLocalAndBroadcastWhiteboardFile(ctx context.Context, roomId, roomSid, filePath string, requestedUserId *string, lock *redisservice.Lock, log *logrus.Entry) (*ConvertWhiteboardFileRes, error) {
 	return m.convertAndBroadcastWhiteboardFile(ctx, roomId, roomSid, filePath, requestedUserId, lock, log, whiteboardConvertOptions{
 		useDownloadHook: false,
 		maxPDFPages:     notepadHandoffMaxPDFPages,
-		// The intermediate belongs to this conversion only, so its path is
-		// resolved before the conversion starts: the conversion then owns the
-		// cleanup even when it fails right after the wrapper returned.
+		// The intermediate belongs to this conversion only, so it is resolved up front.
 		cleanupSourcePath: m.localIntermediatePath(roomSid, filePath),
 	})
 }
 
-// localIntermediatePath resolves the absolute path of a local intermediate that
-// lives inside the upload directory of roomSid. It returns "" when the path is
-// not safe to delete, so a malformed path never causes a removal.
+// localIntermediatePath resolves the absolute path of a local intermediate inside the upload directory of
+// roomSid; it returns "" when the path is not safe to delete.
 func (m *FileModel) localIntermediatePath(roomSid, filePath string) string {
 	cleanPath, err := validateLocalRoomFilePath(roomSid, filePath)
 	if err != nil {
@@ -152,8 +146,7 @@ func (m *FileModel) convertAndBroadcastWhiteboardFile(ctx context.Context, roomI
 			defer lock.Unlock(context.Background())
 		}
 		res, err := m.runConversionWithCleanup(roomId, roomSid, filePath, requestedUserId, log, opts)
-		// The owned intermediate is already removed here, so the caller never
-		// observes a result while the source still exists.
+		// The owned intermediate is gone before the result is handed over.
 		resultChan <- conversionResult{res, err}
 	}()
 
@@ -171,9 +164,8 @@ func (m *FileModel) convertAndBroadcastWhiteboardFile(ctx context.Context, roomI
 	}
 }
 
-// runConversionWithCleanup runs one conversion and removes the local intermediate it owns before
-// returning, on every success and error path. Because the removal happens inside this function,
-// it finishes before the conversion result is handed to the caller.
+// runConversionWithCleanup removes the local intermediate the conversion owns before the result is
+// returned, on every success and error path.
 func (m *FileModel) runConversionWithCleanup(roomId, roomSid, filePath string, requestedUserId *string, log *logrus.Entry, opts whiteboardConvertOptions) (*ConvertWhiteboardFileRes, error) {
 	if opts.cleanupSourcePath != "" {
 		defer m.removeLocalIntermediate(opts.cleanupSourcePath, log)
@@ -181,8 +173,8 @@ func (m *FileModel) runConversionWithCleanup(roomId, roomSid, filePath string, r
 	return m.processAndBroadcastWhiteboardFile(roomId, roomSid, filePath, requestedUserId, log, opts)
 }
 
-// removeLocalIntermediate removes the source of a local conversion. A missing file is expected and
-// a failed removal is only logged, because the conversion result must not change.
+// removeLocalIntermediate removes the source of a local conversion; a missing file is expected and a
+// failed removal is only logged.
 func (m *FileModel) removeLocalIntermediate(path string, log *logrus.Entry) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.WithError(err).WithField("sourcePath", path).Warnln("failed to remove the intermediate whiteboard conversion source")
@@ -598,11 +590,8 @@ func (m *FileModel) convertToPDFIfNeeded(filePath, fileName, roomId string, mime
 	return filepath.Join(outputDir, newFile), nil
 }
 
-// newCommandContext puts the command into its own process group and cancels the whole group with
-// SIGKILL, so a converter which spawned helpers (soffice, mutool, shell wrappers) leaves nothing
-// behind when the context is done. The wait delay bounds how long the exec package waits for
-// inherited pipes after the cancellation, so a child that outlives the group cannot block the
-// conversion forever.
+// newCommandContext runs the command in its own process group and kills the whole group on cancellation,
+// including spawned helpers; the bounded wait delay keeps an inherited pipe from blocking the conversion.
 func newCommandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, arg...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

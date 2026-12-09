@@ -344,9 +344,8 @@ func (fc *FileController) HandleWhiteboardPdfExportMerge(c fiber.Ctx) error {
 }
 
 // canExportNotepad reports whether userId may export the shared notepad: an admin who is also the current presenter of
-// a normal room, or the human participant of a 1-on-1 AI agent session room. It also reports whether the export belongs
-// in the room wide public chat, which is only true for a normal room; an agent session room delivers the file to
-// its participant directly. The loaded metadata is returned so callers need not read NATS twice.
+// a normal room, or the human participant of a 1-on-1 AI agent session room, and whether the export belongs in the room
+// wide public chat, which is only true for a normal room. The loaded metadata is returned so callers need not read NATS twice.
 func (fc *FileController) canExportNotepad(roomId, userId string) (allowed, publicChat bool, roomMeta *plugnmeet.RoomMetadata) {
 	if userId == "" {
 		return false, false, nil
@@ -391,7 +390,14 @@ func (fc *FileController) HandleNotepadExport(c fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.Context(), models.NotepadExportTimeout)
 	defer cancel()
 
-	res, statusCode, err := fc.FileModel.ExportNotepad(ctx, req, roomId, roomSid, requestedUserId, publicChat)
+	// nil announces the file room wide; an agent session room targets its chat
+	// message to the participant that requested the export.
+	var chatRecipientUserId *string
+	if !publicChat {
+		chatRecipientUserId = &requestedUserId
+	}
+
+	res, statusCode, err := fc.FileModel.ExportNotepad(ctx, req, roomId, roomSid, requestedUserId, chatRecipientUserId)
 	if err != nil {
 		return utils.SendCommonErrorProtobufResponse(c, err.Error(), statusCode)
 	}

@@ -116,31 +116,24 @@ func CanHandoffNotepadToWhiteboard(meta *plugnmeet.RoomMetadata, exportAllowed, 
 	return exportAllowed && publicChat && !agentControlsWorkspace
 }
 
-// ExportNotepad sanitizes the notepad HTML fragment of a client and converts it
-// into a PDF or DOCX room file. With publicChat the file is registered as a room
-// file and announced in the public chat, which is what a normal room does; a
-// 1-on-1 AI agent session room passes false and only answers the requester, who
-// then downloads the file directly from the response.
-func (m *FileModel) ExportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, publicChat bool) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
-	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, publicChat, true)
+// ExportNotepad converts the notepad HTML fragment of a client into a PDF or DOCX room file, registers
+// it and announces it in the chat: a nil chatRecipientUserId reaches the whole room, a set one only that user.
+func (m *FileModel) ExportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, chatRecipientUserId *string) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
+	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, true, chatRecipientUserId, true)
 }
 
-// ExportNotepadForConversion renders the notepad of a client into a PDF that
-// stays on the local upload path: nothing is registered as a room file, put into
-// the public chat or uploaded by a storage hook, so the caller can convert the
-// very same file further while this request runs. A whiteboard page is always
-// rendered from a PDF, so the requested format is ignored.
+// ExportNotepadForConversion renders the notepad of a client into a PDF that stays on the local upload
+// path: it is not registered as a room file, announced in the chat or uploaded by a storage hook.
 func (m *FileModel) ExportNotepadForConversion(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
 	if req != nil {
 		req.Format = plugnmeet.NotepadExportFormat_NOTEPAD_EXPORT_FORMAT_PDF
 	}
-	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, false, false)
+	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, false, nil, false)
 }
 
-// exportNotepad renders the requested notepad format. runUploadHook keeps the
-// local copy only when the caller converts the file further itself, because the
-// upload hook moves the file to remote storage and drops the local one.
-func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, publicChat, runUploadHook bool) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
+// exportNotepad renders the requested notepad format. publish registers the file and announces it in the
+// chat; runUploadHook keeps the local copy for a caller that converts the file further itself.
+func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, publish bool, chatRecipientUserId *string, runUploadHook bool) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
 	log := m.logger.WithFields(logrus.Fields{
 		"roomId":  roomId,
 		"roomSid": roomSid,
@@ -278,15 +271,7 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 		MimeType:         mimeType,
 		UploadedByUserId: requestedUserId,
 	}
-	if publicChat {
-		if err := m.natsService.AddRoomFile(roomId, meta); err != nil {
-			log.WithError(err).Errorln("failed to store notepad export metadata in NATS")
-			// Don't return the error, as the file creation was successful.
-		}
-		if err := m.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_SYSTEM_CHAT_MSG, roomId, meta, nil); err != nil {
-			log.WithError(err).Errorln("failed to broadcast the notepad export chat message")
-		}
-	}
+	m.publishNotepadExport(roomId, meta, publish, chatRecipientUserId, log)
 
 	log.WithFields(logrus.Fields{
 		"fileName": fileName,
@@ -303,6 +288,21 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 		FileMimeType:  mimeType,
 		FileType:      plugnmeet.RoomUploadedFileType_CHAT_FILE,
 	}, plugnmeet.StatusCode_SUCCESS, nil
+}
+
+// publishNotepadExport registers an exported notepad as a room file and sends its chat message, room wide
+// with a nil chatRecipientUserId and to a single user otherwise; publish false keeps the file to the response.
+func (m *FileModel) publishNotepadExport(roomId string, meta *plugnmeet.RoomUploadedFileMetadata, publish bool, chatRecipientUserId *string, log *logrus.Entry) {
+	if !publish {
+		return
+	}
+	if err := m.natsService.AddRoomFile(roomId, meta); err != nil {
+		log.WithError(err).Errorln("failed to store notepad export metadata in NATS")
+		// Don't return the error, as the file creation was successful.
+	}
+	if err := m.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_SYSTEM_CHAT_MSG, roomId, meta, chatRecipientUserId); err != nil {
+		log.WithError(err).Errorln("failed to broadcast the notepad export chat message")
+	}
 }
 
 // convertNotepadDocument writes the document into workDir and converts it with the soffice filter of the requested format.
@@ -358,10 +358,8 @@ func notepadExportMimeType(extension string) string {
 	return "application/pdf"
 }
 
-// notepadExportBaseName turns the client supplied name into a safe file name
-// without an extension; it never keeps a directory or a path segment. The name is
-// also bounded here, before any LibreOffice input or output name is formed, so the
-// unique stored name of an export stays inside the file name limit.
+// notepadExportBaseName turns the client supplied name into a safe base name without an extension, bounded
+// before any LibreOffice name is formed, so no directory survives and the stored name stays within the limit.
 func notepadExportBaseName(fileName string) string {
 	name := strings.TrimSpace(fileName)
 	if name != "" {
@@ -370,9 +368,8 @@ func notepadExportBaseName(fileName string) string {
 	return truncateNotepadBaseName(helpers.MakeSafeFilename(name, true))
 }
 
-// truncateNotepadBaseName cuts a safe base name to notepadExportMaxBaseNameBytes on a UTF-8 rune
-// boundary. A cut that lands inside a rune drops the partial rune, trailing separators are trimmed
-// and an empty result falls back to a uuid, exactly like MakeSafeFilename does.
+// truncateNotepadBaseName cuts a safe base name to notepadExportMaxBaseNameBytes on a UTF-8 rune boundary;
+// an empty result falls back to a uuid.
 func truncateNotepadBaseName(name string) string {
 	if len(name) <= notepadExportMaxBaseNameBytes {
 		return name
@@ -393,17 +390,14 @@ func truncateNotepadBaseName(name string) string {
 	return truncated
 }
 
-// notepadExportStoredName appends a short unique suffix to the on disk name of
-// an export, so repeated exports of the same notepad never replace the file an
-// older public chat link points at.
+// notepadExportStoredName appends a short unique suffix to the on disk name of an export, so repeated
+// exports never replace the file an older public chat link points at.
 func notepadExportStoredName(baseName, extension string) string {
 	return baseName + "-" + uuid.NewString()[:8] + "." + extension
 }
 
-// notepadChecklistMarkers replaces the checklist inputs of BlockNote's
-// blocksToFullHTML() with printable markers, because the sanitizer drops every
-// form control. Only an input of type checkbox inside a list item is converted;
-// any other form markup is still removed by the sanitizer.
+// notepadChecklistMarkers replaces the checklist inputs of BlockNote's blocksToFullHTML() with printable
+// markers, because the sanitizer drops every form control.
 func notepadChecklistMarkers(fragment string) string {
 	c := &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
 	nodes, err := html.ParseFragment(strings.NewReader(fragment), c)
@@ -490,10 +484,8 @@ type notepadEmbeddedImage struct {
 	data    []byte
 }
 
-// checkNotepadImageBudget bounds the number, decoded size and pixel dimensions
-// of embedded images. Every image is checked from its header before any image is
-// fully decoded, so a cheap total budget violation fails before the expensive
-// decode work starts.
+// checkNotepadImageBudget bounds the number, decoded size and pixel dimensions of embedded images, each
+// checked from its header before any image is fully decoded.
 func checkNotepadImageBudget(sanitized string) error {
 	matches := notepadDataImagePattern.FindAllStringSubmatch(sanitized, notepadExportMaxImageCount+1)
 	if len(matches) > notepadExportMaxImageCount {
@@ -563,9 +555,8 @@ func checkNotepadExportOutputSize(path string) error {
 	return nil
 }
 
-// buildNotepadDocument wraps a sanitized fragment in a document owned by the
-// server, so the page layout and the notepad styles come from here only. The
-// A4 page setup survives the LibreOffice HTML import into both PDF and DOCX.
+// buildNotepadDocument wraps a sanitized fragment in a server owned document, so layout and styles come
+// from here only; the A4 page setup survives the LibreOffice HTML import into PDF and DOCX.
 func buildNotepadDocument(fragment string) string {
 	return notepadExportDocumentHead + fragment + notepadExportDocumentTail
 }
@@ -604,10 +595,8 @@ const notepadExportDocumentTail = `
 </html>
 `
 
-// notepadSanitizePolicy is the default notepad markup of BlockNote's
-// blocksToFullHTML(): block text, lists, tables, code, quotes, http(s) links and
-// pasted images. Everything else - scripts, iframes, forms, event handlers,
-// remote resources and arbitrary CSS - is dropped.
+// notepadSanitizePolicy is the default notepad markup of BlockNote's blocksToFullHTML(): block text, lists,
+// tables, code, quotes, http(s) links and pasted images; everything else is dropped.
 func notepadSanitizePolicy() *bluemonday.Policy {
 	notepadPolicyOnce.Do(func() {
 		p := bluemonday.NewPolicy()
