@@ -250,13 +250,13 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 			RoomId:       roomId,
 			InputPath:    finalPath,
 		}
-		res, err := m.app.Hooks.RunUploadHook(uploadHookData, log)
+		uploadRes, err := m.app.Hooks.RunUploadHook(uploadHookData, log)
 		if err != nil {
-			log.WithError(err).Errorln("notepad export upload hook pipeline failed")
+			log.WithError(err).Error("upload hook pipeline failed")
 			return nil, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR, config.ErrFileUploadFailed
 		}
-		if res != nil && res.OutputPath != "" {
-			relativePath = res.OutputPath
+		if uploadRes != nil && uploadRes.OutputPath != "" {
+			log.Infof("Successfully uploaded file into %s", uploadRes.OutputPath)
 		}
 	}
 
