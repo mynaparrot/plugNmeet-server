@@ -1,6 +1,7 @@
 package models
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -13,9 +14,12 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -72,15 +76,28 @@ func TestSanitizeNotepadHTML(t *testing.T) {
 			wantDropped: []string{"form", "input", "button", "evil.example"},
 		},
 		{
-			// the exact blocksToFullHTML() shape of a BlockNote checklist
+			// the shape the client sends for a BlockNote checklist item
 			name:        "checklist items keep a printable marker",
 			fragment:    `<ul><li><input type="checkbox" checked=""><p>done</p></li><li><input type="checkbox"><p>todo</p></li></ul>`,
 			wantKeep:    []string{"<ul>", "☑ done", "☐ todo"},
 			wantDropped: []string{"input", "checkbox"},
 		},
 		{
+			// the detailed editor HTML wraps the input in a non editable container
+			name:        "checkbox behind an editor wrapper keeps a printable marker",
+			fragment:    `<ul><li><div contenteditable="false"><input type="checkbox" checked=""></div><p>done</p></li><li><span><input type="checkbox"></span><p>todo</p></li></ul>`,
+			wantKeep:    []string{"☑ done", "☐ todo"},
+			wantDropped: []string{"input", "checkbox", "contenteditable"},
+		},
+		{
 			name:        "checkbox outside a list item is dropped",
 			fragment:    `<p>safe<input type="checkbox" checked=""></p>`,
+			wantKeep:    []string{"<p>safe</p>"},
+			wantDropped: []string{"input", "checkbox", "☑"},
+		},
+		{
+			name:        "checkbox in a wrapper outside a list item stays a dropped input",
+			fragment:    `<div><span><input type="checkbox" checked=""></span></div><p>safe</p>`,
 			wantKeep:    []string{"<p>safe</p>"},
 			wantDropped: []string{"input", "checkbox", "☑"},
 		},
@@ -103,6 +120,31 @@ func TestSanitizeNotepadHTML(t *testing.T) {
 			wantDropped: nil,
 		},
 		{
+			// the shape the client sends for a sized image with an aligned caption
+			name:     "exported image dimensions survive",
+			fragment: fmt.Sprintf(`<div style="text-align: center"><img src="%s" alt="chart" width="660" height="440"></div><div style="text-align: center"><em>my caption</em></div>`, testNotepadImage),
+			wantKeep: []string{`width="660"`, `height="440"`, `text-align: center`, "<em>my caption</em>"},
+		},
+		{
+			name:     "the smallest image dimensions survive",
+			fragment: fmt.Sprintf(`<img src="%s" alt="dot" width="1" height="9999">`, testNotepadImage),
+			wantKeep: []string{`width="1"`, `height="9999"`},
+		},
+		{
+			name:        "an image without dimensions still survives",
+			fragment:    fmt.Sprintf(`<img src="%s" alt="shot">`, testNotepadImage),
+			wantKeep:    []string{testNotepadImage, `alt="shot"`},
+			wantDropped: []string{"width=", "height="},
+		},
+		{
+			// a width beyond the printable page would clip the image, and a signed,
+			// decimal, unit carrying or padded value is not a width at all
+			name:        "out of range or non numeric image dimensions are dropped",
+			fragment:    fmt.Sprintf(`<img src="%[1]s" width="661"><img src="%[1]s" width="0"><img src="%[1]s" width="-320"><img src="%[1]s" width="320.5"><img src="%[1]s" width="320px"><img src="%[1]s" width=" 320 "><img src="%[1]s" width="+320"><img src="%[1]s" height="10000"><img src="%[1]s" height="0"><img src="%[1]s" width="660;position:fixed">`, testNotepadImage),
+			wantKeep:    []string{testNotepadImage},
+			wantDropped: []string{"width=", "height=", "position"},
+		},
+		{
 			name:        "remote, file and svg images are dropped",
 			fragment:    `<img src="https://evil.example/a.png"><img src="file:///etc/passwd"><img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="><img srcset="https://evil.example/b.png 1x">`,
 			wantDropped: []string{"evil.example", "/etc/passwd", "svg", "srcset"},
@@ -112,6 +154,31 @@ func TestSanitizeNotepadHTML(t *testing.T) {
 			fragment:    `<p style="text-align: center; color: rgb(230, 0, 0)">centered</p>`,
 			wantKeep:    []string{"text-align: center", "color: rgb(230, 0, 0)"},
 			wantDropped: nil,
+		},
+		{
+			// the client sends a divider as a bordered empty paragraph, which survives the import
+			name:        "divider paragraph keeps its top border",
+			fragment:    `<p style="border-top: 1px solid #cccccc">&nbsp;</p>`,
+			wantKeep:    []string{"border-top: 1px solid #cccccc"},
+			wantDropped: nil,
+		},
+		{
+			name:        "any other border is dropped",
+			fragment:    `<p style="border: 1px solid #cccccc; border-left: 1px solid #cccccc; border-top: 2px solid #cccccc; border-top: 1px solid #ccc">x</p>`,
+			wantKeep:    []string{"<p"},
+			wantDropped: []string{"border:", "border-left", "border-top"},
+		},
+		{
+			name:        "a divider border is the only style kept on a paragraph",
+			fragment:    `<p style="border-top: 1px solid #cccccc; position: fixed">x</p>`,
+			wantKeep:    []string{"border-top: 1px solid #cccccc"},
+			wantDropped: []string{"position"},
+		},
+		{
+			name:        "a divider border on another element is dropped",
+			fragment:    `<div style="border-top: 1px solid #cccccc">x</div>`,
+			wantKeep:    []string{"<div>x</div>"},
+			wantDropped: []string{"border-top"},
 		},
 		{
 			name:        "arbitrary css is dropped",
@@ -1029,5 +1096,366 @@ func TestExportNotepadForConversionFeedsWhiteboardPipeline(t *testing.T) {
 	}
 	if meta.Page != 1 || meta.Orientation != pageOrientationPortrait || meta.Width < 1 || meta.Height < 1 {
 		t.Errorf("page meta = %+v, want a portrait page 1 with dimensions", meta)
+	}
+}
+
+// notepadSemanticFragment is the normalized markup the client sends: alignment and palette colors as inline
+// declarations, a divider as a bordered paragraph, and a sized image followed by its captioned block.
+func notepadSemanticFragment(t *testing.T) string {
+	t.Helper()
+
+	image := base64.StdEncoding.EncodeToString(encodedNotepadImage(t, "png", 300, 200))
+
+	return `<div style="text-align: center"><span style="color: #64473a">Quarterly review</span></div>
+<p><span style="color: #e03e3e">Red warning</span> stays readable.</p>
+<p><span style="background-color: #fbe4e4">Highlighted note</span> keeps its tint.</p>
+<ul><li>parent bullet<ul><li>nested bullet</li></ul></li></ul>
+<ol><li>first number<ol><li>nested number</li></ol></li></ol>
+<ul><li><div><input type="checkbox" checked=""></div><p>done item</p></li><li><div><input type="checkbox"></div><p>todo item</p></li></ul>
+<table><thead><tr><th>Item</th><th>Owner</th><th>Status</th></tr></thead><tbody><tr><td colspan="2" style="text-align: right">spans two columns</td><td style="background-color: #fbe4e4"><span style="color: #64473a">brown on tint</span></td></tr></tbody></table>
+<p>See <a href="https://example.com/docs">the example docs</a> for details.</p>
+<p style="border-top: 1px solid #cccccc">&nbsp;</p>
+<div style="text-align: center"><img src="data:image/png;base64,` + image + `" alt="chart" width="120" height="80"></div>
+<div style="text-align: center"><em>Figure caption text</em></div>`
+}
+
+// notepadPageMargin is the page margin of the document shell, 16mm in points.
+const notepadPageMargin = 16 * 72 / 25.4
+
+// exportNotepadDocument renders a fragment through the production conversion path, keeping the file off the
+// chat and the room file list.
+func exportNotepadDocument(t *testing.T, format plugnmeet.NotepadExportFormat, fragment string) string {
+	t.Helper()
+
+	uploadPath := t.TempDir()
+	natsService, recorder := newNotepadRecorderNatsService(t)
+	m := &FileModel{
+		app:         &config.AppConfig{UploadFileSettings: config.UploadFileSettings{Path: uploadPath}},
+		natsService: natsService,
+		logger:      logrus.New().WithField("model", "file"),
+	}
+
+	req := &plugnmeet.NotepadExportReq{Format: format, Html: fragment, FileName: "notes"}
+	res, statusCode, err := m.exportNotepad(context.Background(), req, "room-1", "room-sid-1", "user-1", false, false)
+	if err != nil {
+		t.Fatalf("exportNotepad(%v) error = %v, status code = %v", format, err, statusCode)
+	}
+	if subjects := recorder.publishedSubjects(); len(subjects) > 0 {
+		t.Fatalf("the export published %v, want no chat message", subjects)
+	}
+	if keys := recorder.storedRoomFiles(); len(keys) > 0 {
+		t.Fatalf("the export registered %v, want no room file", keys)
+	}
+
+	path := filepath.Join(uploadPath, res.GetFilePath())
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the converted notepad is not on the local upload path: %v", err)
+	}
+	return path
+}
+
+// notepadDocxPart reads one part of a converted DOCX archive.
+func notepadDocxPart(t *testing.T, docxPath, part string) string {
+	t.Helper()
+
+	archive, err := zip.OpenReader(docxPath)
+	if err != nil {
+		t.Fatalf("failed to open the converted docx: %v", err)
+	}
+	defer archive.Close()
+
+	for _, file := range archive.File {
+		if file.Name != part {
+			continue
+		}
+		reader, err := file.Open()
+		if err != nil {
+			t.Fatalf("failed to open %s of the converted docx: %v", part, err)
+		}
+		defer reader.Close()
+
+		content, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatalf("failed to read %s of the converted docx: %v", part, err)
+		}
+		return string(content)
+	}
+
+	t.Fatalf("the converted docx has no %s part", part)
+	return ""
+}
+
+// runNotepadConverter runs a converter binary and returns its output.
+func runNotepadConverter(t *testing.T, name string, args ...string) string {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), NotepadExportTimeout)
+	defer cancel()
+
+	output, err := newCommandContext(ctx, name, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v failed: %v; output: %s", name, args, err, string(output))
+	}
+	return string(output)
+}
+
+var (
+	notepadDocxTextTag = regexp.MustCompile(`<[^>]+>`)
+	notepadPDFLine     = regexp.MustCompile(`<line bbox="([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)"[^>]*text="([^"]*)"`)
+	// notepadExpectedContent is the content of notepadSemanticFragment in reading order.
+	notepadExpectedContent = []string{
+		"Quarterly review", "Red warning", "Highlighted note",
+		"parent bullet", "nested bullet", "first number", "nested number",
+		"☑ done item", "☐ todo item", "spans two columns", "brown on tint",
+		"the example docs", "Figure caption text",
+	}
+)
+
+// The real converter has to keep the semantic markup of a notepad: the unit tests pin the sanitizer, this
+// test pins what LibreOffice makes of it.
+func TestNotepadExportKeepsSemanticMarkup(t *testing.T) {
+	if _, err := exec.LookPath("soffice"); err != nil {
+		t.Skipf("soffice is required to convert the notepad")
+	}
+	fragment := notepadSemanticFragment(t)
+
+	t.Run("docx", func(t *testing.T) {
+		docxPath := exportNotepadDocument(t, plugnmeet.NotepadExportFormat_NOTEPAD_EXPORT_FORMAT_DOCX, fragment)
+		document := notepadDocxPart(t, docxPath, "word/document.xml")
+		plainText := notepadDocxTextTag.ReplaceAllString(document, "")
+
+		for _, want := range append(notepadExpectedContent, "Item", "Owner", "Status") {
+			if !strings.Contains(plainText, want) {
+				t.Errorf("the converted docx lost %q", want)
+			}
+		}
+
+		for _, want := range []struct{ name, pattern string }{
+			{name: "centered block", pattern: `w:jc w:val="center"`},
+			{name: "right aligned table cell", pattern: `w:jc w:val="right"`},
+			{name: "brown text", pattern: `w:color w:val="64473A"`},
+			{name: "red text", pattern: `w:color w:val="E03E3E"`},
+			{name: "background tint", pattern: `w:fill="FBE4E4"`},
+			{name: "colspan", pattern: `w:gridSpan w:val="2"`},
+			{name: "hyperlink run", pattern: `<w:hyperlink r:id="rId\d+">`},
+			{name: "divider rule", pattern: `<w:top w:val="single"[^>]*w:color="CCCCCC"`},
+			{name: "nested list level", pattern: `w:ilvl w:val="1"`},
+		} {
+			if !regexp.MustCompile(want.pattern).MatchString(document) {
+				t.Errorf("the converted docx has no %s", want.name)
+			}
+		}
+		if lists := strings.Count(document, "<w:numPr>"); lists < 4 {
+			t.Errorf("the converted docx has %d numbered paragraphs, want the nested lists", lists)
+		}
+
+		if rels := notepadDocxPart(t, docxPath, "word/_rels/document.xml.rels"); !strings.Contains(rels, `Target="https://example.com/docs"`) {
+			t.Errorf("the converted docx lost the link target: %s", rels)
+		}
+
+		// 120x80 CSS pixels of the fragment, in EMU; LibreOffice rounds, so the assertion stays relative.
+		extents := regexp.MustCompile(`<wp:extent cx="(\d+)" cy="(\d+)"/>`).FindAllStringSubmatch(document, -1)
+		if len(extents) != 1 {
+			t.Fatalf("the converted docx has %d images, want the sized one", len(extents))
+		}
+		for _, size := range []struct {
+			name string
+			got  int
+			want int
+		}{
+			{"width", mustParseNotepadInt(t, extents[0][1]), 120 * 9525},
+			{"height", mustParseNotepadInt(t, extents[0][2]), 80 * 9525},
+		} {
+			if size.got < size.want*95/100 || size.got > size.want*105/100 {
+				t.Errorf("the converted docx image %s = %d, want about %d", size.name, size.got, size.want)
+			}
+		}
+
+		if !strings.Contains(notepadDocxParts(t, docxPath), "word/media/") {
+			t.Errorf("the converted docx has no embedded image")
+		}
+	})
+
+	t.Run("pdf", func(t *testing.T) {
+		for _, tool := range []string{"soffice", "mutool"} {
+			if _, err := exec.LookPath(tool); err != nil {
+				t.Skipf("%s is required to inspect the converted notepad", tool)
+			}
+		}
+		pdfPath := exportNotepadDocument(t, plugnmeet.NotepadExportFormat_NOTEPAD_EXPORT_FORMAT_PDF, fragment)
+
+		if pages, err := getPDFPageCount(context.Background(), pdfPath, logrus.NewEntry(logrus.New())); err != nil {
+			t.Fatalf("getPDFPageCount() error = %v", err)
+		} else if pages < 1 {
+			t.Fatalf("page count = %d, want at least one", pages)
+		}
+
+		// The text layer has to keep the content in reading order; no token may disappear.
+		text := runNotepadConverter(t, "mutool", "draw", "-F", "txt", "-o", "-", pdfPath)
+		offset := 0
+		for _, want := range notepadExpectedContent {
+			index := strings.Index(text[offset:], want)
+			if index < 0 {
+				t.Fatalf("the converted pdf lost %q or moved it out of order; text: %s", want, text)
+			}
+			offset += index + len(want)
+		}
+
+		info := runNotepadConverter(t, "mutool", "info", pdfPath)
+		if !strings.Contains(info, "Images (1):") || !strings.Contains(info, "300x200") {
+			t.Errorf("the converted pdf has no image of the embedded size: %s", info)
+		}
+
+		// Nothing may run past the printable area, and the caption of the image stays centered.
+		stext := runNotepadConverter(t, "mutool", "draw", "-F", "stext", "-o", "-", pdfPath)
+		pageWidth := notepadPageWidth(t, stext)
+		lines := notepadPDFLine.FindAllStringSubmatch(stext, -1)
+		if len(lines) < 2 {
+			t.Fatalf("the stext dump has %d lines, want the content of the notepad", len(lines))
+		}
+		for _, line := range lines {
+			x0, x1 := mustParseNotepadFloat(t, line[1]), mustParseNotepadFloat(t, line[3])
+			if x1 > pageWidth-notepadPageMargin+1 {
+				t.Errorf("the line %q ends at %v, past the printable area", line[5], x1)
+			}
+			if center := (x0 + x1) / 2; line[5] == "Figure caption text" && (center < pageWidth/2-5 || center > pageWidth/2+5) {
+				t.Errorf("the caption is not centered: %q at %v", line[5], center)
+			}
+		}
+	})
+}
+
+// notepadPageWidth reads the width of the first page of a stext dump.
+func notepadPageWidth(t *testing.T, stext string) float64 {
+	t.Helper()
+
+	match := regexp.MustCompile(`<page id="page1" width="([\d.]+)"`).FindStringSubmatch(stext)
+	if match == nil {
+		t.Fatalf("the stext dump has no first page: %s", stext)
+	}
+	return mustParseNotepadFloat(t, match[1])
+}
+
+// notepadDocxParts lists the parts of a converted DOCX archive.
+func notepadDocxParts(t *testing.T, docxPath string) string {
+	t.Helper()
+
+	archive, err := zip.OpenReader(docxPath)
+	if err != nil {
+		t.Fatalf("failed to open the converted docx: %v", err)
+	}
+	defer archive.Close()
+
+	parts := make([]string, 0, len(archive.File))
+	for _, file := range archive.File {
+		parts = append(parts, file.Name)
+	}
+	return strings.Join(parts, " ")
+}
+
+func mustParseNotepadInt(t *testing.T, value string) int {
+	t.Helper()
+
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		t.Fatalf("failed to parse %q as an integer: %v", value, err)
+	}
+	return parsed
+}
+
+func mustParseNotepadFloat(t *testing.T, value string) float64 {
+	t.Helper()
+
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		t.Fatalf("failed to parse %q as a number: %v", value, err)
+	}
+	return parsed
+}
+
+// Wide content has to stay on the page: a long unbroken run wraps in a paragraph and in a pre block, and a
+// twelve column table with a spanning cell fits the printable area. LibreOffice clips such a run inside a
+// table cell instead of breaking it, so a cell is not part of this guarantee.
+func TestNotepadExportKeepsWideContentOnThePage(t *testing.T) {
+	for _, tool := range []string{"soffice", "mutool"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is required to inspect the converted notepad", tool)
+		}
+	}
+
+	token := strings.Repeat("Z", 400)
+	columns := make([]string, 12)
+	cells := make([]string, 12)
+	for i := range columns {
+		columns[i] = fmt.Sprintf("<th>H%d</th>", i+1)
+		cells[i] = fmt.Sprintf("<td>cell%d</td>", i+1)
+	}
+	fragment := "<p>" + token + "</p><pre>" + token + "</pre><table><tr>" + strings.Join(columns, "") +
+		"</tr><tr>" + strings.Join(cells, "") + "</tr><tr><td colspan=\"3\">spanned cell</td></tr></table>"
+
+	pdfPath := exportNotepadDocument(t, plugnmeet.NotepadExportFormat_NOTEPAD_EXPORT_FORMAT_PDF, fragment)
+
+	// The wrapped runs must not lose a character, so the whole token has to come back together.
+	text := runNotepadConverter(t, "mutool", "draw", "-F", "txt", "-o", "-", pdfPath)
+	if count := strings.Count(strings.Join(strings.Fields(text), ""), token); count != 2 {
+		t.Errorf("the converted pdf has %d complete long runs, want 2", count)
+	}
+	offset := 0
+	for _, want := range []string{"H1", "H12", "cell1", "cell12", "spanned cell"} {
+		index := strings.Index(text[offset:], want)
+		if index < 0 {
+			t.Fatalf("the converted pdf lost %q or moved it out of order", want)
+		}
+		offset += index + len(want)
+	}
+
+	stext := runNotepadConverter(t, "mutool", "draw", "-F", "stext", "-o", "-", pdfPath)
+	rightEdge := notepadPageWidth(t, stext) - notepadPageMargin
+	for _, line := range notepadPDFLine.FindAllStringSubmatch(stext, -1) {
+		if x1 := mustParseNotepadFloat(t, line[3]); x1 > rightEdge+1 {
+			t.Errorf("the line %q ends at %v, past the printable area", line[5], x1)
+		}
+	}
+}
+
+// A conversion that fails must reach the caller as an error and leave neither a published file nor a trace
+// on the upload path.
+func TestExportNotepadConversionFailureStaysPrivate(t *testing.T) {
+	// Hiding the converter from PATH fails the conversion where a broken document would.
+	t.Setenv("PATH", t.TempDir())
+
+	uploadPath := t.TempDir()
+	natsService, recorder := newNotepadRecorderNatsService(t)
+	m := &FileModel{
+		app:         &config.AppConfig{UploadFileSettings: config.UploadFileSettings{Path: uploadPath}},
+		natsService: natsService,
+		logger:      logrus.New().WithField("model", "file"),
+	}
+	req := &plugnmeet.NotepadExportReq{
+		Format:   plugnmeet.NotepadExportFormat_NOTEPAD_EXPORT_FORMAT_PDF,
+		Html:     `<p>one</p>`,
+		FileName: "notes",
+	}
+
+	res, statusCode, err := m.ExportNotepad(context.Background(), req, "room-1", "room-sid-1", "user-1")
+	if res != nil {
+		t.Fatalf("ExportNotepad() result = %v, want nil", res)
+	}
+	if !errors.Is(err, config.ErrFileUnexpected) {
+		t.Errorf("ExportNotepad() error = %v, want %v", err, config.ErrFileUnexpected)
+	}
+	if statusCode != plugnmeet.StatusCode_INTERNAL_SERVER_ERROR {
+		t.Errorf("ExportNotepad() status code = %v, want %v", statusCode, plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
+	}
+	if subjects := recorder.publishedSubjects(); len(subjects) > 0 {
+		t.Errorf("a failed export published %v, want no chat message", subjects)
+	}
+	if keys := recorder.storedRoomFiles(); len(keys) > 0 {
+		t.Errorf("a failed export registered %v, want no room file", keys)
+	}
+	if entries, err := os.ReadDir(uploadPath); err != nil {
+		t.Errorf("failed to read the upload path: %v", err)
+	} else if len(entries) > 0 {
+		t.Errorf("a failed export left %d files on the upload path", len(entries))
 	}
 }

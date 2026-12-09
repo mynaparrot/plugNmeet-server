@@ -85,6 +85,15 @@ var (
 	notepadDataImagePattern = regexp.MustCompile(`data:image/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/=]+)`)
 	// notepadSafeColor allows plain colors only, never url() or expressions.
 	notepadSafeColor = regexp.MustCompile(`(?i)^(#([0-9a-f]{3}|[0-9a-f]{6})|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(,\s*(0|1|0?\.\d+)\s*)?\))$`)
+	// notepadDividerBorder is the only border of the notepad: the rule of a divider
+	// paragraph, which the client sends instead of an <hr>.
+	notepadDividerBorder = regexp.MustCompile(`(?i)^1px\s+solid\s+#[0-9a-f]{6}$`)
+	// notepadImageWidth keeps an image inside the printable width of an A4 page,
+	// which the client already respects; a sign, a decimal, a unit or leading
+	// whitespace is not a width the converter understands.
+	notepadImageWidth = regexp.MustCompile(`^([1-9][0-9]{0,1}|[1-5][0-9]{2}|6[0-5][0-9]|660)$`)
+	// notepadImageHeight bounds the height the same way, for a tall image.
+	notepadImageHeight = regexp.MustCompile(`^([1-9]|[1-9][0-9]{1,3})$`)
 )
 
 // CanExportNotepad reports whether userId may export the shared notepad of a
@@ -402,7 +411,7 @@ func notepadExportStoredName(baseName, extension string) string {
 	return baseName + "-" + uuid.NewString()[:8] + "." + extension
 }
 
-// notepadChecklistMarkers replaces the checklist inputs of BlockNote's blocksToFullHTML() with printable
+// notepadChecklistMarkers replaces the checklist inputs of BlockNote's exported HTML with printable
 // markers, because the sanitizer drops every form control.
 func notepadChecklistMarkers(fragment string) string {
 	c := &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div}
@@ -424,53 +433,121 @@ func notepadChecklistMarkers(fragment string) string {
 	return rendered.String()
 }
 
-// markNotepadChecklists walks the fragment and moves the marker of every
-// checklist input to the start of its label, so the item keeps one line and
-// its list indentation.
+// markNotepadChecklists moves the marker of every checklist input to the start of
+// its label, so the item keeps one line and its list indentation. The input may
+// sit behind editor wrappers, but it has to belong to a list item: a checkbox
+// anywhere else is no checklist marker and is left to the sanitizer.
 func markNotepadChecklists(parent *html.Node) {
-	for child := parent.FirstChild; child != nil; {
-		next := child.NextSibling
-
-		if checked, ok := notepadChecklistState(child); ok {
-			marker := &html.Node{Type: html.TextNode, Data: "☐ "}
-			if checked {
-				marker.Data = "☑ "
-			}
-			parent.RemoveChild(child)
-			switch {
-			case next == nil:
-				parent.AppendChild(marker)
-			case next.Type == html.ElementNode:
-				next.InsertBefore(marker, next.FirstChild)
-			default:
-				parent.InsertBefore(marker, next)
-			}
-		} else {
-			markNotepadChecklists(child)
+	for _, input := range notepadCheckboxInputs(parent) {
+		item := notepadEnclosingListItem(input)
+		if item == nil {
+			continue
 		}
 
-		child = next
+		marker := &html.Node{Type: html.TextNode, Data: "☐ "}
+		if notepadCheckboxChecked(input) {
+			marker.Data = "☑ "
+		}
+		next := notepadNextSiblingInListItem(input, item)
+		notepadDropCheckboxWrapper(input, item)
+
+		switch {
+		case next == nil:
+			item.AppendChild(marker)
+		case next.Type == html.ElementNode && next.Data != "ul" && next.Data != "ol":
+			next.InsertBefore(marker, next.FirstChild)
+		default:
+			item.InsertBefore(marker, next)
+		}
 	}
 }
 
-// notepadChecklistState reports whether node is the checkbox of a list item and
-// whether it is checked.
-func notepadChecklistState(node *html.Node) (checked, ok bool) {
-	if node.Type != html.ElementNode || node.Data != "input" || node.Parent == nil || node.Parent.Data != "li" {
-		return false, false
+// notepadCheckboxInputs lists the checkbox inputs below root, in document order.
+func notepadCheckboxInputs(root *html.Node) []*html.Node {
+	var inputs []*html.Node
+	for child := root.FirstChild; child != nil; child = child.NextSibling {
+		if child.Type != html.ElementNode {
+			continue
+		}
+		if child.Data == "input" && isNotepadCheckbox(child) {
+			inputs = append(inputs, child)
+			continue
+		}
+		inputs = append(inputs, notepadCheckboxInputs(child)...)
 	}
+	return inputs
+}
+
+// isNotepadCheckbox reports whether node is a checkbox input.
+func isNotepadCheckbox(node *html.Node) bool {
 	for _, attr := range node.Attr {
-		switch attr.Key {
-		case "type":
-			if !strings.EqualFold(attr.Val, "checkbox") {
-				return false, false
-			}
-			ok = true
-		case "checked":
-			checked = true
+		if attr.Key == "type" {
+			return strings.EqualFold(attr.Val, "checkbox")
 		}
 	}
-	return checked, ok
+	return false
+}
+
+// notepadCheckboxChecked reports whether the input was rendered as checked.
+func notepadCheckboxChecked(node *html.Node) bool {
+	for _, attr := range node.Attr {
+		if attr.Key == "checked" {
+			return true
+		}
+	}
+	return false
+}
+
+// notepadEnclosingListItem returns the list item the input belongs to.
+func notepadEnclosingListItem(node *html.Node) *html.Node {
+	for parent := node.Parent; parent != nil; parent = parent.Parent {
+		if parent.Type == html.ElementNode && parent.Data == "li" {
+			return parent
+		}
+	}
+	return nil
+}
+
+// notepadNextSiblingInListItem returns the node of the item that follows the one
+// holding the input, so the marker lands in front of the item content.
+func notepadNextSiblingInListItem(node, item *html.Node) *html.Node {
+	child := node
+	for child.Parent != nil && child.Parent != item {
+		child = child.Parent
+	}
+	if child.Parent != item {
+		return nil
+	}
+	return child.NextSibling
+}
+
+// notepadDropCheckboxWrapper removes the input and the wrappers the editor left
+// empty around it, so they cannot add an empty line to the item.
+func notepadDropCheckboxWrapper(input, item *html.Node) {
+	parent := input.Parent
+	parent.RemoveChild(input)
+
+	for parent != item && notepadEmptyWrapper(parent) {
+		next := parent.Parent
+		next.RemoveChild(parent)
+		parent = next
+	}
+}
+
+// notepadEmptyWrapper reports whether node is an editor wrapper without content.
+func notepadEmptyWrapper(node *html.Node) bool {
+	if node.Type != html.ElementNode || (node.Data != "div" && node.Data != "span") {
+		return false
+	}
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		switch {
+		case child.Type == html.TextNode && strings.TrimSpace(child.Data) == "":
+		case child.Type == html.ElementNode && notepadEmptyWrapper(child):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // sanitizeNotepadHTML reduces a client fragment to default notepad markup and validates the embedded images.
@@ -562,7 +639,9 @@ func checkNotepadExportOutputSize(path string) error {
 }
 
 // buildNotepadDocument wraps a sanitized fragment in a server owned document, so layout and styles come
-// from here only; the A4 page setup survives the LibreOffice HTML import into PDF and DOCX.
+// from here only; the A4 page setup survives the LibreOffice HTML import into PDF and DOCX. That import
+// ignores every table width and word breaking hint, so a wide row or an unbreakable run inside a cell is
+// clipped at the page edge, while the same run wraps outside a table.
 func buildNotepadDocument(fragment string) string {
 	return notepadExportDocumentHead + fragment + notepadExportDocumentTail
 }
@@ -601,8 +680,8 @@ const notepadExportDocumentTail = `
 </html>
 `
 
-// notepadSanitizePolicy is the default notepad markup of BlockNote's blocksToFullHTML(): block text, lists,
-// tables, code, quotes, http(s) links and pasted images; everything else is dropped.
+// notepadSanitizePolicy is the semantic notepad markup of the client: block text, lists, tables, code,
+// quotes, http(s) links and pasted images, plus the divider paragraph; everything else is dropped.
 func notepadSanitizePolicy() *bluemonday.Policy {
 	notepadPolicyOnce.Do(func() {
 		p := bluemonday.NewPolicy()
@@ -626,12 +705,17 @@ func notepadSanitizePolicy() *bluemonday.Policy {
 		p.AllowAttrs("href").Matching(notepadHttpLink).OnElements("a")
 		p.AllowAttrs("src").Matching(notepadDataImageSrc).OnElements("img")
 		p.AllowAttrs("alt").Matching(bluemonday.Paragraph).OnElements("img")
+		// The client exports both dimensions, because LibreOffice ignores a width
+		// without a height.
+		p.AllowAttrs("width").Matching(notepadImageWidth).OnElements("img")
+		p.AllowAttrs("height").Matching(notepadImageHeight).OnElements("img")
 		p.AllowAttrs("colspan", "rowspan").Matching(bluemonday.Integer).OnElements("td", "th")
 
 		p.AllowStyles("text-align").MatchingEnum("left", "right", "center", "justify").
 			OnElements("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "th", "td")
 		p.AllowStyles("color", "background-color").Matching(notepadSafeColor).
 			OnElements("span", "p", "li", "th", "td", "h1", "h2", "h3", "h4", "h5", "h6")
+		p.AllowStyles("border-top").Matching(notepadDividerBorder).OnElements("p")
 
 		notepadPolicy = p
 	})
