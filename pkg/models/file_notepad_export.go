@@ -121,9 +121,10 @@ func CanHandoffNotepadToWhiteboard(meta *plugnmeet.RoomMetadata, exportAllowed, 
 }
 
 // ExportNotepad converts the notepad HTML fragment of a client into a PDF or DOCX room file, registers
-// it and announces it in the chat: a nil chatRecipientUserId reaches the whole room, a set one only that user.
-func (m *FileModel) ExportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, chatRecipientUserId *string) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
-	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, true, chatRecipientUserId, true)
+// it and announces its link in the chat of the requesting user only, whatever the room type: sharing
+// the file with others stays a manual action of that user.
+func (m *FileModel) ExportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
+	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, true, true)
 }
 
 // ExportNotepadForConversion renders the notepad of a client into a PDF that stays on the local upload
@@ -132,13 +133,13 @@ func (m *FileModel) ExportNotepadForConversion(ctx context.Context, req *plugnme
 	if req != nil {
 		req.Format = plugnmeet.NotepadExportFormat_NOTEPAD_EXPORT_FORMAT_PDF
 	}
-	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, false, nil, false)
+	return m.exportNotepad(ctx, req, roomId, roomSid, requestedUserId, false, false)
 }
 
-// exportNotepad renders the requested notepad format. publish registers the file and announces it in the
-// chat, room wide with a nil chatRecipientUserId and to a single user otherwise; runUploadHook keeps the
-// local copy for a caller that converts the file further itself.
-func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, publish bool, chatRecipientUserId *string, runUploadHook bool) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
+// exportNotepad renders the requested notepad format. publish registers the file and announces its link in
+// the chat of the requesting user; runUploadHook keeps the local copy for a caller that converts the file
+// further itself.
+func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, publish, runUploadHook bool) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
 	log := m.logger.WithFields(logrus.Fields{
 		"roomId":  roomId,
 		"roomSid": roomSid,
@@ -276,7 +277,7 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 		MimeType:         mimeType,
 		UploadedByUserId: requestedUserId,
 	}
-	m.publishNotepadExport(roomId, meta, publish, chatRecipientUserId, log)
+	m.publishNotepadExport(roomId, requestedUserId, meta, publish, log)
 
 	log.WithFields(logrus.Fields{
 		"fileName": fileName,
@@ -295,10 +296,9 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 	}, plugnmeet.StatusCode_SUCCESS, nil
 }
 
-// publishNotepadExport registers an exported notepad as a room file and sends its chat message, room wide
-// with a nil chatRecipientUserId and to a single user otherwise; publish false keeps the file to the
-// response of a conversion intermediate.
-func (m *FileModel) publishNotepadExport(roomId string, meta *plugnmeet.RoomUploadedFileMetadata, publish bool, chatRecipientUserId *string, log *logrus.Entry) {
+// publishNotepadExport registers an exported notepad as a room file and sends its chat message to the
+// requesting user only; publish false keeps the file to the response of a conversion intermediate.
+func (m *FileModel) publishNotepadExport(roomId, requestedUserId string, meta *plugnmeet.RoomUploadedFileMetadata, publish bool, log *logrus.Entry) {
 	if !publish {
 		return
 	}
@@ -306,7 +306,7 @@ func (m *FileModel) publishNotepadExport(roomId string, meta *plugnmeet.RoomUplo
 		log.WithError(err).Errorln("failed to store notepad export metadata in NATS")
 		// Don't return the error, as the file creation was successful.
 	}
-	if err := m.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_SYSTEM_CHAT_MSG, roomId, meta, chatRecipientUserId); err != nil {
+	if err := m.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_SYSTEM_CHAT_MSG, roomId, meta, &requestedUserId); err != nil {
 		log.WithError(err).Errorln("failed to broadcast the notepad export chat message")
 	}
 }

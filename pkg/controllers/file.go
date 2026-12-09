@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	insightsservice "github.com/mynaparrot/plugnmeet-insights/service"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-protocol/utils"
@@ -364,9 +363,9 @@ func (fc *FileController) canExportNotepad(roomId, userId string) (allowed bool,
 	return true, roomMeta
 }
 
-// HandleNotepadExport converts the shared notepad HTML fragment of a client
-// into a room file of the requested format, announced in the public chat of a normal
-// room and only to the requesting participant of a 1-on-1 AI agent session room.
+// HandleNotepadExport converts the shared notepad HTML fragment of a client into a room file of the
+// requested format and announces its link in the chat of the requesting user only; sharing it further
+// stays a manual action, whatever the room type.
 func (fc *FileController) HandleNotepadExport(c fiber.Ctx) error {
 	req := new(plugnmeet.NotepadExportReq)
 	if err := proto.Unmarshal(c.Body(), req); err != nil {
@@ -383,7 +382,7 @@ func (fc *FileController) HandleNotepadExport(c fiber.Ctx) error {
 		return utils.SendCommonErrorProtobufResponse(c, acState.GetMsg(), acState.GetStatusCode())
 	}
 
-	allowed, roomMeta := fc.canExportNotepad(roomId, requestedUserId)
+	allowed, _ := fc.canExportNotepad(roomId, requestedUserId)
 	if !allowed {
 		return utils.SendCommonErrorProtobufResponse(c, config.ErrFileNotepadExportNotAllowed.Error(), plugnmeet.StatusCode_PERMISSION_DENIED)
 	}
@@ -391,14 +390,7 @@ func (fc *FileController) HandleNotepadExport(c fiber.Ctx) error {
 	ctx, cancel := context.WithTimeout(c.Context(), models.NotepadExportTimeout)
 	defer cancel()
 
-	// nil announces the file room wide; an agent session room targets its chat
-	// message to the participant that requested the export.
-	var chatRecipientUserId *string
-	if insightsservice.IsOneOnOneAIAgentRoom(roomMeta) {
-		chatRecipientUserId = &requestedUserId
-	}
-
-	res, statusCode, err := fc.FileModel.ExportNotepad(ctx, req, roomId, roomSid, requestedUserId, chatRecipientUserId)
+	res, statusCode, err := fc.FileModel.ExportNotepad(ctx, req, roomId, roomSid, requestedUserId)
 	if err != nil {
 		return utils.SendCommonErrorProtobufResponse(c, err.Error(), statusCode)
 	}
