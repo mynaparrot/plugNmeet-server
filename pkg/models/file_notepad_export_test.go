@@ -920,7 +920,8 @@ func TestCanExportNotepad(t *testing.T) {
 }
 
 // The handoff is stricter than an export: it needs the export gate of a normal
-// room, so an agent session room and a workspace the AI agent controls both lose.
+// room, so a 1-on-1 AI agent session room and a workspace the AI agent controls
+// both lose, whatever the exporter's role in the room is.
 func TestCanHandoffNotepadToWhiteboard(t *testing.T) {
 	meta := func(whiteboard bool) *plugnmeet.RoomMetadata {
 		return &plugnmeet.RoomMetadata{
@@ -930,17 +931,24 @@ func TestCanHandoffNotepadToWhiteboard(t *testing.T) {
 			},
 		}
 	}
+	agentSessionRoom := func() *plugnmeet.RoomMetadata {
+		room := meta(true)
+		room.IsBreakoutRoom = true
+		room.RoomFeatures.InsightsFeatures = &plugnmeet.InsightsFeatures{
+			AiAgentFeatures: &plugnmeet.InsightsAIAgentFeatures{IsAllow: true},
+		}
+		return room
+	}
 
 	tests := []struct {
 		name                   string
 		meta                   *plugnmeet.RoomMetadata
 		exportAllowed          bool
-		publicChat             bool
 		agentControlsWorkspace bool
 		want                   bool
 	}{
-		{name: "admin presenter of a normal room", meta: meta(true), exportAllowed: true, publicChat: true, want: true},
-		{name: "whiteboard disabled", meta: meta(false), exportAllowed: true, publicChat: true},
+		{name: "admin presenter of a normal room", meta: meta(true), exportAllowed: true, want: true},
+		{name: "whiteboard disabled", meta: meta(false), exportAllowed: true},
 		{
 			name: "whiteboard feature missing",
 			meta: &plugnmeet.RoomMetadata{
@@ -949,19 +957,18 @@ func TestCanHandoffNotepadToWhiteboard(t *testing.T) {
 				},
 			},
 			exportAllowed: true,
-			publicChat:    true,
 		},
-		{name: "room features missing", meta: &plugnmeet.RoomMetadata{}, exportAllowed: true, publicChat: true},
-		{name: "metadata missing", exportAllowed: true, publicChat: true},
-		{name: "admin only", meta: meta(true), publicChat: true},
-		{name: "presenter only", meta: meta(true), publicChat: true},
-		{name: "1-on-1 agent session room", meta: meta(true), exportAllowed: true},
-		{name: "normal room under agent control", meta: meta(true), exportAllowed: true, publicChat: true, agentControlsWorkspace: true},
+		{name: "room features missing", meta: &plugnmeet.RoomMetadata{}, exportAllowed: true},
+		{name: "metadata missing", exportAllowed: true},
+		{name: "admin only", meta: meta(true)},
+		{name: "presenter only", meta: meta(true)},
+		{name: "1-on-1 agent session room", meta: agentSessionRoom(), exportAllowed: true},
+		{name: "normal room under agent control", meta: meta(true), exportAllowed: true, agentControlsWorkspace: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := CanHandoffNotepadToWhiteboard(tt.meta, tt.exportAllowed, tt.publicChat, tt.agentControlsWorkspace)
+			got := CanHandoffNotepadToWhiteboard(tt.meta, tt.exportAllowed, tt.agentControlsWorkspace)
 			if got != tt.want {
 				t.Errorf("CanHandoffNotepadToWhiteboard() = %v, want %v", got, tt.want)
 			}

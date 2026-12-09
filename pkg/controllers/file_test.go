@@ -103,13 +103,12 @@ func TestUploadWhiteboardFileCallerMessages(t *testing.T) {
 }
 
 // TestCanExportNotepadNeedsAUser guards the notepad export gate: an
-// unauthenticated call is rejected before any room lookup and never reaches the
-// public chat.
+// unauthenticated call is rejected before any room lookup.
 func TestCanExportNotepadNeedsAUser(t *testing.T) {
 	fc := &FileController{}
-	allowed, publicChat, roomMeta := fc.canExportNotepad("room-1", "")
-	if allowed || publicChat || roomMeta != nil {
-		t.Errorf("canExportNotepad() = (%v, %v, %v), want (false, false, nil)", allowed, publicChat, roomMeta)
+	allowed, roomMeta := fc.canExportNotepad("room-1", "")
+	if allowed || roomMeta != nil {
+		t.Errorf("canExportNotepad() = (%v, %v), want (false, nil)", allowed, roomMeta)
 	}
 }
 

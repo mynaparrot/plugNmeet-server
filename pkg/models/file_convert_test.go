@@ -1,8 +1,11 @@
 package models
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -326,6 +329,58 @@ func TestLocalWhiteboardConversionSkipsTheDownloadHook(t *testing.T) {
 // uploadedPath is the on disk path of a relative upload path of a room.
 func uploadedPath(uploadPath, relativePath string) string {
 	return filepath.Join(uploadPath, filepath.FromSlash(relativePath))
+}
+
+// The merged whiteboard PDF is announced in the chat to the user that requested it
+// only, and registered like any other room file.
+func TestMergeWhiteboardPdfExportAnnouncesToTheRequester(t *testing.T) {
+	if _, err := exec.LookPath("img2pdf"); err != nil {
+		t.Skipf("img2pdf is required to merge whiteboard PDF export slices")
+	}
+
+	// the room event recorder of the notepad export tests serves here too
+	natsService, recorder := newNotepadRecorderNatsService(t)
+	m := &FileModel{
+		ctx:         context.Background(),
+		app:         &config.AppConfig{UploadFileSettings: config.UploadFileSettings{Path: t.TempDir()}},
+		natsService: natsService,
+		logger:      logrus.New().WithField("model", "file"),
+	}
+
+	const (
+		roomId   = "room-1"
+		roomSid  = "room-sid-1"
+		exportId = "export-pdf-file-1"
+	)
+	slicesDir := m.getWhiteboardPdfExportSlicesDir(roomSid, exportId)
+	if err := os.MkdirAll(slicesDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	var page bytes.Buffer
+	if err := png.Encode(&page, image.NewRGBA(image.Rect(0, 0, 8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slicesDir, "1_1.png"), page.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	req := &plugnmeet.UploadedFileMergeReq{
+		RoomId:              roomId,
+		RoomSid:             roomSid,
+		ResumableIdentifier: exportId,
+		ResumableFilename:   "whiteboard",
+	}
+	if _, statusCode, err := m.MergeWhiteboardPdfExport(req, "user-1"); err != nil {
+		t.Fatalf("MergeWhiteboardPdfExport() error = %v, status code = %v", err, statusCode)
+	}
+
+	const requesterSubject = "pnm.system.private.room-1.user-1.system"
+	if got := recorder.publishedSubjects(); strings.Join(got, ",") != requesterSubject {
+		t.Errorf("published subjects = %v, want [%s]", got, requesterSubject)
+	}
+	if keys := recorder.storedRoomFiles(); len(keys) != 1 {
+		t.Errorf("stored room files = %v, want one registration", keys)
+	}
 }
 
 // The cleanup belongs to the conversion, not to the successful path only: a

@@ -106,14 +106,18 @@ func CanExportNotepad(meta *plugnmeet.RoomMetadata, userId string, isPresenter, 
 
 // CanHandoffNotepadToWhiteboard reports whether the shared notepad of a room may
 // be turned into whiteboard pages instead of a chat file: the ordinary notepad
-// export gate of a normal room, where publicChat is true and the exporter is an
-// admin who is also the current presenter, while no AI agent owns the workspace.
-// The room must also allow the whiteboard.
-func CanHandoffNotepadToWhiteboard(meta *plugnmeet.RoomMetadata, exportAllowed, publicChat, agentControlsWorkspace bool) bool {
+// export gate of a normal room, where the exporter is an admin who is also the
+// current presenter, while no AI agent owns the workspace. The room must also
+// allow the whiteboard. A 1-on-1 AI agent session room never qualifies, as its
+// presenter is the agent itself.
+func CanHandoffNotepadToWhiteboard(meta *plugnmeet.RoomMetadata, exportAllowed, agentControlsWorkspace bool) bool {
+	if meta == nil || insightsservice.IsOneOnOneAIAgentRoom(meta) {
+		return false
+	}
 	if !meta.GetRoomFeatures().GetWhiteboardFeatures().GetIsAllow() {
 		return false
 	}
-	return exportAllowed && publicChat && !agentControlsWorkspace
+	return exportAllowed && !agentControlsWorkspace
 }
 
 // ExportNotepad converts the notepad HTML fragment of a client into a PDF or DOCX room file, registers
@@ -132,7 +136,8 @@ func (m *FileModel) ExportNotepadForConversion(ctx context.Context, req *plugnme
 }
 
 // exportNotepad renders the requested notepad format. publish registers the file and announces it in the
-// chat; runUploadHook keeps the local copy for a caller that converts the file further itself.
+// chat, room wide with a nil chatRecipientUserId and to a single user otherwise; runUploadHook keeps the
+// local copy for a caller that converts the file further itself.
 func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExportReq, roomId, roomSid, requestedUserId string, publish bool, chatRecipientUserId *string, runUploadHook bool) (*plugnmeet.UploadedFileRes, plugnmeet.StatusCode, error) {
 	log := m.logger.WithFields(logrus.Fields{
 		"roomId":  roomId,
@@ -291,7 +296,8 @@ func (m *FileModel) exportNotepad(ctx context.Context, req *plugnmeet.NotepadExp
 }
 
 // publishNotepadExport registers an exported notepad as a room file and sends its chat message, room wide
-// with a nil chatRecipientUserId and to a single user otherwise; publish false keeps the file to the response.
+// with a nil chatRecipientUserId and to a single user otherwise; publish false keeps the file to the
+// response of a conversion intermediate.
 func (m *FileModel) publishNotepadExport(roomId string, meta *plugnmeet.RoomUploadedFileMetadata, publish bool, chatRecipientUserId *string, log *logrus.Entry) {
 	if !publish {
 		return
