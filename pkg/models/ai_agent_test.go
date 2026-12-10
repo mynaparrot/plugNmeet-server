@@ -554,10 +554,20 @@ func TestCleanupRoomStateRemovesExternalMCPKeys(t *testing.T) {
 		aiAgentKey(roomId, aiAgentKeyPrevPresenter): "user-2",
 		aiAgentTestKey(roomId, "mcp_config"):        "{}",
 		aiAgentTestKey(roomId, "mcp_tools"):         "[]",
-		aiAgentTestKey(roomId, "kb:doc"):            "doc",
+		aiAgentTestKey(roomId, "kbjob"):             "owner",
+	}
+	// The derived knowledge entries outlive the room: only their TTL drops them.
+	retained := []string{
+		aiAgentTestKey(roomId, "kb:doc"),
+		aiAgentTestKey(roomId, "kbmeta:doc"),
 	}
 	for key, value := range keys {
 		if err := rc.Set(ctx, key, value, time.Hour).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range retained {
+		if err := rc.Set(ctx, key, "cached", time.Hour).Err(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -582,11 +592,16 @@ func TestCleanupRoomStateRemovesExternalMCPKeys(t *testing.T) {
 	if exists, err := rc.Exists(ctx, otherRoomKey).Result(); err != nil || exists != 1 {
 		t.Errorf("another room's key was removed (err %v)", err)
 	}
+	for _, key := range retained {
+		if exists, err := rc.Exists(ctx, key).Result(); err != nil || exists != 1 {
+			t.Errorf("the retained knowledge entry %s was removed (err %v)", key, err)
+		}
+	}
 }
 
 // TestChildSessionCleanupKeepsTheSharedKnowledge locks in that a 1-on-1 session
 // room drops only its own state: the documents and guides its parent room shares
-// survive the child cleanup and are removed with the parent room.
+// survive the child cleanup and the end of the parent room too.
 func TestChildSessionCleanupKeepsTheSharedKnowledge(t *testing.T) {
 	rc := newAIAgentTestRedis(t)
 	model := newAIAgentTestModel(rc)
@@ -601,15 +616,20 @@ func TestChildSessionCleanupKeepsTheSharedKnowledge(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	childKey := aiAgentTestKey("child-a", "kb:doc")
-	if err := rc.Set(ctx, childKey, "child", time.Hour).Err(); err != nil {
-		t.Fatal(err)
+	runtime := []string{
+		aiAgentTestKey("child-a", "kbjob"),
+		aiAgentTestKey("parent-1", "kbjob"),
+	}
+	for _, key := range runtime {
+		if err := rc.Set(ctx, key, "owner", time.Hour).Err(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	model.cleanupRoomState(ctx, "child-a")
 
-	if exists, err := rc.Exists(ctx, childKey).Result(); err != nil || exists != 0 {
-		t.Errorf("the child's own knowledge must be cleaned (err %v)", err)
+	if exists, err := rc.Exists(ctx, runtime[0]).Result(); err != nil || exists != 0 {
+		t.Errorf("the child's knowledge job lock must be cleaned (err %v)", err)
 	}
 	for _, key := range shared {
 		if exists, err := rc.Exists(ctx, key).Result(); err != nil || exists != 1 {
@@ -619,9 +639,12 @@ func TestChildSessionCleanupKeepsTheSharedKnowledge(t *testing.T) {
 
 	model.cleanupRoomState(ctx, "parent-1")
 
+	if exists, err := rc.Exists(ctx, runtime[1]).Result(); err != nil || exists != 0 {
+		t.Errorf("the parent's knowledge job lock must be cleaned (err %v)", err)
+	}
 	for _, key := range shared {
-		if exists, err := rc.Exists(ctx, key).Result(); err != nil || exists != 0 {
-			t.Errorf("ending the parent room must remove %s (err %v)", key, err)
+		if exists, err := rc.Exists(ctx, key).Result(); err != nil || exists != 1 {
+			t.Errorf("ending the parent room must keep %s until its TTL (err %v)", key, err)
 		}
 	}
 }

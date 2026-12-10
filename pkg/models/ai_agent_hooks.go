@@ -153,8 +153,8 @@ func (m *AIAgentModel) StopForRoomEnd(ctx context.Context, roomId string) {
 
 // cleanupRoomState removes every room-scoped key of the agent, including the
 // host-supplied provider credentials, the external MCP configuration, the
-// pre-warmed tools, the output cache and the knowledge cache. The keys also
-// carry a TTL as a safety net.
+// pre-warmed tools, the output cache and the knowledge job lock. The fetched
+// documents and their guides stay until their TTL expires.
 func (m *AIAgentModel) cleanupRoomState(ctx context.Context, roomId string) {
 	_ = m.rds.Del(ctx,
 		aiAgentKey(roomId, aiAgentKeyState),
