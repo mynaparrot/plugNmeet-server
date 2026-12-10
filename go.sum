@@ -231,6 +231,8 @@ github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 h1:C3w9PqII01/Oq
 github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822/go.mod h1:+n7T8mK8HuQTcFwEeznm/DIxMOiR9yIdICNftLE1DvQ=
 github.com/mynaparrot/plugnmeet-insights v0.0.0-20261210082918-6c0ca3689683 h1:oeRTlAOAjebhXWMQVHH3L037zjjh8ztssbFW/X76dxU=
 github.com/mynaparrot/plugnmeet-insights v0.0.0-20261210082918-6c0ca3689683/go.mod h1:BJ4s0TJ73qWxKA9DXo6/+3kR+ZA290Q9LQ3LLrmB5Co=
+github.com/mynaparrot/plugnmeet-insights v0.0.0-20261210110915-1831695c12b3 h1:mM+l76e8WtATFB5e6e6H5Oko0WjBfarOXD3JN98AaGg=
+github.com/mynaparrot/plugnmeet-insights v0.0.0-20261210110915-1831695c12b3/go.mod h1:BJ4s0TJ73qWxKA9DXo6/+3kR+ZA290Q9LQ3LLrmB5Co=
 github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261210082102-be46c5c7bba4 h1:1SxjvwbX5Gdj2625MAD8DtEmqHYIfaE5L9kGGyUMVFs=
 github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261210082102-be46c5c7bba4/go.mod h1:UjGLGy2+URA3PzO83JivBgLR3B09oGq0l5APfQV/X3w=
 github.com/nats-io/jwt/v2 v2.9.0 h1:vNGoGgEjB1R5OMDSy16U0vTQJo3ewXe716SWCeDhQ2s=
