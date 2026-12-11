@@ -18,11 +18,11 @@ require (
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
 	github.com/microcosm-cc/bluemonday v1.0.27
-	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261210110915-1831695c12b3
+	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261211211007-31cc810f6242
 	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261210082102-be46c5c7bba4
-	github.com/nats-io/jwt/v2 v2.9.0
+	github.com/nats-io/jwt/v2 v2.9.1
 	github.com/nats-io/nats.go v1.56.0
-	github.com/nats-io/nkeys v0.5.0
+	github.com/nats-io/nkeys v0.5.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sirupsen/logrus v1.10.2

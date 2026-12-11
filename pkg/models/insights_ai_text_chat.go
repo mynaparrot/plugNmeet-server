@@ -253,7 +253,9 @@ const adminTextChatToolsPrompt = "You are the assistant of the room administrato
 	"notepad), never switch to the other surface just because a tool call failed once while opening; retry " +
 	"the requested surface's tool once instead. On the whiteboard, every tool call creates one visual group and " +
 	"returns groupId and anchorElementId: group related explanatory cards/notes into a single " +
-	"whiteboard_write_content call, and place items that belong side-by-side (such as explanation notes beside a " +
+	"whiteboard_write_content call, and choose cards_per_row from the content in every sticky_note/vocabulary_card " +
+	"call (1 for sequential detail, 2/3/4 for short related items, features or vocabulary) rather than from the " +
+	"style; heading and body prose always stack vertically. Place items that belong side-by-side (such as explanation notes beside a " +
 	"diagram) with layout=\"right_of_element\" plus anchor_element_id set to the other group's anchorElementId or " +
 	"groupId (for a follow-up you may also omit anchor_element_id or pass \"last\", which anchors to the group " +
 	"drawn most recently). Use layout=\"free_space\" for a new or unrelated topic/section so it starts below existing content " +
