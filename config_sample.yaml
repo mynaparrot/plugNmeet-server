@@ -495,7 +495,7 @@ insights:
       id: "default-gemini-creds"
       options:
         # Model used for the bidirectional realtime session (audio in and out).
-        realtime_model: "gemini-3.8-live"
+        realtime_model: "gemini-4-live"
         # Text model used for rolling conversation summarization and at room end to refine the AI_AGENT_SESSION_SUMMARY artifact.
         # Leave it unset to use the deterministic local summary without LLM synthesis.
         summarize_model: "gemini-3.1-flash-lite"
@@ -510,7 +510,7 @@ insights:
         # speech_eval_account_id: "eastus_standard"
         # Multimodal model that reads the scanned pages and knowledge images of a source. Leave it unset to reuse summarize_model,
         # or set "none" to ingest documents with their embedded text only.
-        # vision_model: "gemini-3.1-flash-lite"
+        vision_model: "gemini-3.1-flash-lite"
         # Optional: Gemini Live (BidiGenerateContent) currently requires "v1beta".
         # Leave unset to use the genai SDK default.
         api_version: "v1beta"
@@ -541,9 +541,9 @@ insights:
           # price_per_hour: <provider price per hour>
         # Image reading. Without a vision_model entry these tokens fall back to
         # the summarize_model price above.
-        # vision_model:
-        #   input_price_per_million_tokens: 0.25
-        #   output_price_per_million_tokens: 1.50
+        vision_model:
+          input_price_per_million_tokens: 0.25
+          output_price_per_million_tokens: 1.50
         # The avatar stream is billed per minute of generated video.
         # avatar_model:
         #   price_per_minute: 0.10
