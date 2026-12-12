@@ -1,5 +1,56 @@
 # Changelog
 
+## [2.6.0](https://github.com/mynaparrot/plugNmeet-server/compare/v2.5.7...v2.6.0) (2026-12-12)
+
+
+### Features
+
+* 1-on-1 AI agent ([#966](https://github.com/mynaparrot/plugNmeet-server/issues/966)) ([9cde1db](https://github.com/mynaparrot/plugNmeet-server/commit/9cde1db2f149293856c0c1c523ef43bda7701fc2))
+* 15s reconnect grace period and immediate offline on intentional leave ([becd4c1](https://github.com/mynaparrot/plugNmeet-server/commit/becd4c1cdf82847a8d8c53c77d827b66f7482821))
+* add gemini summarize_mode standard mode ([4a53bfa](https://github.com/mynaparrot/plugNmeet-server/commit/4a53bfad2a9608687985c4d672220edea51b2d66))
+* added database failover + redis cluster ([0e26c0d](https://github.com/mynaparrot/plugNmeet-server/commit/0e26c0d259f1a93642a25109a4845213a5f78d1e))
+* **AI Agent:** added new `whiteboard_draw_chart` tool ([bb7e4e3](https://github.com/mynaparrot/plugNmeet-server/commit/bb7e4e374c2f055801b03bed46efa7e31717383c))
+* **AI Agent:** added new `whiteboard_draw_graph` tool ([72e68bc](https://github.com/mynaparrot/plugNmeet-server/commit/72e68bc92ab167cbb624a1cad7270dee60349a1f))
+* **config:** add optional livekit_info.client_host for the client-facing URL ([7b2bf9c](https://github.com/mynaparrot/plugNmeet-server/commit/7b2bf9cc45acf1ce49c9155a0ab253a41eb32e45))
+* **countdown-timer:** host-controlled meeting countdown timer ([#936](https://github.com/mynaparrot/plugNmeet-server/issues/936)) ([d806361](https://github.com/mynaparrot/plugNmeet-server/commit/d806361671bafc54c6237b2e2517c26316dd4da5))
+* export whiteboard/notepad enhancement ([#969](https://github.com/mynaparrot/plugNmeet-server/issues/969)) ([5ee3288](https://github.com/mynaparrot/plugNmeet-server/commit/5ee3288c281298ffacaf03f0032cedcd55a8d10a))
+* openAI TTS migration to gpt-realtime-2.1-mini ([d31fd21](https://github.com/mynaparrot/plugNmeet-server/commit/d31fd2110da84510e5583df5196a8aef28b28be2))
+* **polls:** support text-answer polls with atomic Redis grouping and validation ([#938](https://github.com/mynaparrot/plugNmeet-server/issues/938)) ([d806361](https://github.com/mynaparrot/plugNmeet-server/commit/d806361671bafc54c6237b2e2517c26316dd4da5))
+* **recording:** route recorder tasks and JetStream consumers by CloudRecordingVariants ([18b5609](https://github.com/mynaparrot/plugNmeet-server/commit/18b5609e8fbbc0acbe6aeb6921dd5768a0c438f3))
+* standardize client and integration responses and prevent internal error leaks ([#950](https://github.com/mynaparrot/plugNmeet-server/issues/950)) ([870b1c5](https://github.com/mynaparrot/plugNmeet-server/commit/870b1c537bdbc389cfd2633371a4192231597dce))
+* strip sensitive room metadata for waiting users and defer media init until join ([a8c8439](https://github.com/mynaparrot/plugNmeet-server/commit/a8c8439254030b8bd5ca4e6247aebed01a4b15d2))
+
+
+### Bug Fixes
+
+* added detail agent continuation summary ([f8df3fa](https://github.com/mynaparrot/plugNmeet-server/commit/f8df3fa5f7d0664c2fae96909cf3f6d84c5014e4))
+* added few more error messages ([e28213f](https://github.com/mynaparrot/plugNmeet-server/commit/e28213f7ed3af15ccb385dae051c3b323f0b25f9))
+* added missing error string ([33c1015](https://github.com/mynaparrot/plugNmeet-server/commit/33c10150b94c72a60aa7a7352dda8d8877aa2969))
+* added recommended config ([1260880](https://github.com/mynaparrot/plugNmeet-server/commit/1260880c76152e63a9d1a6455ee92508c9b06656))
+* always share download link not open new tab ([125c838](https://github.com/mynaparrot/plugNmeet-server/commit/125c838173c1f9dfdf7952c02276edd6929c5e6b))
+* **analytics:** ignore transient NATS reconnects in user join/left events ([3f3ef73](https://github.com/mynaparrot/plugNmeet-server/commit/3f3ef73700c6e73e35dbd536dae3bf6b26926738))
+* bump fiber `v3.7.0` ([3b28ccb](https://github.com/mynaparrot/plugNmeet-server/commit/3b28ccb8ba48a4041e7b5572c108779842d5e39e))
+* cluster stop/end and restart fix ([592eb3c](https://github.com/mynaparrot/plugNmeet-server/commit/592eb3c9c021365e8400e9d12dcaccb81718fcfa))
+* cost calculation ([fd16dcd](https://github.com/mynaparrot/plugNmeet-server/commit/fd16dcd6a7bbde563aa8988185ca7d15fad44256))
+* ensure we're sending 200 status unless there is actual error ([93ce974](https://github.com/mynaparrot/plugNmeet-server/commit/93ce9749ef6895294326ac2436fdea045c5d4509))
+* follow `cards_per_row` param specially for sticky note type ([25e2832](https://github.com/mynaparrot/plugNmeet-server/commit/25e2832d91e2d040878b9aa92d09dff669679ba5))
+* geometry labels placement ([496f23c](https://github.com/mynaparrot/plugNmeet-server/commit/496f23c52d52f3d1eba94cc30a279a76c6332a50))
+* harden path validation, nil safety, and input sanitization ([cb46b21](https://github.com/mynaparrot/plugNmeet-server/commit/cb46b218c48bdbe2181fd5e69a38136711999581))
+* keep knowledge caching TTL longer and don't delete after parent room ended. ([3096064](https://github.com/mynaparrot/plugNmeet-server/commit/3096064be1051fc7e214cab109658890af260b45))
+* list type should return HTTP 200 success even if list empty ([b3b09e3](https://github.com/mynaparrot/plugNmeet-server/commit/b3b09e3c973862fb8c7d8f050a525d5e2aaeaa93))
+* moved agentic under insights router ([3d349b8](https://github.com/mynaparrot/plugNmeet-server/commit/3d349b89d00569935f7835811594dc79f9d93e5a))
+* moved insights related validation to its own repo ([0d40d12](https://github.com/mynaparrot/plugNmeet-server/commit/0d40d122e033a90f3dbb884ddf6758c8d8be604d))
+* **nats:** two-phase waiting-room permissions and hard-kick of removed users ([#947](https://github.com/mynaparrot/plugNmeet-server/issues/947)) ([07c4941](https://github.com/mynaparrot/plugNmeet-server/commit/07c4941fee6054be1798e186c379d58449f25f6d))
+* **notepad:** improved PDF/DOCX exports ([05e166a](https://github.com/mynaparrot/plugNmeet-server/commit/05e166a60ee6480c2939121ea77a98b952f53785))
+* **recorder:** add support to connect by NATS websocket + CustomInboxPrefix ([1fc8260](https://github.com/mynaparrot/plugNmeet-server/commit/1fc826033bb26f0d95f5a138e5d8779d0f1c6d39))
+* running poll should not be auto closed in the non 1-on-1 agent room ([31d5483](https://github.com/mynaparrot/plugNmeet-server/commit/31d5483c74ba80b49a641958b9791055fd56c6de))
+* share download link of exported file same as whiteboard ([4a2ca5f](https://github.com/mynaparrot/plugNmeet-server/commit/4a2ca5feb7edf324d66ecb5ac6c214fe07d74141))
+* skip manual offline kick when user rejoined LiveKit with new SID ([c80d1d9](https://github.com/mynaparrot/plugNmeet-server/commit/c80d1d9085406883498316aa2ee7e14df870aa96))
+* trigger remove user upon room end ([d40035a](https://github.com/mynaparrot/plugNmeet-server/commit/d40035ae8b2bbb521503eecda6d0a74bfbacbd85))
+* use `time.AfterFunc` instated of plain goroutine ([d4aef74](https://github.com/mynaparrot/plugNmeet-server/commit/d4aef744305c84dbe6607f43f6965607eea41430))
+* use storage hook logic from proto ([48f8f54](https://github.com/mynaparrot/plugNmeet-server/commit/48f8f54b6be9d370b80ff9cd5c0620cb5104d7a6))
+* we should not use uploadRes.OutputPath ([7a96823](https://github.com/mynaparrot/plugNmeet-server/commit/7a968234e75e482cab14d3cec50dc9c81fb70dd1))
+
 ## [2.5.7](https://github.com/mynaparrot/plugNmeet-server/compare/v2.5.6...v2.5.7) (2026-11-03)
 
 
