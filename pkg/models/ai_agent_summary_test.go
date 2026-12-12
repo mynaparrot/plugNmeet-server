@@ -2,9 +2,11 @@ package models
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,6 +219,148 @@ func TestFinalizeSession(t *testing.T) {
 			t.Errorf("key %q survived the finalize (exists %d, err %v)", key, exists, err)
 		}
 	}
+}
+
+func finalizeTestLockKey(roomId string) string {
+	return fmt.Sprintf(redisservice.AIAgentFinalizeLockKey, roomId)
+}
+
+// saveFinalizeTestSession records the telemetry and the progress of a learner
+// session that the finalize path must summarize.
+func saveFinalizeTestSession(t *testing.T, m *AIAgentModel, roomId string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := m.redisService.SaveAIAgentSessionTelemetry(ctx, roomId, insightsstore.AIAgentSessionTelemetry{
+		SessionID:  "session-" + roomId,
+		Topic:      "Fractions",
+		StartedAt:  1700000000000,
+		EndedAt:    1700000300000,
+		TurnsCount: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.redisService.RecordAILearningProgress(ctx, roomId, insightsstore.AIProgressEntry{Concept: "halves", Status: "practiced"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertFinalizeTestSessionKeys(t *testing.T, rc redis.UniversalClient, roomId string, wantPresent bool) {
+	t.Helper()
+	for _, suffix := range []string{"telemetry", "progress"} {
+		key := aiAgentTestKey(roomId, suffix)
+		exists, err := rc.Exists(context.Background(), key).Result()
+		if err != nil {
+			t.Fatalf("could not check the key %q: %v", key, err)
+		}
+		if present := exists == 1; present != wantPresent {
+			t.Errorf("key %q exists = %t, want %t", key, present, wantPresent)
+		}
+	}
+}
+
+func assertFinalizeTestLockReleased(t *testing.T, rc redis.UniversalClient, key string) {
+	t.Helper()
+	if exists, err := rc.Exists(context.Background(), key).Result(); err != nil || exists != 0 {
+		t.Fatalf("lock key %q still exists (exists %d, err %v)", key, exists, err)
+	}
+}
+
+// TestFinalizeSessionReleasesTheLock locks in that every return path releases
+// the finalize lock, so a later session of the same room id can be finalized.
+func TestFinalizeSessionReleasesTheLock(t *testing.T) {
+	rc := newAIAgentTestRedis(t)
+	m := newAIAgentTestModel(rc)
+	ctx := context.Background()
+	roomId := "room-lock"
+
+	// A room without any session takes and releases the lock as well.
+	if summary := m.FinalizeSession(ctx, 0, roomId, ""); summary != nil {
+		t.Fatalf("summary = %+v, want nil for a room without a session", summary)
+	}
+	assertFinalizeTestLockReleased(t, rc, finalizeTestLockKey(roomId))
+
+	saveFinalizeTestSession(t, m, roomId)
+	if summary := m.FinalizeSession(ctx, 0, roomId, ""); summary == nil {
+		t.Fatal("no summary was built for a room with a session")
+	}
+	assertFinalizeTestLockReleased(t, rc, finalizeTestLockKey(roomId))
+	assertFinalizeTestSessionKeys(t, rc, roomId, false)
+
+	// A later, legitimate session of the same room must not be blocked.
+	saveFinalizeTestSession(t, m, roomId)
+	if summary := m.FinalizeSession(ctx, 0, roomId, ""); summary == nil {
+		t.Fatal("no summary was built for the second session of the room")
+	}
+	assertFinalizeTestSessionKeys(t, rc, roomId, false)
+}
+
+// TestFinalizeSessionKeepsTheSessionWhenAnotherNodeHoldsTheLock locks in the
+// fail closed path: a node that does not own the lock must neither summarize the
+// session nor drop its state, which would bill the provider twice or lose the
+// session before the owner summarizes it.
+func TestFinalizeSessionKeepsTheSessionWhenAnotherNodeHoldsTheLock(t *testing.T) {
+	rc := newAIAgentTestRedis(t)
+	owner := newAIAgentTestModel(rc)
+	m := newAIAgentTestModel(rc)
+	ctx := context.Background()
+	roomId := "room-held"
+
+	saveFinalizeTestSession(t, m, roomId)
+
+	otherLock := owner.redisService.NewLock(finalizeTestLockKey(roomId), aiAgentFinalizeLockTTL)
+	if acquired, err := otherLock.TryLock(ctx); err != nil || !acquired {
+		t.Fatalf("could not hold the lock of the other node: %v", err)
+	}
+	if summary := m.FinalizeSession(ctx, 0, roomId, ""); summary != nil {
+		t.Fatalf("summary = %+v, want nil while another node finalizes", summary)
+	}
+	assertFinalizeTestSessionKeys(t, rc, roomId, true)
+
+	if err := otherLock.Unlock(ctx); err != nil {
+		t.Fatalf("could not release the lock of the other node: %v", err)
+	}
+	if summary := m.FinalizeSession(ctx, 0, roomId, ""); summary == nil {
+		t.Fatal("no summary was built after the other node released the lock")
+	}
+	assertFinalizeTestLockReleased(t, rc, finalizeTestLockKey(roomId))
+	assertFinalizeTestSessionKeys(t, rc, roomId, false)
+}
+
+// TestFinalizeSessionRunsOnceForConcurrentNodes locks in single flight: two
+// independent models that share one Redis finalize a room exactly once.
+func TestFinalizeSessionRunsOnceForConcurrentNodes(t *testing.T) {
+	rc := newAIAgentTestRedis(t)
+	models := []*AIAgentModel{newAIAgentTestModel(rc), newAIAgentTestModel(rc)}
+	ctx := context.Background()
+	roomId := "room-cluster"
+
+	saveFinalizeTestSession(t, models[0], roomId)
+
+	start := make(chan struct{})
+	results := make([]*plugnmeet.AIAgentSessionSummary, len(models))
+	var wg sync.WaitGroup
+	for i, model := range models {
+		wg.Add(1)
+		go func(i int, model *AIAgentModel) {
+			defer wg.Done()
+			<-start
+			results[i] = model.FinalizeSession(ctx, 0, roomId, "")
+		}(i, model)
+	}
+	close(start)
+	wg.Wait()
+
+	finalized := 0
+	for _, summary := range results {
+		if summary != nil {
+			finalized++
+		}
+	}
+	if finalized != 1 {
+		t.Fatalf("finalized sessions = %d, want exactly one of %d nodes", finalized, len(models))
+	}
+	assertFinalizeTestLockReleased(t, rc, finalizeTestLockKey(roomId))
+	assertFinalizeTestSessionKeys(t, rc, roomId, false)
 }
 
 // TestAIAgentSessionLearnerTelemetry locks in that the learner recorded in the

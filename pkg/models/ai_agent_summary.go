@@ -24,9 +24,6 @@ import (
 // FinalizeSession stops the room's agent, writes the session summary artifact and drops the Redis state
 // the summary was built from. A room without any agent activity returns nil.
 func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, roomId, roomSid string) *plugnmeet.AIAgentSessionSummary {
-	if m == nil {
-		return nil
-	}
 	log := m.logger.WithFields(logrus.Fields{"roomId": roomId, "roomSid": roomSid, "method": "FinalizeSession"})
 
 	// The agent flushes its telemetry to Redis while stopping.
@@ -35,10 +32,28 @@ func (m *AIAgentModel) FinalizeSession(ctx context.Context, roomTableId uint64, 
 	cleanupCtx, cancel := context.WithTimeout(ctx, aiAgentCleanupTimeout)
 	defer cancel()
 
-	if m.redisService == nil {
-		m.cleanupRoomState(cleanupCtx, roomId)
+	// Only one node finalizes a room session: a duplicate run would summarize the same telemetry,
+	// bill the provider twice and write a second set of artifacts.
+	finalizeLock := m.redisService.NewLock(fmt.Sprintf(redisservice.AIAgentFinalizeLockKey, roomId), aiAgentFinalizeLockTTL)
+	acquired, err := finalizeLock.TryLock(cleanupCtx)
+	if err != nil {
+		// Fail closed: without the lock a second run could charge the provider twice.
+		log.WithError(err).Error("could not acquire the ai agent finalize lock")
 		return nil
 	}
+	if !acquired {
+		log.Info("another node is finalizing the ai agent session")
+		return nil
+	}
+	// The release must not be skipped by an already cancelled caller context,
+	// which would keep the room locked until the TTL expires.
+	defer func() {
+		unlockCtx, unlockCancel := context.WithTimeout(context.WithoutCancel(ctx), aiAgentFinalizeUnlockTimeout)
+		defer unlockCancel()
+		if err := finalizeLock.Unlock(unlockCtx); err != nil {
+			log.WithError(err).Error("could not release the ai agent finalize lock")
+		}
+	}()
 
 	telemetry, err := m.redisService.GetAIAgentSessionTelemetry(cleanupCtx, roomId)
 	if err != nil {

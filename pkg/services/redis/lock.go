@@ -16,6 +16,7 @@ const (
 	janitorLockKey           = Prefix + "janitorLeaderLock"
 	RecorderTaskLockKey      = Prefix + "recorderTaskLock-%s-%s" // roomID, taskType
 	MergeRecordingReqLockKey = Prefix + "mergeRecording-%s"      // roomSid
+	AIAgentFinalizeLockKey   = Prefix + "aiAgentFinalizeLock-%s" // roomId
 )
 
 // unlockScript is a Lua script for atomic check-and-delete.

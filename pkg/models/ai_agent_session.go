@@ -733,9 +733,9 @@ func (m *AIAgentModel) unlockWorkspace(roomId string) {
 	}
 }
 
-// closeBreakoutRoomAfterStop saves the session summary of a breakout room and
-// then ends the room, so its session slot is freed and the room disappears from
-// the parent's list of active breakout rooms. Only the 1-on-1 room of an auto
+// closeBreakoutRoomAfterStop ends a breakout room and then saves its session
+// summary, so its session slot is freed and the room disappears from the
+// parent's list of active breakout rooms. Only the 1-on-1 room of an auto
 // per-user session exists solely for its session; an AI breakout room of a
 // normal session is a regular breakout room, whose lifecycle belongs to its
 // duration or to the host who created it.
@@ -774,12 +774,13 @@ func (m *AIAgentModel) closeBreakoutRoomAfterStop(roomId, reason string) {
 		ctx, cancel := context.WithTimeout(m.ctx, aiAgentRoomCloseTimeout)
 		defer cancel()
 
-		// the artifact is built from the room state, so it must come first
-		m.FinalizeSession(ctx, info.GetDbTableId(), roomId, info.GetRoomSid())
-
+		// Ending first releases the session slot; the distributed finalization lock coalesces this fallback
+		// with the room-end finalization.
 		if err := m.bkRoomModel.EndBreakoutRoom(ctx, &plugnmeet.EndBreakoutRoomReq{RoomId: parentRoomId, BreakoutRoomId: roomId}); err != nil {
 			log.WithError(err).Warn("could not end the breakout room of the stopped session")
 		}
+
+		m.FinalizeSession(ctx, info.GetDbTableId(), roomId, info.GetRoomSid())
 	}()
 }
 

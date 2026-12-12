@@ -51,6 +51,12 @@ const (
 	// has its own 90s retry budget.
 	aiAgentCleanupTimeout    = 120 * time.Second
 	aiAgentPollContextBudget = 5 * time.Second
+	// aiAgentFinalizeLockTTL adds one minute to the cleanup budget for artifact
+	// delivery, then expires so a crashed owner can be recovered.
+	aiAgentFinalizeLockTTL = aiAgentCleanupTimeout + time.Minute
+	// aiAgentFinalizeUnlockTimeout bounds the release, which must not depend on
+	// the caller context of a room that is already ending.
+	aiAgentFinalizeUnlockTimeout = 5 * time.Second
 	// aiAgentRoomCloseTimeout covers writing the transcript and summary artifacts
 	// and ending the breakout room of a finished 1-on-1 session.
 	aiAgentRoomCloseTimeout = 3 * time.Minute
