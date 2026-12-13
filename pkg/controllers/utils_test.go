@@ -1,16 +1,19 @@
 package controllers
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"buf.build/go/protovalidate"
 	"github.com/gofiber/fiber/v3"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // newCallerTestApp mounts handler behind the same trusted classification that the
@@ -201,6 +204,185 @@ func checkAuthErrorResponse(t *testing.T, msg string, code plugnmeet.StatusCode,
 	}
 	if res.GetMsgKey() != wantMsgKey {
 		t.Errorf("msg_key = %q, want %q", res.GetMsgKey(), wantMsgKey)
+	}
+}
+
+// postCallerTestAppResponse is postCallerTestApp with the HTTP status kept.
+func postCallerTestAppResponse(t *testing.T, handler fiber.Handler, asIntegrator bool, body string) (*http.Response, string) {
+	t.Helper()
+	app := newCallerTestApp(handler, asIntegrator)
+	resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(body)))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("failed to read body: %v", err)
+	}
+	return resp, string(b)
+}
+
+func decodeCommonResponse(t *testing.T, body string) *plugnmeet.CommonResponse {
+	t.Helper()
+	res := new(plugnmeet.CommonResponse)
+	if err := protojson.Unmarshal([]byte(body), res); err != nil {
+		t.Fatalf("failed to decode CommonResponse from %q: %v", body, err)
+	}
+	return res
+}
+
+// validationErr returns the real protovalidate violation, not a hand written one.
+func validationErr(t *testing.T, msg proto.Message) error {
+	t.Helper()
+	err := validateRequest(msg)
+	if err == nil {
+		t.Fatalf("want a validation error for an empty %T", msg)
+	}
+	var validationErr *protovalidate.ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("error %v is not a protovalidate.ValidationError", err)
+	}
+	return err
+}
+
+// TestValidationErrorJsonResponseCallers pins the caller split: field and rule
+// detail for an integrator, the untouched i18n key in msg for a browser.
+func TestValidationErrorJsonResponseCallers(t *testing.T) {
+	err := validationErr(t, new(plugnmeet.IsRoomActiveReq))
+	handler := func(c fiber.Ctx) error {
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
+	}
+
+	t.Run("integrator gets the violated field and rule", func(t *testing.T) {
+		resp, body := postCallerTestAppResponse(t, handler, true, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+		}
+
+		res := decodeCommonResponse(t, body)
+		if res.GetStatus() {
+			t.Fatalf("status = true, want false (body %q)", body)
+		}
+		if res.GetStatusCode() != plugnmeet.StatusCode_INVALID_PARAMETERS {
+			t.Errorf("status_code = %v, want %v", res.GetStatusCode(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		}
+		if want := config.MsgAuthInvalidRequest + " " + err.Error(); res.GetMsg() != want {
+			t.Errorf("msg = %q, want %q", res.GetMsg(), want)
+		}
+		if !strings.Contains(res.GetMsg(), "room_id") {
+			t.Errorf("msg = %q, want the violated field room_id", res.GetMsg())
+		}
+		if want := config.ErrRoomInvalidRequest.Error(); res.GetMsgKey() != want {
+			t.Errorf("msg_key = %q, want %q", res.GetMsgKey(), want)
+		}
+	})
+
+	t.Run("browser keeps the i18n key", func(t *testing.T) {
+		resp, body := postCallerTestAppResponse(t, handler, false, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+		}
+
+		res := decodeCommonResponse(t, body)
+		if want := config.ErrRoomInvalidRequest.Error(); res.GetMsg() != want {
+			t.Errorf("msg = %q, want the untouched i18n key %q", res.GetMsg(), want)
+		}
+		if res.GetMsgKey() != "" {
+			t.Errorf("msg_key = %q, want none for a browser caller", res.GetMsgKey())
+		}
+		if res.GetStatusCode() != plugnmeet.StatusCode_INVALID_PARAMETERS {
+			t.Errorf("status_code = %v, want %v", res.GetStatusCode(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		}
+	})
+}
+
+// TestValidationErrorJsonResponseHidesNonValidationDetail: a malformed body or an
+// internal error must not reach an integrator.
+func TestValidationErrorJsonResponseHidesNonValidationDetail(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		leaked string
+	}{
+		{
+			name:   "malformed request body",
+			err:    parseAndValidateRequest([]byte("not-json"), new(plugnmeet.IsRoomActiveReq)),
+			leaked: "not-json",
+		},
+		{
+			name:   "internal error",
+			err:    errors.New("redis: connection refused"),
+			leaked: "redis",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.err == nil {
+				t.Fatal("want an error to answer")
+			}
+			handler := func(c fiber.Ctx) error {
+				return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), tt.err, plugnmeet.StatusCode_INVALID_PARAMETERS)
+			}
+
+			resp, body := postCallerTestAppResponse(t, handler, true, "")
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+			}
+
+			res := decodeCommonResponse(t, body)
+			if want := config.MsgAuthInvalidRequest; res.GetMsg() != want {
+				t.Errorf("msg = %q, want the curated text %q", res.GetMsg(), want)
+			}
+			if strings.Contains(res.GetMsg(), tt.leaked) {
+				t.Errorf("msg = %q leaks %q", res.GetMsg(), tt.leaked)
+			}
+			if want := config.ErrRoomInvalidRequest.Error(); res.GetMsgKey() != want {
+				t.Errorf("msg_key = %q, want %q", res.GetMsgKey(), want)
+			}
+		})
+	}
+}
+
+func TestAuthHandlerValidationDetailByCaller(t *testing.T) {
+	rc := &RoomController{}
+	ac := &ArtifactController{}
+
+	tests := []struct {
+		name    string
+		handler fiber.Handler
+		empty   proto.Message
+		msgKey  string
+	}{
+		{name: "room", handler: rc.HandleIsRoomActive, empty: new(plugnmeet.IsRoomActiveReq), msgKey: config.ErrRoomInvalidRequest.Error()},
+		{name: "artifact", handler: ac.HandleGetArtifactInfo, empty: new(plugnmeet.ArtifactInfoReq), msgKey: config.ErrArtifactInvalidRequest.Error()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, body := postCallerTestAppResponse(t, tt.handler, true, "{}")
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+			}
+			res := decodeCommonResponse(t, body)
+			if want := config.MsgAuthInvalidRequest + " " + validationErr(t, tt.empty).Error(); res.GetMsg() != want {
+				t.Errorf("msg = %q, want %q", res.GetMsg(), want)
+			}
+			if res.GetMsgKey() != tt.msgKey {
+				t.Errorf("msg_key = %q, want %q", res.GetMsgKey(), tt.msgKey)
+			}
+
+			resp, body = postCallerTestAppResponse(t, tt.handler, false, "{}")
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("http status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+			}
+			res = decodeCommonResponse(t, body)
+			if res.GetMsg() != tt.msgKey {
+				t.Errorf("msg = %q, want the untouched i18n key %q", res.GetMsg(), tt.msgKey)
+			}
+		})
 	}
 }
 

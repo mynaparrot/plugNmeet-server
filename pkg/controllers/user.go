@@ -45,7 +45,7 @@ func NewUserController(args UserControllerArgs) *UserController {
 func (uc *UserController) HandleGenerateJoinToken(c fiber.Ctx) error {
 	req := new(plugnmeet.GenerateTokenReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrUserInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrUserInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	if req.UserInfo == nil {

@@ -1,6 +1,8 @@
 package controllers
 
 import (
+	"errors"
+
 	"buf.build/go/protovalidate"
 	"github.com/gofiber/fiber/v3"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
@@ -44,17 +46,23 @@ func validateRequest(msg proto.Message) error {
 // Pass only model/route produced messages (i18n keys, config sentinels) in here:
 // the curated Msg*/MsgAuth*/MsgLTI*/MsgBBB* constants are already final text.
 func callerMsg(c fiber.Ctx, msg string) string {
-	if fiber.Locals[string](c, config.LocalsCallerKey) != config.CallerIntegrator {
+	if !isIntegrator(c) {
 		return msg
 	}
 	return config.IntegratorMsg(msg)
+}
+
+// isIntegrator reads the classification the trusted route middleware set, never a
+// client-supplied value.
+func isIntegrator(c fiber.Ctx) bool {
+	return fiber.Locals[string](c, config.LocalsCallerKey) == config.CallerIntegrator
 }
 
 // callerMsgWithKey is callerMsg for the response envelopes which carry an
 // optional msg_key: browser clients keep the client-facing i18n key as msg and
 // get no msg_key, integrators get the curated English text and the key itself.
 func callerMsgWithKey(c fiber.Ctx, msg string) (string, *string) {
-	if fiber.Locals[string](c, config.LocalsCallerKey) != config.CallerIntegrator {
+	if !isIntegrator(c) {
 		return msg, nil
 	}
 	text, key := config.IntegratorMsgAndKey(msg)
@@ -81,15 +89,37 @@ var authDomainOutcomeCodes = map[plugnmeet.StatusCode]struct{}{
 }
 
 // sendAuthErrorJsonResponse sends a failed CommonResponse for the /auth endpoints.
-// An integrator acts on the domain outcomes above, so they answer HTTP 200 and the
-// failure is carried by status/status_code only; every other code keeps the HTTP
-// mapping of sendCommonErrorJsonResponse.
+// An integrator acts on the domain outcomes above, so they answer HTTP 200 and the failure is carried by status/status_code only;
+// every other code keeps the HTTP mapping of sendCommonErrorJsonResponse.
 func sendAuthErrorJsonResponse(c fiber.Ctx, msg string, code plugnmeet.StatusCode) error {
 	text, key := callerMsgWithKey(c, msg)
+	return sendFailedCallerJsonResponse(c, text, key, code)
+}
+
+// sendFailedCallerJsonResponse keeps /auth domain outcomes at HTTP 200 and uses the common error mapping for every other code.
+func sendFailedCallerJsonResponse(c fiber.Ctx, text string, key *string, code plugnmeet.StatusCode) error {
 	if _, ok := authDomainOutcomeCodes[code]; ok {
 		return utils.SendCommonProtoJsonResponse(c, false, text, code, derefMsgKey(key))
 	}
 	return utils.SendCommonErrorJsonResponse(c, text, code, derefMsgKey(key))
+}
+
+// validationErrorMsgAndKey appends the protovalidate violation detail for an ntegrator only:
+// it names the offending field and rule. A browser msg must stay the exact i18n key,
+// and any other error (malformed protojson, validator init) keeps the curated text so its detail never leaks.
+func validationErrorMsgAndKey(c fiber.Ctx, msg string, err error) (string, *string) {
+	text, key := callerMsgWithKey(c, msg)
+
+	var validationErr *protovalidate.ValidationError
+	if isIntegrator(c) && errors.As(err, &validationErr) {
+		text += " " + validationErr.Error()
+	}
+	return text, key
+}
+
+func sendValidationErrorJsonResponse(c fiber.Ctx, msg string, err error, code plugnmeet.StatusCode) error {
+	text, key := validationErrorMsgAndKey(c, msg, err)
+	return sendFailedCallerJsonResponse(c, text, key, code)
 }
 
 // sendCommonProtoJsonResponse sends a CommonResponse as protojson.

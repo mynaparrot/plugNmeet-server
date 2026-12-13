@@ -31,7 +31,7 @@ func NewRoomController(args RoomControllerArgs) *RoomController {
 func (rc *RoomController) HandleRoomCreate(c fiber.Ctx) error {
 	req := new(plugnmeet.CreateRoomReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	statusCode, room, err := rc.RoomModel.CreateRoom(c.Context(), req)
@@ -55,7 +55,7 @@ func (rc *RoomController) HandleRoomCreate(c fiber.Ctx) error {
 func (rc *RoomController) HandleIsRoomActive(c fiber.Ctx) error {
 	req := new(plugnmeet.IsRoomActiveReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	res, _, _ := rc.RoomModel.IsRoomActive(req)
@@ -72,7 +72,7 @@ func (rc *RoomController) HandleIsRoomActive(c fiber.Ctx) error {
 func (rc *RoomController) HandleGetActiveRoomInfo(c fiber.Ctx) error {
 	req := new(plugnmeet.GetActiveRoomInfoReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	status, msg, statusCode, res := rc.RoomModel.GetActiveRoomInfo(c.Context(), req)
@@ -115,7 +115,7 @@ func (rc *RoomController) HandleGetActiveRoomsInfo(c fiber.Ctx) error {
 func (rc *RoomController) HandleEndRoom(c fiber.Ctx) error {
 	req := new(plugnmeet.RoomEndReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	status, msg, statusCode := rc.RoomModel.EndRoom(c.Context(), req)
@@ -129,7 +129,7 @@ func (rc *RoomController) HandleEndRoom(c fiber.Ctx) error {
 func (rc *RoomController) HandleEndRoomInsightsServices(c fiber.Ctx) error {
 	req := new(plugnmeet.RoomEndReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	status, msg, statusCode := rc.RoomModel.EndRoomInsightsServices(c.Context(), req)
@@ -143,7 +143,7 @@ func (rc *RoomController) HandleEndRoomInsightsServices(c fiber.Ctx) error {
 func (rc *RoomController) HandleFetchPastRooms(c fiber.Ctx) error {
 	req := new(plugnmeet.FetchPastRoomsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	statusCode, result, err := rc.RoomModel.FetchPastRooms(c.Context(), req)
@@ -167,7 +167,7 @@ func (rc *RoomController) HandleFetchPastRooms(c fiber.Ctx) error {
 func (rc *RoomController) HandleBroadcastToRoom(c fiber.Ctx) error {
 	req := new(plugnmeet.BroadcastToRoomReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendCommonErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	res, _, _ := rc.RoomModel.IsRoomActive(&plugnmeet.IsRoomActiveReq{RoomId: req.RoomId})

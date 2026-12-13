@@ -38,7 +38,7 @@ func NewAnalyticsController(args AnalyticsControllerArgs) *AnalyticsController {
 func (ac *AnalyticsController) HandleFetchAnalytics(c fiber.Ctx) error {
 	req := new(plugnmeet.FetchAnalyticsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	result, err := ac.AnalyticsModel.FetchAnalytics(req)
@@ -65,7 +65,7 @@ func (ac *AnalyticsController) HandleFetchAnalytics(c fiber.Ctx) error {
 func (ac *AnalyticsController) HandleDeleteAnalytics(c fiber.Ctx) error {
 	req := new(plugnmeet.DeleteAnalyticsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	newReq := &plugnmeet.DeleteArtifactReq{
@@ -90,7 +90,7 @@ func (ac *AnalyticsController) HandleDeleteAnalytics(c fiber.Ctx) error {
 func (ac *AnalyticsController) HandleGetAnalyticsDownloadToken(c fiber.Ctx) error {
 	req := new(plugnmeet.GetAnalyticsDownloadTokenReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	newReq := &plugnmeet.GetArtifactDownloadTokenReq{

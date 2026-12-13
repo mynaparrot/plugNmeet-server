@@ -78,7 +78,7 @@ func (pc *PollsController) HandleCreatePollAuth(c fiber.Ctx) error {
 	req := new(plugnmeet.CreatePollReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
 		pc.logger.WithError(err).Warnln("failed to unmarshal create poll request")
-		return sendAuthErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRoomInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	if req.RoomId == "" {

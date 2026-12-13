@@ -36,7 +36,7 @@ func NewArtifactController(args ArtifactControllerArgs) *ArtifactController {
 func (ac *ArtifactController) HandleFetchArtifacts(c fiber.Ctx) error {
 	req := new(plugnmeet.FetchArtifactsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	result, err := ac.ArtifactModel.FetchArtifacts(req)
@@ -62,7 +62,7 @@ func (ac *ArtifactController) HandleFetchArtifacts(c fiber.Ctx) error {
 func (ac *ArtifactController) HandleGetArtifactDownloadToken(c fiber.Ctx) error {
 	req := new(plugnmeet.GetArtifactDownloadTokenReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	token, err := ac.ArtifactModel.GetArtifactDownloadToken(req)
@@ -107,7 +107,7 @@ func (ac *ArtifactController) HandleDownloadArtifact(c fiber.Ctx) error {
 func (ac *ArtifactController) HandleGetArtifactInfo(c fiber.Ctx) error {
 	req := new(plugnmeet.ArtifactInfoReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	res, err := ac.ArtifactModel.GetArtifactInfoByArtifactId(req.ArtifactId)
@@ -125,7 +125,7 @@ func (ac *ArtifactController) HandleGetArtifactInfo(c fiber.Ctx) error {
 func (ac *ArtifactController) HandleDeleteArtifact(c fiber.Ctx) error {
 	req := new(plugnmeet.DeleteArtifactReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrArtifactInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	if err := ac.ArtifactModel.DeleteArtifact(req); err != nil {

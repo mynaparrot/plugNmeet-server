@@ -43,7 +43,7 @@ func NewRecordingController(args RecordingControllerArgs) *RecordingController {
 func (rc *RecordingController) HandleFetchRecordings(c fiber.Ctx) error {
 	req := new(plugnmeet.FetchRecordingsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	result, err := rc.recordingModel.FetchRecordings(req)
@@ -69,7 +69,7 @@ func (rc *RecordingController) HandleFetchRecordings(c fiber.Ctx) error {
 func (rc *RecordingController) HandleRecordingInfo(c fiber.Ctx) error {
 	req := new(plugnmeet.RecordingInfoReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	result, err := rc.recordingModel.RecordingInfo(req)
@@ -88,7 +88,7 @@ func (rc *RecordingController) HandleRecordingInfo(c fiber.Ctx) error {
 func (rc *RecordingController) HandleUpdateRecordingMetadata(c fiber.Ctx) error {
 	req := new(plugnmeet.UpdateRecordingMetadataReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	err := rc.recordingModel.UpdateRecordingMetadata(req)
@@ -106,7 +106,7 @@ func (rc *RecordingController) HandleUpdateRecordingMetadata(c fiber.Ctx) error 
 func (rc *RecordingController) HandleMergeRecordings(c fiber.Ctx) error {
 	req := new(plugnmeet.MergeRecordingsReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	statusCode, err := rc.recordingModel.MergeRecordings(c.Context(), req)
@@ -130,7 +130,7 @@ func (rc *RecordingController) HandleMergeRecordings(c fiber.Ctx) error {
 func (rc *RecordingController) HandleDeleteRecording(c fiber.Ctx) error {
 	req := new(plugnmeet.DeleteRecordingReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	err := rc.recordingModel.DeleteRecording(req)
@@ -148,7 +148,7 @@ func (rc *RecordingController) HandleDeleteRecording(c fiber.Ctx) error {
 func (rc *RecordingController) HandleGetDownloadToken(c fiber.Ctx) error {
 	req := new(plugnmeet.GetDownloadTokenReq)
 	if err := parseAndValidateRequest(c.Body(), req); err != nil {
-		return sendAuthErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), plugnmeet.StatusCode_INVALID_PARAMETERS)
+		return sendValidationErrorJsonResponse(c, config.ErrRecordingInvalidRequest.Error(), err, plugnmeet.StatusCode_INVALID_PARAMETERS)
 	}
 
 	token, err := rc.recordingModel.GetDownloadToken(req)
