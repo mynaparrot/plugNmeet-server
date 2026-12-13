@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - 'main'
+    paths-ignore:
+      - 'docker-build/Dockerfile.base' # Handled by build-base.yml
 
 permissions:
   contents: read

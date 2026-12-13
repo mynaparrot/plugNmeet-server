@@ -3,6 +3,8 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'docker-build/Dockerfile.base' # Handled by build-base.yml
 
 permissions:
   contents: write

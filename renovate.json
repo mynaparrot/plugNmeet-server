@@ -2,5 +2,16 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
   "description": "Schedule to run only on Sunday at midnight to reduce noise during the week.",
-  "schedule": ["before 3am on sunday"]
+  "schedule": ["before 3am on sunday"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update versions annotated with a `# renovate: datasource=... depName=...` comment in Dockerfiles",
+      "managerFilePatterns": ["/(^|/)Dockerfile(\\.[^/]+)?$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>[a-z-]+?) depName=(?<depName>\\S+)\\s+(?:ENV|ARG) \\w+=(?<currentValue>\\S+)"
+      ],
+      "versioningTemplate": "semver"
+    }
+  ]
 }
