@@ -104,7 +104,7 @@ func sendFailedCallerJsonResponse(c fiber.Ctx, text string, key *string, code pl
 	return utils.SendCommonErrorJsonResponse(c, text, code, derefMsgKey(key))
 }
 
-// validationErrorMsgAndKey appends the protovalidate violation detail for an ntegrator only:
+// validationErrorMsgAndKey appends the protovalidate violation detail for an integrator only:
 // it names the offending field and rule. A browser msg must stay the exact i18n key,
 // and any other error (malformed protojson, validator init) keeps the curated text so its detail never leaks.
 func validationErrorMsgAndKey(c fiber.Ctx, msg string, err error) (string, *string) {
