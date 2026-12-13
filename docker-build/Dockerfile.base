@@ -28,12 +28,47 @@ RUN go install github.com/air-verse/air@latest
 # We use a specific version for deterministic builds.
 # renovate: datasource=github-tags depName=ArtifexSoftware/mupdf
 ARG MUPDF_VERSION=1.28.7
-RUN wget -O mupdf.tar.gz "https://casper.mupdf.com/downloads/archive/mupdf-${MUPDF_VERSION}-source.tar.gz" && \
-    mkdir mupdf && tar --strip-components=1 -xzf mupdf.tar.gz -C mupdf && \
-    rm mupdf.tar.gz && \
-    cd mupdf && \
-    make HAVE_X11=no HAVE_GLUT=no HAVE_LEPTONICA=no HAVE_TESSERACT=no prefix=/usr/local install && \
-    cd .. && rm -rf mupdf
+# Download, build, install and cleanup happen in one layer so neither the source
+# archive nor the extracted source tree is committed to the image. The archive URL
+# and the NOTICE below are both derived from MUPDF_VERSION so they cannot drift.
+RUN set -eux; \
+    mupdf_url="https://casper.mupdf.com/downloads/archive/mupdf-${MUPDF_VERSION}-source.tar.gz"; \
+    wget -O /tmp/mupdf.tar.gz "$mupdf_url"; \
+    mkdir -p /tmp/mupdf-build; \
+    tar --strip-components=1 -xzf /tmp/mupdf.tar.gz -C /tmp/mupdf-build; \
+    cd /tmp/mupdf-build; \
+    make HAVE_X11=no HAVE_GLUT=no HAVE_LEPTONICA=no HAVE_TESSERACT=no prefix=/usr/local install-tools; \
+    install -D -m 0644 COPYING /usr/share/licenses/mupdf/AGPL-3.0.txt; \
+    mkdir -p /usr/share/doc/mupdf; \
+    cd /; \
+    rm -rf /tmp/mupdf-build /tmp/mupdf.tar.gz; \
+    cat > /usr/share/doc/mupdf/NOTICE <<NOTICE
+MuPDF / mutool NOTICE
+
+MuPDF is Copyright (C) Artifex Software, Inc.
+MuPDF is licensed under the GNU Affero General Public License, version 3 or (at your option) any later version.
+The full license text is installed at /usr/share/licenses/mupdf/AGPL-3.0.txt.
+
+This MuPDF build installs only the standalone "mutool" executable from the unmodified upstream release archive.
+It installs no MuPDF development libraries or C headers.
+
+  MuPDF version:  ${MUPDF_VERSION}
+  Source archive: ${mupdf_url}
+
+No patches are applied: that archive is used exactly as released by Artifex, and
+it is built from the extracted source directory with this exact command:
+
+  make HAVE_X11=no HAVE_GLUT=no HAVE_LEPTONICA=no HAVE_TESSERACT=no prefix=/usr/local install-tools
+
+The public build recipe for this image is:
+
+  https://github.com/mynaparrot/plugNmeet-server/blob/main/docker-build/Dockerfile.base
+
+Usage in this image: plugNmeet only runs "mutool" as a separate command line program (for example "mutool show" and "mutool draw");
+no MuPDF C/C++ code is linked into plugnmeet-server. This notice covers the MuPDF object code distributed in this image only.
+It says nothing about the license of plugNmeet's own code, and the image also contains other components under their
+own licenses (Debian packages, the Azure Speech SDK and plugnmeet-server itself).
+NOTICE
 
 # 3. Download and extract the Azure Speech SDK.
 # This is also cached. It will only re-run if the URL changes.

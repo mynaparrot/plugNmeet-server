@@ -47,6 +47,9 @@ RUN export DEBIAN_FRONTEND=noninteractive; \
 # Copy the compiled binary and required assets from the builder stage.
 COPY --from=builder /go/src/app/plugnmeet-server /usr/bin/plugnmeet-server
 COPY --from=builder /usr/local/bin/mutool /usr/bin/mutool
+# MuPDF is AGPL-3.0-or-later: keep the license text and notice next to mutool.
+COPY --from=builder /usr/share/licenses/mupdf /usr/share/licenses/mupdf
+COPY --from=builder /usr/share/doc/mupdf /usr/share/doc/mupdf
 COPY --from=builder /opt/speechsdk /opt/speechsdk
 
 # Copy and set up the entrypoint.
