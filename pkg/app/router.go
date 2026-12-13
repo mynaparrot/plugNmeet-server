@@ -5,6 +5,7 @@ import (
 	"io"
 	"path"
 	"runtime"
+	"runtime/debug"
 	"strings"
 
 	"github.com/goccy/go-json"
@@ -27,6 +28,19 @@ import (
 type Router struct {
 	fiberApp *fiber.App
 	ctrl     ApplicationControllers
+}
+
+// newRecoverMiddleware recovers panics and logs them with a stack trace to ll.
+func newRecoverMiddleware(ll *logrus.Logger) fiber.Handler {
+	return rr.New(rr.Config{
+		EnableStackTrace: true,
+		StackTraceHandler: func(c fiber.Ctx, e any) {
+			ll.WithFields(logrus.Fields{
+				"method": c.Method(),
+				"path":   c.Path(),
+			}).Errorf("recovered panic: %v\n%s", e, debug.Stack())
+		},
+	})
 }
 
 func NewRouter(appConfig *config.AppConfig, ctrl ApplicationControllers, ll *logrus.Logger) *Router {
@@ -54,7 +68,7 @@ func NewRouter(appConfig *config.AppConfig, ctrl ApplicationControllers, ll *log
 
 	// --- App Initialization & Middleware ---
 	app := fiber.New(cnf)
-	app.Use(rr.New())
+	app.Use(newRecoverMiddleware(ll))
 
 	// serving static files from assets dir
 	assets := path.Join(appConfig.Client.Path, "assets")

@@ -12,6 +12,7 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+	"github.com/mynaparrot/plugnmeet-protocol/utils"
 	"github.com/mynaparrot/plugnmeet-server/pkg/config"
 	"github.com/sirupsen/logrus"
 )
@@ -369,4 +370,64 @@ func TestExternalMediaHandlersRejectUnsafeUrls(t *testing.T) {
 			t.Errorf("startExternalMediaPlayBack accepted unsafe url %q", url)
 		}
 	}
+}
+
+// TestValidatePreassignedBreakoutRoomsUsesNormalizedServerMax proves the
+// server-wide breakout cap still bounds pre-assignments now that request
+// defaulting no longer mutates the shared room default settings.
+func TestValidatePreassignedBreakoutRoomsUsesNormalizedServerMax(t *testing.T) {
+	newModel := func(maxRooms uint32) *RoomModel {
+		return &RoomModel{
+			app:    &config.AppConfig{RoomDefaultSettings: &utils.RoomDefaultSettings{MaxNumBreakoutRooms: new(maxRooms)}},
+			logger: logrus.NewEntry(logrus.New()),
+		}
+	}
+	newReq := func(count int) *plugnmeet.CreateRoomReq {
+		rooms := make([]*plugnmeet.PreassignedBreakoutRoom, count)
+		for i := range rooms {
+			rooms[i] = new(plugnmeet.PreassignedBreakoutRoom)
+		}
+		return &plugnmeet.CreateRoomReq{
+			RoomId: "room-1",
+			Metadata: &plugnmeet.RoomMetadata{
+				RoomFeatures: &plugnmeet.RoomCreateFeatures{
+					BreakoutRoomFeatures: &plugnmeet.BreakoutRoomFeatures{
+						IsAllow:            false,
+						AllowedNumberRooms: 0,
+						PreassignedRooms:   rooms,
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("cap is enforced when the request allows no rooms", func(t *testing.T) {
+		m := newModel(utils.BreakoutRoomMaxCap)
+		r := newReq(int(utils.BreakoutRoomMaxCap) + 1)
+		m.setRoomDefaults(r)
+		if err := m.validatePreassignedBreakoutRooms(r, m.logger); !errors.Is(err, config.ErrRoomPreassignedLimit) {
+			t.Fatalf("err = %v, want %v", err, config.ErrRoomPreassignedLimit)
+		}
+		if got := *m.app.RoomDefaultSettings.MaxNumBreakoutRooms; got != utils.BreakoutRoomMaxCap {
+			t.Fatalf("shared MaxNumBreakoutRooms = %d, want %d", got, utils.BreakoutRoomMaxCap)
+		}
+	})
+
+	t.Run("configured lower max is enforced", func(t *testing.T) {
+		m := newModel(2)
+		r := newReq(3)
+		m.setRoomDefaults(r)
+		if err := m.validatePreassignedBreakoutRooms(r, m.logger); !errors.Is(err, config.ErrRoomPreassignedLimit) {
+			t.Fatalf("err = %v, want %v", err, config.ErrRoomPreassignedLimit)
+		}
+	})
+
+	t.Run("count within max is accepted", func(t *testing.T) {
+		m := newModel(2)
+		r := newReq(2)
+		m.setRoomDefaults(r)
+		if err := m.validatePreassignedBreakoutRooms(r, m.logger); err != nil {
+			t.Fatalf("unexpected refusal: %v", err)
+		}
+	})
 }

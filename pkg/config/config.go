@@ -195,8 +195,9 @@ func InitAppConfig(appCnf *AppConfig) (*AppConfig, error) {
 	}
 
 	if appCnf.RoomDefaultSettings == nil {
-		appCnf.RoomDefaultSettings = &utils.RoomDefaultSettings{}
+		appCnf.RoomDefaultSettings = new(utils.RoomDefaultSettings)
 	}
+	normalizeMaxNumBreakoutRooms(appCnf.RoomDefaultSettings)
 	if appCnf.RoomDefaultSettings.MaxPreloadedWhiteboardFileSize == nil {
 		appCnf.RoomDefaultSettings.MaxPreloadedWhiteboardFileSize = new("5mb")
 	}
@@ -297,6 +298,14 @@ func InitAppConfig(appCnf *AppConfig) (*AppConfig, error) {
 	}
 
 	return appCnf, nil
+}
+
+// normalizeMaxNumBreakoutRooms resolves the effective server-wide breakout room
+func normalizeMaxNumBreakoutRooms(s *utils.RoomDefaultSettings) {
+	maxRooms := s.MaxNumBreakoutRooms
+	if maxRooms == nil || *maxRooms == 0 || *maxRooms > utils.BreakoutRoomMaxCap {
+		s.MaxNumBreakoutRooms = new(utils.BreakoutRoomMaxCap)
+	}
 }
 
 func handleArtifactsSettings(appCnf *AppConfig) error {

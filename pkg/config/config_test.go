@@ -4,9 +4,34 @@ import (
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-protocol/connections"
+	"github.com/mynaparrot/plugnmeet-protocol/utils"
 )
 
 func strPtr(s string) *string { return &s }
+
+func TestNormalizeMaxNumBreakoutRooms(t *testing.T) {
+	tests := []struct {
+		name string
+		in   *uint32
+		want uint32
+	}{
+		{name: "unset becomes cap", in: nil, want: utils.BreakoutRoomMaxCap},
+		{name: "zero becomes cap", in: new(uint32(0)), want: utils.BreakoutRoomMaxCap},
+		{name: "configured below cap is kept", in: new(uint32(6)), want: 6},
+		{name: "at cap stays cap", in: new(utils.BreakoutRoomMaxCap), want: utils.BreakoutRoomMaxCap},
+		{name: "above cap is clamped", in: new(uint32(utils.BreakoutRoomMaxCap + 8)), want: utils.BreakoutRoomMaxCap},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &utils.RoomDefaultSettings{MaxNumBreakoutRooms: tt.in}
+			normalizeMaxNumBreakoutRooms(s)
+			if got := *s.MaxNumBreakoutRooms; got != tt.want {
+				t.Fatalf("MaxNumBreakoutRooms = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestGetClientHost(t *testing.T) {
 	t.Run("falls back to host with docker rewrite", func(t *testing.T) {
