@@ -18,7 +18,7 @@ require (
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
 	github.com/microcosm-cc/bluemonday v1.0.27
-	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261211211007-31cc810f6242
+	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261214112557-b10705b7e7ec
 	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261213183008-2fb22ec79f0a
 	github.com/nats-io/jwt/v2 v2.9.1
 	github.com/nats-io/nats.go v1.56.0
