@@ -191,10 +191,14 @@ func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, use
 	// Ground on the approved sources and the ext_* tools that were actually
 	// registered, not on MCP servers that were only configured. The cached
 	// source guides are advisory metadata and nothing is fetched for them.
+	specs := reg.Specs()
 	instruction := adminTextChatInstruction(features, reg.HasExternalTools(), reg.KnowledgeSourceGuide(ctx, roomId))
+	if rules := adminTextChatWhiteboardRules(specs); rules != "" {
+		instruction += "\n\n" + rules
+	}
 
 	return &insights.AITextChatToolRunner{
-		Tools:       reg.Specs(),
+		Tools:       specs,
 		Instruction: instruction,
 		Execute: func(ctx context.Context, callID, name, argsJSON string) (string, bool) {
 			result := exec.Execute(ctx, mcp.ToolCall{
@@ -206,6 +210,41 @@ func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, use
 			return result.OutputJSON, result.IsError
 		},
 	}
+}
+
+// adminTextChatWhiteboardRules renders the shared whiteboard and wait-time prose
+// the tool arguments of this registry only point at. It is empty when the
+// registry has neither.
+func adminTextChatWhiteboardRules(tools []*insights.MCPToolSpec) string {
+	hasWhiteboard, hasWait := false, false
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		if strings.HasPrefix(t.Name, "whiteboard_") {
+			hasWhiteboard = true
+		}
+		props, _ := t.InputSchema["properties"].(map[string]any)
+		if _, ok := props["expected_user_wait_seconds"]; ok {
+			hasWait = true
+		}
+	}
+	if !hasWhiteboard && !hasWait {
+		return ""
+	}
+
+	var b strings.Builder
+	if hasWhiteboard {
+		b.WriteString("Whiteboard tool-argument rules (the layout, anchor_element_id, x/y and width/height arguments of the whiteboard tools point here):\n")
+		for _, block := range mcp.WhiteboardPromptBlocks() {
+			b.WriteString("  - " + block + "\n")
+		}
+	}
+	if hasWait {
+		b.WriteString("expected_user_wait_seconds: " + mcp.ExpectedUserWaitRule + "\n")
+	}
+
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // adminTextChatInstruction renders the room-specific prompt additions: the

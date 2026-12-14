@@ -522,6 +522,71 @@ func TestAdminTextChatPromptCarriesApprovedSources(t *testing.T) {
 	}
 }
 
+// TestAdminTextChatWhiteboardRules pins that the admin text chat prompt carries
+// the shared whiteboard and wait-time prose the tool arguments only point at,
+// and only when the registry has the matching tools.
+func TestAdminTextChatWhiteboardRules(t *testing.T) {
+	waitProp := map[string]any{"type": "integer"}
+	whiteboardTool := &insights.MCPToolSpec{
+		Name:        mcp.ToolWhiteboardWriteContent,
+		InputSchema: map[string]any{"properties": map[string]any{"expected_user_wait_seconds": waitProp}},
+	}
+	notepadTool := &insights.MCPToolSpec{
+		Name:        mcp.ToolNotepadWrite,
+		InputSchema: map[string]any{"properties": map[string]any{"expected_user_wait_seconds": waitProp}},
+	}
+	plainTool := &insights.MCPToolSpec{Name: mcp.ToolGetRoomInfo}
+
+	header := "Whiteboard tool-argument rules (the layout, anchor_element_id, x/y and width/height arguments of the whiteboard tools point here):"
+	waitRule := "expected_user_wait_seconds: " + mcp.ExpectedUserWaitRule
+	blocks := mcp.WhiteboardPromptBlocks()
+	if len(blocks) == 0 {
+		t.Fatal("the shared whiteboard prose must be listed")
+	}
+
+	cases := []struct {
+		name       string
+		tools      []*insights.MCPToolSpec
+		wantBlocks bool
+		wantWait   bool
+	}{
+		{"whiteboard tools", []*insights.MCPToolSpec{whiteboardTool, plainTool}, true, true},
+		{"notepad only", []*insights.MCPToolSpec{notepadTool, plainTool}, false, true},
+		{"no pointer properties", []*insights.MCPToolSpec{plainTool}, false, false},
+		{"empty registry", nil, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := adminTextChatWhiteboardRules(tc.tools)
+
+			if got := strings.Contains(rules, header); got != tc.wantBlocks {
+				t.Errorf("whiteboard section present = %v, want %v (%q)", got, tc.wantBlocks, rules)
+			}
+			for _, block := range blocks {
+				want := tc.wantBlocks && strings.Contains(rules, "  - "+block+"\n")
+				if !tc.wantBlocks && strings.Contains(rules, block) {
+					t.Errorf("the whiteboard block must be omitted: %q", block)
+				}
+				if tc.wantBlocks && !want {
+					t.Errorf("the whiteboard section must carry the block %q: %q", block, rules)
+				}
+			}
+			if got := strings.Contains(rules, waitRule); got != tc.wantWait {
+				t.Errorf("wait-time rule present = %v, want %v (%q)", got, tc.wantWait, rules)
+			}
+
+			if rules == "" {
+				return
+			}
+			prompt := withAdminTextChatToolsPrompt(newPromptHistory(), rules)[0].GetText()
+			if !strings.Contains(prompt, rules) {
+				t.Error("the rules must be injected into the admin prompt")
+			}
+		})
+	}
+}
+
 func TestAdminTextChatInstructionGroundingModes(t *testing.T) {
 	docs := &plugnmeet.InsightsAIAgentFeatures{
 		AllowWebFetch:        true,

@@ -496,6 +496,9 @@ insights:
       options:
         # Model used for the bidirectional realtime session (audio in and out).
         realtime_model: "gemini-4-live"
+        # Optional Gemini Live context window compression, in tokens (set both, target below trigger; unset keeps 44000/30000).
+        # context_trigger_tokens: 44000 # compress the history once the context reaches this size
+        # context_target_tokens: 30000 # tokens kept after compression; must cover the ~18k static envelope plus the task history
         # Text model used for rolling conversation summarization and at room end to refine the AI_AGENT_SESSION_SUMMARY artifact.
         # Leave it unset to use the deterministic local summary without LLM synthesis.
         summarize_model: "gemini-3.1-flash-lite"
