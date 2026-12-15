@@ -533,7 +533,10 @@ func TestClusterWhiteboardSceneAndLearnerReachTheHostingNode(t *testing.T) {
 	caller := relayingNode(t)
 	bus := newClusterTestBus(t, caller, host)
 
-	scene := &plugnmeet.AIAgentWhiteboardSceneMsg{RoomId: clusterTestRoomId, SceneGraphJson: `{"elements":[]}`}
+	scene := &plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         clusterTestRoomId,
+		SceneGraphJson: `{"elements":[{"id":"el_1","type":"text","author":"participant","text":"relayed snapshot","x":10,"y":10,"width":100,"height":20}]}`,
+	}
 	raw, err := proto.Marshal(scene)
 	if err != nil {
 		t.Fatalf("marshal scene: %v", err)
@@ -544,7 +547,7 @@ func TestClusterWhiteboardSceneAndLearnerReachTheHostingNode(t *testing.T) {
 		UserId:       clusterTestUserId,
 		ProtoPayload: raw,
 	})
-	if contexts := agent.plainTexts(); len(contexts) != 1 || !strings.Contains(contexts[0], `{"elements":[]}`) {
+	if contexts := agent.plainTexts(); len(contexts) != 1 || !strings.Contains(contexts[0], "relayed snapshot") {
 		t.Fatalf("contexts = %v, want the relayed snapshot", contexts)
 	}
 
