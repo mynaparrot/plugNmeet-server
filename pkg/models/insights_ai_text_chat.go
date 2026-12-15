@@ -191,7 +191,7 @@ func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, use
 	// Ground on the approved sources and the ext_* tools that were actually
 	// registered, not on MCP servers that were only configured. The cached
 	// source guides are advisory metadata and nothing is fetched for them.
-	instruction := adminTextChatInstruction(features, reg.HasExternalTools(), reg.KnowledgeSourceGuide(ctx, roomId))
+	instruction := adminTextChatInstruction(features, reg.HasExternalTools(), reg.KnowledgeSourceGuide(ctx, roomId), reg.PromptRules())
 
 	return &insights.AITextChatToolRunner{
 		Tools:       reg.Specs(),
@@ -209,15 +209,24 @@ func (s *InsightsModel) adminTextChatToolRunner(ctx context.Context, roomId, use
 }
 
 // adminTextChatInstruction renders the room-specific prompt additions: the
-// conditional grounding rule, the approved knowledge sources when the
-// knowledge tool is available, and their cached navigation guides.
-func adminTextChatInstruction(features *plugnmeet.InsightsAIAgentFeatures, hasExternalTools bool, guide string) string {
+// conditional grounding rule, the canonical rules the registry's tool
+// declarations point at, the approved knowledge sources when the knowledge
+// tool is available, and their cached navigation guides.
+func adminTextChatInstruction(features *plugnmeet.InsightsAIAgentFeatures, hasExternalTools bool, guide string, rules []string) string {
 	sources := ""
 	if features.GetAllowWebFetch() {
 		sources = insightsservice.BuildKnowledgeSourcesInstruction(features.GetAllowedKnowledgeUrls())
 	}
 
 	instruction := insightsservice.BuildGroundingInstruction(sources != "" || hasExternalTools)
+	if len(rules) > 0 {
+		lines := make([]string, 0, len(rules)+1)
+		lines = append(lines, "Rules the tool declarations point at:")
+		for _, rule := range rules {
+			lines = append(lines, "- "+strings.TrimSpace(rule))
+		}
+		instruction += "\n\n" + strings.Join(lines, "\n")
+	}
 	if sources != "" {
 		instruction += "\n\n" + sources
 	}
@@ -251,15 +260,7 @@ const adminTextChatToolsPrompt = "You are the assistant of the room administrato
 	"user to click the \"T\" icon in the bottom menu bar, select their spoken language, and click Start, " +
 	"because transcription does not start automatically. When asked to use the whiteboard (or the shared " +
 	"notepad), never switch to the other surface just because a tool call failed once while opening; retry " +
-	"the requested surface's tool once instead. On the whiteboard, every tool call creates one visual group and " +
-	"returns groupId and anchorElementId: group related explanatory cards/notes into a single " +
-	"whiteboard_write_content call, and choose cards_per_row from the content in every sticky_note/vocabulary_card " +
-	"call (1 for sequential detail, 2/3/4 for short related items, features or vocabulary) rather than from the " +
-	"style; heading and body prose always stack vertically. Place items that belong side-by-side (such as explanation notes beside a " +
-	"diagram) with layout=\"right_of_element\" plus anchor_element_id set to the other group's anchorElementId or " +
-	"groupId (for a follow-up you may also omit anchor_element_id or pass \"last\", which anchors to the group " +
-	"drawn most recently). Use layout=\"free_space\" for a new or unrelated topic/section so it starts below existing content " +
-	"with clean spacing instead of beside an unrelated group. In the shared notepad, never use # (H1) headings — use " +
+	"the requested surface's tool once instead. In the shared notepad, never use # (H1) headings — use " +
 	"### (H3) or ## (H2) for section titles and **bold** for sub-labels."
 
 // textChatStream starts the provider stream, using the tool calling variant when

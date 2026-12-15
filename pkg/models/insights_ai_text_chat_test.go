@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -556,7 +557,7 @@ func TestAdminTextChatInstructionGroundingModes(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			instruction := adminTextChatInstruction(tc.features, tc.external, "")
+			instruction := adminTextChatInstruction(tc.features, tc.external, "", nil)
 
 			if tc.grounded {
 				for _, want := range groundedPhrases {
@@ -606,7 +607,7 @@ func TestAdminTextChatInstructionAppendsCachedGuide(t *testing.T) {
 	guide := "AI-GENERATED NAVIGATION HINTS — NOT SOURCE TEXT\n" +
 		"- https://docs.example.com/kb/fractions.pdf\n  summary: Fractions guide"
 
-	instruction := adminTextChatInstruction(features, false, guide)
+	instruction := adminTextChatInstruction(features, false, guide, nil)
 	if !strings.Contains(instruction, "[APPROVED KNOWLEDGE SOURCES]") {
 		t.Error("the approved sources must stay in the admin instruction")
 	}
@@ -617,8 +618,78 @@ func TestAdminTextChatInstructionAppendsCachedGuide(t *testing.T) {
 		t.Error("the guide must follow the approved-source advertisement")
 	}
 
-	if got := adminTextChatInstruction(features, false, "   "); strings.Contains(got, "AI-GENERATED NAVIGATION HINTS") {
+	if got := adminTextChatInstruction(features, false, "   ", nil); strings.Contains(got, "AI-GENERATED NAVIGATION HINTS") {
 		t.Error("an empty guide must leave the instruction unchanged")
+	}
+}
+
+// The built-in admin prompt keeps the guidance its tool declarations cannot
+// carry; the whiteboard layout, group and card-row prose now lives in the shared
+// rules the declarations point at.
+func TestAdminTextChatPromptKeepsOnlyItsOwnGuidance(t *testing.T) {
+	for _, want := range []string{
+		"never switch to the other surface just because a tool call failed once while opening; retry " +
+			"the requested surface's tool once instead",
+		"never use # (H1) headings",
+		"### (H3) or ## (H2) for section titles and **bold** for sub-labels",
+		"draft_quiz", "publish_quiz", `click the "T" icon`, "Speech-to-Text",
+	} {
+		if !strings.Contains(adminTextChatToolsPrompt, want) {
+			t.Errorf("the admin prompt must keep %q", want)
+		}
+	}
+	for _, gone := range []string{
+		"every tool call creates one visual group",
+		"choose cards_per_row from the content",
+		"Place items that belong side-by-side",
+		`Use layout="free_space" for a new or unrelated topic`,
+		"which anchors to the group",
+	} {
+		if strings.Contains(adminTextChatToolsPrompt, gone) {
+			t.Errorf("the admin prompt must not repeat the shared whiteboard rule %q", gone)
+		}
+	}
+}
+
+// An administrator's chat gets the canonical rules the tools of its own registry
+// point at, so no pointer dangles.
+func TestAdminTextChatInstructionCarriesTheRulesItsToolsPointAt(t *testing.T) {
+	reg := mcp.BuildAdminTextChatToolRegistry(nil, mcp.ToolDependencies{})
+	rules := reg.PromptRules()
+	if len(rules) == 0 {
+		t.Fatal("the admin registry points at shared rules, so it must ask for them")
+	}
+
+	instruction := adminTextChatInstruction(nil, reg.HasExternalTools(), "", rules)
+	for _, rule := range append(mcp.WhiteboardPromptBlocks(), mcp.ExpectedUserWaitRule) {
+		if !strings.Contains(instruction, strings.TrimSpace(rule)) {
+			t.Errorf("the admin instruction must state the shared rule %q", rule)
+		}
+	}
+	declarations := ""
+	for _, spec := range reg.Specs() {
+		declarations += fmt.Sprint(spec.Description, spec.InputSchema)
+	}
+	for _, pointer := range []string{
+		"See the whiteboard placement rule in the system instruction.",
+		"See the whiteboard anchor rule in the system instruction.",
+		"See the whiteboard coordinate rule in the system instruction.",
+		"See the whiteboard shape size rule in the system instruction.",
+		"see the participant wait-time rule in the system instruction.",
+	} {
+		if !strings.Contains(declarations, pointer) {
+			t.Errorf("the admin registry declarations must point with %q", pointer)
+		}
+	}
+
+	prompt := withAdminTextChatToolsPrompt(newPromptHistory(), instruction)[0].GetText()
+	if !strings.Contains(prompt, mcp.ExpectedUserWaitRule) || !strings.Contains(prompt, strings.TrimSpace(mcp.WhiteboardPromptBlocks()[0])) {
+		t.Error("the shared rules must reach the admin system prompt")
+	}
+
+	// Without pointer-bearing tools the rule section stays out.
+	if got := adminTextChatInstruction(nil, false, "", nil); strings.Contains(got, "Rules the tool declarations point at") {
+		t.Error("an instruction without pointer-bearing tools must not add the rule section")
 	}
 }
 
