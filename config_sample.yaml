@@ -563,7 +563,7 @@ insights:
     #     # sees the tools, so delegation_model is required and the server refuses
     #     # to start without it.
     #     # live_model: "gpt-live-1.1"
-    #     # delegation_model: "gpt-6-luna"
+    #     # delegation_model: "gpt-6.1-terra"
     #     # Text model used once at room end to refine AI_AGENT_SESSION_SUMMARY.
     #     # summarize_model: "gpt-5.4-mini"
     #     # Audio model of the pronunciation examiner; "none" disables speech evaluation.
