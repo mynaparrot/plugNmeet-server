@@ -1233,6 +1233,92 @@ func TestApplyAIAgentRoomDefaults(t *testing.T) {
 	})
 }
 
+// An agent that cannot write to the whiteboard never captures it and never asks
+// for a drawing quota it could not fulfil, and a breakout child hides the board
+// it would only inherit from its parent. The parent lobby keeps its whiteboard.
+func TestApplyAIAgentSessionRoomFeaturesWhiteboardWrite(t *testing.T) {
+	newMetadata := func(allowWrite bool, rules *plugnmeet.InsightsAIAgentActivityRules) *plugnmeet.RoomMetadata {
+		features := agentFeatures(true, modeControlled, controlledConfig("u1"))
+		features.AllowWhiteboardWrite = allowWrite
+		features.AllowVisionCapture = true
+		features.ActivityRules = rules
+
+		return &plugnmeet.RoomMetadata{RoomFeatures: &plugnmeet.RoomCreateFeatures{
+			WhiteboardFeatures: &plugnmeet.WhiteboardFeatures{IsAllow: true, Visible: true},
+			InsightsFeatures:   &plugnmeet.InsightsFeatures{AiAgentFeatures: features},
+		}}
+	}
+
+	t.Run("a read-only agent drops vision, the drawing quota and the breakout board", func(t *testing.T) {
+		meta := newMetadata(false, &plugnmeet.InsightsAIAgentActivityRules{MinWhiteboardDrawings: 2, MinQuizzes: 3})
+		meta.IsBreakoutRoom = true
+
+		applyAIAgentSessionRoomFeatures(meta)
+
+		agent := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+		if agent.GetAllowVisionCapture() {
+			t.Error("allow_vision_capture = true, want it disabled for a read-only agent")
+		}
+		if got := agent.GetActivityRules().GetMinWhiteboardDrawings(); got != 0 {
+			t.Errorf("min_whiteboard_drawings = %d, want it reset to 0", got)
+		}
+		if got := agent.GetActivityRules().GetMinQuizzes(); got != 3 {
+			t.Errorf("min_quizzes = %d, want the host value 3 untouched", got)
+		}
+		wb := meta.GetRoomFeatures().GetWhiteboardFeatures()
+		if wb.GetIsAllow() || wb.GetVisible() {
+			t.Errorf("whiteboard is_allow=%v visible=%v, want it disabled and hidden", wb.GetIsAllow(), wb.GetVisible())
+		}
+	})
+
+	t.Run("a read-only agent keeps no activity rules", func(t *testing.T) {
+		meta := newMetadata(false, nil)
+
+		applyAIAgentSessionRoomFeatures(meta)
+
+		if rules := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures().GetActivityRules(); rules != nil {
+			t.Errorf("activity_rules = %+v, want nil: absent rules are never allocated", rules)
+		}
+	})
+
+	t.Run("the parent lobby keeps its whiteboard", func(t *testing.T) {
+		meta := newMetadata(false, &plugnmeet.InsightsAIAgentActivityRules{MinWhiteboardDrawings: 2})
+
+		applyAIAgentSessionRoomFeatures(meta)
+
+		wb := meta.GetRoomFeatures().GetWhiteboardFeatures()
+		if !wb.GetIsAllow() || !wb.GetVisible() {
+			t.Errorf("whiteboard is_allow=%v visible=%v, want the parent lobby values kept", wb.GetIsAllow(), wb.GetVisible())
+		}
+		agent := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+		if agent.GetAllowVisionCapture() {
+			t.Error("allow_vision_capture = true, want it disabled wherever the agent cannot write")
+		}
+		if got := agent.GetActivityRules().GetMinWhiteboardDrawings(); got != 0 {
+			t.Errorf("min_whiteboard_drawings = %d, want it reset to 0", got)
+		}
+	})
+
+	t.Run("a writable agent keeps vision, quota and board", func(t *testing.T) {
+		meta := newMetadata(true, &plugnmeet.InsightsAIAgentActivityRules{MinWhiteboardDrawings: 2})
+		meta.IsBreakoutRoom = true
+
+		applyAIAgentSessionRoomFeatures(meta)
+
+		agent := meta.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+		if !agent.GetAllowVisionCapture() {
+			t.Error("allow_vision_capture = false, want the host value true")
+		}
+		if got := agent.GetActivityRules().GetMinWhiteboardDrawings(); got != 2 {
+			t.Errorf("min_whiteboard_drawings = %d, want the host value 2", got)
+		}
+		wb := meta.GetRoomFeatures().GetWhiteboardFeatures()
+		if !wb.GetIsAllow() || !wb.GetVisible() {
+			t.Errorf("whiteboard is_allow=%v visible=%v, want the host values kept", wb.GetIsAllow(), wb.GetVisible())
+		}
+	})
+}
+
 // assertAIAgentSessionRoomFeatures checks the feature set an AI agent session
 // room must carry: the unused features and the waiting room are disabled, and
 // the private chat and both workspace surfaces are locked for everybody.

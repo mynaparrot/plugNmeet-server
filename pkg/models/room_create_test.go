@@ -70,6 +70,69 @@ func TestValidateRoomAIAgentFeaturesAutoGenUserId(t *testing.T) {
 	}
 }
 
+// The session normalization runs before the validation, so a room whose agent
+// cannot write to the whiteboard is still accepted with the drawing quota that
+// stays refused everywhere else.
+func TestAIAgentSessionRoomNormalizationRunsBeforeValidation(t *testing.T) {
+	newReq := func(mode plugnmeet.AIAgentSessionMode, cfg *plugnmeet.AIAgentAutoSessionConfig) *plugnmeet.CreateRoomReq {
+		return &plugnmeet.CreateRoomReq{
+			RoomId: "room-session",
+			Metadata: &plugnmeet.RoomMetadata{
+				RoomFeatures: &plugnmeet.RoomCreateFeatures{
+					BreakoutRoomFeatures: &plugnmeet.BreakoutRoomFeatures{IsAllow: false},
+					InsightsFeatures: &plugnmeet.InsightsFeatures{
+						IsAllow: true,
+						AiAgentFeatures: &plugnmeet.InsightsAIAgentFeatures{
+							IsAllow:              true,
+							SystemPrompt:         "teach fractions",
+							Topic:                "fractions",
+							SessionMode:          mode,
+							AutoSessionConfig:    cfg,
+							AllowWhiteboardWrite: false,
+							AllowVisionCapture:   true,
+							AllowPolls:           true,
+							ActivityRules:        &plugnmeet.InsightsAIAgentActivityRules{MinWhiteboardDrawings: 2, MinQuizzes: 1},
+							// a BYOK provider keeps the validator off the server config
+							CustomProvider: &plugnmeet.InsightsAIAgentCustomProvider{Provider: "google", ApiKey: "google-key"},
+						},
+					},
+				},
+			},
+		}
+	}
+	m := &RoomModel{app: &config.AppConfig{}, aiAgentModel: new(AIAgentModel), logger: logrus.NewEntry(logrus.New())}
+	ctx := context.Background()
+
+	// a controlled session room is normalized first, so the unreachable drawing
+	// quota never reaches the validator
+	session := newReq(modeControlled, controlledConfig("learner-1"))
+	m.applyAIAgentRoomDefaults(session)
+	if err := m.validateAIAgentFeatures(ctx, session, m.logger); err != nil {
+		t.Fatalf("unexpected refusal: %v", err)
+	}
+	agent := session.GetMetadata().GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+	if agent.GetAllowVisionCapture() {
+		t.Error("allow_vision_capture = true, want it disabled")
+	}
+	if got := agent.GetActivityRules().GetMinWhiteboardDrawings(); got != 0 {
+		t.Errorf("min_whiteboard_drawings = %d, want it normalized to 0 before validation", got)
+	}
+	if got := agent.GetActivityRules().GetMinQuizzes(); got != 1 {
+		t.Errorf("min_quizzes = %d, want the host value 1 untouched", got)
+	}
+
+	// a normal room carries no session normalization, so the validator keeps
+	// refusing the quota of a whiteboard the agent may not write to
+	normal := newReq(modeNormalRoom, nil)
+	m.applyAIAgentRoomDefaults(normal)
+	if got := normal.GetMetadata().GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures().GetActivityRules().GetMinWhiteboardDrawings(); got != 2 {
+		t.Errorf("min_whiteboard_drawings = %d, want the host value 2 kept", got)
+	}
+	if err := m.validateAIAgentFeatures(ctx, normal, m.logger); !errors.Is(err, config.ErrAIAgentInvalidRequest) {
+		t.Fatalf("err = %v, want %v", err, config.ErrAIAgentInvalidRequest)
+	}
+}
+
 // newExternalURLHookConfig returns a one-shot external_url_hook script. The script
 // writes the request it received to recordFile, when given, and then answers with
 // answer.

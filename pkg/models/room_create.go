@@ -350,6 +350,7 @@ func applyAIAgentSessionRoomFeatures(meta *plugnmeet.RoomMetadata) {
 		return
 	}
 	if rf := meta.GetRoomFeatures(); rf != nil {
+		agent := rf.GetInsightsFeatures().GetAiAgentFeatures()
 		rf.AllowWebcams = false
 		rf.AllowScreenShare = false
 		rf.AllowRaiseHand = new(false)
@@ -357,9 +358,24 @@ func applyAIAgentSessionRoomFeatures(meta *plugnmeet.RoomMetadata) {
 		if rf.WaitingRoomFeatures != nil {
 			rf.WaitingRoomFeatures.IsActive = false
 		}
+		// an agent that cannot write to the whiteboard never captures it and never
+		// leaves a drawing quota behind, and a breakout child hides the board it
+		// would only inherit from its parent. The parent lobby keeps its whiteboard.
+		if !agent.GetAllowWhiteboardWrite() {
+			agent.AllowVisionCapture = false
+			if rules := agent.GetActivityRules(); rules != nil {
+				rules.MinWhiteboardDrawings = 0
+			}
+			if meta.GetIsBreakoutRoom() {
+				if wb := rf.GetWhiteboardFeatures(); wb != nil {
+					wb.IsAllow = false
+					wb.Visible = false
+				}
+			}
+		}
 		// activate the pad the agent may write to, so the client pre-warms the editor and shows the footer icon from
 		// the start of the session; it stays invisible until the agent opens or writes to it
-		if rf.GetInsightsFeatures().GetAiAgentFeatures().GetAllowNotepadWrite() {
+		if agent.GetAllowNotepadWrite() {
 			if np := rf.GetSharedNotePadFeatures(); np != nil && np.GetIsAllow() {
 				if np.NotePadId == "" {
 					np.NotePadId = uuid.NewString()

@@ -289,6 +289,53 @@ func TestPrepareAIAgentBreakoutChildKeepsThePromptPure(t *testing.T) {
 	assertAIAgentSessionRoomFeatures(t, meta)
 }
 
+// A breakout child of a session whose agent cannot write to the whiteboard shows
+// no board at all, while the parent lobby keeps its own.
+func TestPrepareAIAgentBreakoutChildHidesAnUnwritableWhiteboard(t *testing.T) {
+	newFeatures := func() *plugnmeet.InsightsAIAgentFeatures {
+		return &plugnmeet.InsightsAIAgentFeatures{
+			IsAllow:              true,
+			SystemPrompt:         "You are a tutor.",
+			Topic:                "fractions",
+			SessionMode:          plugnmeet.AIAgentSessionMode_AI_AGENT_SESSION_MODE_CONTROLLED_USERS,
+			AllowWhiteboardWrite: false,
+			AllowVisionCapture:   true,
+			ActivityRules:        &plugnmeet.InsightsAIAgentActivityRules{MinWhiteboardDrawings: 2},
+			AutoSessionConfig:    &plugnmeet.AIAgentAutoSessionConfig{AllowedParticipantIds: []string{"user-1"}},
+		}
+	}
+	newMetadata := func(isBreakoutRoom bool) *plugnmeet.RoomMetadata {
+		return &plugnmeet.RoomMetadata{
+			IsBreakoutRoom: isBreakoutRoom,
+			RoomFeatures: &plugnmeet.RoomCreateFeatures{
+				WhiteboardFeatures: &plugnmeet.WhiteboardFeatures{IsAllow: true, Visible: true},
+				InsightsFeatures:   &plugnmeet.InsightsFeatures{AiAgentFeatures: newFeatures()},
+			},
+		}
+	}
+
+	child := newMetadata(true)
+	prepareAIAgentBreakoutChild(newFeatures(), child, "user-1")
+
+	if wb := child.GetRoomFeatures().GetWhiteboardFeatures(); wb.GetIsAllow() || wb.GetVisible() {
+		t.Errorf("child whiteboard is_allow=%v visible=%v, want it disabled and hidden", wb.GetIsAllow(), wb.GetVisible())
+	}
+	agent := child.GetRoomFeatures().GetInsightsFeatures().GetAiAgentFeatures()
+	if agent.GetAllowVisionCapture() {
+		t.Error("child allow_vision_capture = true, want it disabled")
+	}
+	if got := agent.GetActivityRules().GetMinWhiteboardDrawings(); got != 0 {
+		t.Errorf("child min_whiteboard_drawings = %d, want it normalized to 0", got)
+	}
+	assertAIAgentSessionRoomFeatures(t, child)
+
+	lobby := newMetadata(false)
+	applyAIAgentSessionRoomFeatures(lobby)
+	if wb := lobby.GetRoomFeatures().GetWhiteboardFeatures(); !wb.GetIsAllow() || !wb.GetVisible() {
+		t.Errorf("lobby whiteboard is_allow=%v visible=%v, want the parent values kept", wb.GetIsAllow(), wb.GetVisible())
+	}
+}
+
 func TestPrepareAIAgentBreakoutChildAutoStart(t *testing.T) {
 	parent := func(mode plugnmeet.AIAgentSessionMode, cfg *plugnmeet.AIAgentAutoSessionConfig) *plugnmeet.InsightsAIAgentFeatures {
 		return &plugnmeet.InsightsAIAgentFeatures{
