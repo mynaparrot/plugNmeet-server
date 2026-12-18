@@ -2,8 +2,6 @@ module github.com/mynaparrot/plugnmeet-server
 
 go 1.27.4
 
-replace github.com/mynaparrot/plugnmeet-insights => ../insights
-
 require (
 	buf.build/go/protovalidate v1.4.1
 	github.com/cavaliergopher/grab/v3 v3.0.1
