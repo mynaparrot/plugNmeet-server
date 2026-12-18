@@ -13,7 +13,7 @@ jobs:
       image: mynaparrot/plugnmeet-server:base
     services:
       redis:
-        image: redis:7
+        image: redis:8
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
