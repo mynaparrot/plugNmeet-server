@@ -141,11 +141,27 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		learner = insightsservice.AIAgentLearnerIdentity(m.aiAgentParticipantInfo(roomId, delegate))
 	}
 	// The memory of an earlier session is context only, so it is read from the
-	// server-side store where the join kept it.
-	if prevCtx, err := m.redisService.GetAIAgentPreviousSessionContext(ctx, roomId, learner.UserID); err != nil {
+	// server-side store where the join kept it and compiled before the agent can
+	// join: the voice model only ever receives the compiled memory.
+	prevCtxRaw, err := m.redisService.GetAIAgentPreviousSessionContext(ctx, roomId, learner.UserID)
+	if err != nil {
 		log.WithError(err).Debug("could not read the previous session context")
-	} else {
-		boundary.PreviousSessionSummary = prevCtx
+	}
+	summarizeModel := m.aiAgentSummarizeModel(serviceConfig)
+	prevCtx, prevPromptTokens, prevCompletionTokens, err := insightsservice.PreparePreviousSessionContext(ctx, prevCtxRaw,
+		m.aiAgentPreviousSessionContextProvider(ctx, serviceConfig, account, summarizeModel), summarizeModel)
+	if err != nil {
+		log.WithError(err).Error("the previous session context could not be prepared")
+		return config.ErrAIAgentGeneric
+	}
+	boundary.PreviousSessionSummary = prevCtx
+	// Replace the structured artifact with the prepared memory, so the next
+	// session reads plain text and skips the summarization; a save failure is
+	// best effort.
+	if insightsservice.IsStructuredPreviousSessionContext(prevCtxRaw) && prevCtx != "" {
+		if err := m.redisService.SaveAIAgentPreviousSessionContext(ctx, roomId, learner.UserID, prevCtx); err != nil {
+			log.WithError(err).Warn("could not save the prepared previous session context")
+		}
 	}
 	displayName := boundary.AgentDisplayName
 
@@ -249,7 +265,7 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 		Boundary:          boundary,
 		Deps:              deps,
 		Learner:           learner,
-		SummarizeModel:    m.aiAgentSummarizeModel(serviceConfig),
+		SummarizeModel:    summarizeModel,
 		PreviousTelemetry: prevTelemetry,
 		Avatar:            avatar,
 		EstimateCost:      m.artifactModel.EstimateAIAgentLiveCost,
@@ -262,6 +278,9 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 				AvatarProvider: avatarProvider,
 			})
 		},
+
+		PreviousSummaryPromptTokens:     prevPromptTokens,
+		PreviousSummaryCompletionTokens: prevCompletionTokens,
 	})
 	if err != nil {
 		log.WithError(err).Error("failed to start the ai agent")
@@ -285,6 +304,29 @@ func (m *AIAgentModel) Start(ctx context.Context, roomId string, req *plugnmeet.
 
 	log.WithField("agentUserId", agent.AgentUserID()).Info("ai agent started")
 	return nil
+}
+
+// aiAgentPreviousSessionContextProvider builds the provider the previous-session
+// summarization runs on: the same account and summarize model the room resolves
+// for its own agent. A missing configuration returns nil, so the compilation
+// falls back to the fields the LMS wrote.
+func (m *AIAgentModel) aiAgentPreviousSessionContextProvider(ctx context.Context, serviceCfg *insights.ServiceConfig, account *insights.ProviderAccount, summarizeModel string) insights.Provider {
+	if account == nil || serviceCfg == nil || summarizeModel == "" {
+		return nil
+	}
+	provider, err := insightsservice.NewProvider(&insightsservice.ProviderArgs{
+		Ctx:             ctx,
+		ProviderType:    serviceCfg.Provider,
+		ProviderAccount: account,
+		ServiceConfig:   serviceCfg,
+		Logger:          m.logger,
+		RDS:             m.rds,
+	})
+	if err != nil || provider == nil {
+		m.logger.WithError(err).Debug("could not create the provider for the previous session context")
+		return nil
+	}
+	return provider
 }
 
 // Stop ends the room's agent session, here or on the node hosting it. It is a

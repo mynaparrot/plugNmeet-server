@@ -1355,9 +1355,9 @@ func assertAIAgentSessionRoomFeatures(t *testing.T, meta *plugnmeet.RoomMetadata
 	}
 }
 
-// TestPreviousSessionContextReachesTheInstruction locks in that the context the
-// model loads becomes the memory block of the boundary, for plain text and for a
-// continuation JSON alike.
+// TestPreviousSessionContextReachesTheInstruction locks in that the plain memory
+// the start prepared becomes the boundary's memory block, and that a structured
+// artifact the start never prepared stays out of the instruction.
 func TestPreviousSessionContextReachesTheInstruction(t *testing.T) {
 	boundary := insightsservice.BoundaryConfigFromFeatures(agentFeatures(true, modeControlled, controlledConfig("learner-1")))
 	boundary.PreviousSessionSummary = aiSessionTestPrevCtx
@@ -1370,11 +1370,106 @@ func TestPreviousSessionContextReachesTheInstruction(t *testing.T) {
 		t.Error("instruction is missing the previous session summary block")
 	}
 
-	// an AIAgentSummaryContinuation JSON becomes the operational memory block
-	boundary.PreviousSessionSummary = `{"previous_session_context_prompt":"Stopped at exercise 3 of the fractions worksheet","exact_stopping_point":"exercise 3"}`
+	// A structured artifact the start never prepared never reaches the
+	// instruction, neither known, unknown nor broken.
+	for _, raw := range []string{
+		`{"previous_session_context_prompt":"Stopped at exercise 3 of the fractions worksheet","exact_stopping_point":"exercise 3"}`,
+		`{"foo":"bar"}`,
+		`{"continuation":`,
+	} {
+		boundary.PreviousSessionSummary = raw
+		instruction = insightsservice.BuildLockedSystemInstruction(boundary)
+		if strings.Contains(instruction, raw) || strings.Contains(instruction, "PREVIOUS_SESSION_SUMMARY") {
+			t.Errorf("instruction leaked the raw JSON %q: %s", raw, instruction)
+		}
+	}
+
+	// Plain LMS text is never truncated, however long it is.
+	long := strings.Repeat("We covered equivalent fractions. ", 300)
+	boundary.PreviousSessionSummary = long
 	instruction = insightsservice.BuildLockedSystemInstruction(boundary)
-	if !strings.Contains(instruction, "Stopped at exercise 3 of the fractions worksheet") {
-		t.Errorf("instruction is missing the continuation memory: %s", instruction)
+	if !strings.Contains(instruction, strings.TrimSpace(long)) {
+		t.Error("the instruction truncated the plain previous session context")
+	}
+}
+
+// TestPreparedPreviousSessionContextReachesTheInstruction locks in the path the
+// start takes: the compiled memory, and never the artifact it came from, is what
+// the Live instruction carries.
+func TestPreparedPreviousSessionContextReachesTheInstruction(t *testing.T) {
+	long := strings.Repeat("the participant asked why the pieces must match. ", 200)
+	raw := fmt.Sprintf(`{"next_session_focus":"Finish adding fractions.","previous_session_context_prompt":%q}`, long)
+
+	// No summarize model is configured for this room, so the record's own fields
+	// are the memory.
+	memory, promptTokens, completionTokens, err := insightsservice.PreparePreviousSessionContext(context.Background(), raw, nil, "")
+	if err != nil {
+		t.Fatalf("PreparePreviousSessionContext: %v", err)
+	}
+	if promptTokens != 0 || completionTokens != 0 {
+		t.Errorf("tokens = (%d, %d), want none without a model call", promptTokens, completionTokens)
+	}
+
+	boundary := insightsservice.BoundaryConfigFromFeatures(agentFeatures(true, modeControlled, controlledConfig("learner-1")))
+	boundary.PreviousSessionSummary = memory
+	instruction := insightsservice.BuildLockedSystemInstruction(boundary)
+	for _, want := range []string{
+		"Next session focus: Finish adding fractions.",
+		"Previous session summary: " + strings.TrimSpace(long),
+		"Session Continuation Rule:",
+	} {
+		if !strings.Contains(instruction, want) {
+			t.Errorf("instruction is missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"next_session_focus", "previous_session_context_prompt", `{"`} {
+		if strings.Contains(instruction, unwanted) {
+			t.Errorf("instruction leaked the raw artifact (%q)", unwanted)
+		}
+	}
+}
+
+// TestStartRefusesAnUnrecoverablePreviousSessionContext locks in that the agent
+// never joins when the earlier session's memory can be neither summarized nor
+// recovered from the record itself: the participant can press Start again.
+func TestStartRefusesAnUnrecoverablePreviousSessionContext(t *testing.T) {
+	meta := &plugnmeet.RoomMetadata{
+		IsBreakoutRoom: true,
+		RoomFeatures: &plugnmeet.RoomCreateFeatures{
+			InsightsFeatures: &plugnmeet.InsightsFeatures{
+				IsAllow:         true,
+				AiAgentFeatures: agentFeatures(true, modeControlled, controlledConfig("learner-1")),
+			},
+		},
+	}
+	m, js := newWorkspaceUnlockTestModel(t, meta)
+	// The raw record has memory, but no summarize_model serves the room and the
+	// record carries no focus or briefing to fall back on.
+	m.appConfig = &config.AppConfig{Insights: &insights.InsightsConfig{
+		Enabled: true,
+		Providers: map[insights.ProviderType][]insights.ProviderAccount{
+			insights.ProviderGoogle: {{ID: "gemini", Credentials: insights.CredentialsConfig{APIKey: "google-key"}}},
+		},
+		Services: map[insights.ServiceType]*insights.ServiceConfig{
+			insights.ServiceTypeAIAgent: {Provider: insights.ProviderGoogle, ID: "gemini"},
+		},
+	}}
+
+	ctx := context.Background()
+	const raw = `{"what_was_covered":["halves"]}`
+	if err := m.redisService.SaveAIAgentPreviousSessionContext(ctx, "room-1", "", raw); err != nil {
+		t.Fatalf("could not store the previous session context: %v", err)
+	}
+
+	if err := m.Start(ctx, "room-1", &plugnmeet.AIAgentStartReq{}); !errors.Is(err, config.ErrAIAgentGeneric) {
+		t.Fatalf("err = %v, want the start refused", err)
+	}
+	if js.publishedWith(config.AgentUserUserIdPrefix) {
+		t.Error("the agent was added to the room although the start was refused")
+	}
+	// The stored context survives, so the next Start reads the same record.
+	if got, err := m.redisService.GetAIAgentPreviousSessionContext(ctx, "room-1", "learner-1"); err != nil || got != raw {
+		t.Errorf("context = %q (err %v), want it kept for the retry", got, err)
 	}
 }
 

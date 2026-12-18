@@ -2,6 +2,8 @@ module github.com/mynaparrot/plugnmeet-server
 
 go 1.27.4
 
+replace github.com/mynaparrot/plugnmeet-insights => ../insights
+
 require (
 	buf.build/go/protovalidate v1.4.1
 	github.com/cavaliergopher/grab/v3 v3.0.1
@@ -18,7 +20,7 @@ require (
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
 	github.com/microcosm-cc/bluemonday v1.0.27
-	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261217203717-15e1dfd8879f
+	github.com/mynaparrot/plugnmeet-insights v0.0.0-20261218004417-0511e0d2687b
 	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261217203436-af5ca8443597
 	github.com/nats-io/jwt/v2 v2.9.1
 	github.com/nats-io/nats.go v1.56.0
